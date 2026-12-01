@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-01 — Host HEVC budget
+
+The nominal 1080p30 HEVC budget rises by 497 kbps. See [progress](../../PROGRESS.md#2026-12-01--hevc-bitrate-budget).
+
 ## 2026-11-26 — Pointer geometry diagnostic logs
 
 Host logs now record the stored remote-input geometry, active capture region, and the capture-thread DPI/GetDesc context when those values are established or rebuilt. Sparse natural-input samples add the normalized-to-global-to-SendInput path. Mapping behavior is unchanged. Grep `Runtime pointer geometry` and `Runtime pointer input sample`. [Progress](../../PROGRESS.md#2026-11-26--pointer-geometry-diagnostic-logs)
