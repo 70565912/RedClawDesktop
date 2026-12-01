@@ -690,7 +690,7 @@ function Save-ControllerPlaybackScreenshot {
     try {
         $windows = @([RedClawWindowCapture]::FindVisibleWindows([uint32]$ProcessId))
         $target = $windows |
-            Where-Object { $_.Title -eq 'RedClaw' -and $_.Width -ge 360 -and $_.Height -ge 240 } |
+            Where-Object { $_.Title -in @('RedClaw Desktop', 'RedClaw') -and $_.Width -ge 360 -and $_.Height -ge 240 } |
             Select-Object -First 1
         if ($null -eq $target) {
             throw "Controller playback window was not visible for pid=$ProcessId."
