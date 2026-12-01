@@ -208,7 +208,7 @@ bool test_hevc_budget_is_lower_than_h264_for_the_same_pixels() {
                 == hevc_profile.target_bitrate_kbps + hevc_profile.target_bitrate_kbps / 5,
             "HEVC keeps the 1.2x CBR ceiling")
         && expect_true(redclaw::capture::resolve_interactive_desktop_bitrate_floor_kbps(
-                           1680, 1050, 30, EncoderCodec::kHevc) == 2963,
+                           1680, 1050, 30, EncoderCodec::kHevc) == 3386,
             "HEVC floor should scale the H.264 floor")
         && expect_true(redclaw::capture::resolve_interactive_desktop_bitrate_floor_kbps(
                            580, 362, 1, EncoderCodec::kHevc) == 400,
@@ -238,7 +238,7 @@ bool test_hevc_budget_applies_share_after_the_h264_ceiling() {
         && expect_true(h264_profile.target_bitrate_kbps == 20000, "5K H.264 should sit at the 20000 kbps ceiling")
         && expect_true(hevc_profile.target_bitrate_kbps == expected_hevc,
             "HEVC must take its share of the clamped H.264 budget, not hit the same ceiling")
-        && expect_true(expected_hevc == 14000, "70% of 20000 kbps is 14000 kbps");
+        && expect_true(expected_hevc == 16000, "80% of 20000 kbps is 16000 kbps");
 }
 
 }  // namespace

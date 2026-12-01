@@ -108,7 +108,7 @@ def compare(h264_report, hevc_report):
         "metrics": metrics,
         "hevc_over_h264": ratios,
         "notes": [
-            "HEVC targets are configured at 70% of the H.264 budget, so a wire_kbps ratio near 0.70 is expected by construction.",
+            "Compare the observed wire_kbps ratio with the encoder budget configured in the measured Host build.",
             "The decision evidence is whether picture quality stays comparable at that bitrate; judge it visually or with a separate PSNR/VMAF capture.",
             "Wire bytes include fragment headers. Host-only metrics; no cross-machine timestamp subtraction.",
         ],

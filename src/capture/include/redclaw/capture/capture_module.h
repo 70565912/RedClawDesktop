@@ -100,7 +100,7 @@ struct EncoderBackendCapabilities {
 // HEVC budgets are this percentage of the H.264 budget for the same pixels and
 // nominal cadence. Unmeasured planning value; see DECISIONS.md D10 and
 // docs/testing/hevc-bitrate-measurement.md.
-inline constexpr std::uint32_t kHevcBitratePercentOfH264 = 70;
+inline constexpr std::uint32_t kHevcBitratePercentOfH264 = 80;
 
 [[nodiscard]] std::uint32_t scale_bitrate_for_codec(
 	std::uint32_t h264_bitrate_kbps,
