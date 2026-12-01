@@ -567,6 +567,7 @@ public:
 	void retryCapture();
     // May be called by the encoder; applied by capture at the next frame boundary.
     void configureFrameDelivery(CaptureFrameDelivery delivery);
+    void configureEncoderInput(EncoderCodec codec, EncoderBackendType backend);
 	void stop();
 	bool isRunning() const;
 	CaptureBackendType activeBackend() const;

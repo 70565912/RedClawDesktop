@@ -27,6 +27,8 @@ FFmpeg source-CI compatibility (2026-10-18): use the public pixel-format capabil
 
 Updated: 2026-12-01
 
+M02-T03 follow-up: Intel QSV HEVC capture and GPU color conversion implemented locally. See [progress](../../PROGRESS.md#2026-12-01--qsv-hevc-desktop-gpu-input).
+
 Host HEVC target and floor now use 80% of the H.264 budget. See [progress](../../PROGRESS.md#2026-12-01--hevc-bitrate-budget).
 
 - `M02-T01` H.264/HEVC encode/decode pipeline with hardware selection — done.

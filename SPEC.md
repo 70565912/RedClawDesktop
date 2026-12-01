@@ -58,6 +58,7 @@ Accepted limits of the D3D11 coverage poll: shaped windows with holes can overco
 
 This list points at existing gates. It does not create new ones.
 
+- QSV HEVC GPU input is confirmed by encoded output from a native desktop texture and D3D11 video-processor activity. Track full-frame CPU readbacks separately from optional navigation thumbnails.
 - Desktop UI is the acceptance surface: machine codes, wait/connect, and visible Controller playback. Users are not asked to type an IP. Root [AGENTS.md](AGENTS.md) priority list (2026-05-10) and [P0 desktop-stream runbook](docs/testing/p0-dual-machine-desktop-stream-runbook.md).
 - The product path uses online rendezvous and ICE. Direct IP/TCP, file signaling, and local dual-process smoke are diagnostics. A CLI pair that reaches `cli_pair_connected_ui_playback_required` is not the P0-DS-07 pass; Controller UI playback evidence is.
 - Opening the GUI is idle: it does not wait, connect or capture. Explicit Host wait and authenticated Controller connect use real desktop video by default, including GUI supervisor/worker starts without `--stream-smoke`. `--no-desktop-video` disables local desktop video for diagnostics; set it on both endpoints for a video-free pair. It does not change the session protocol or permissions.

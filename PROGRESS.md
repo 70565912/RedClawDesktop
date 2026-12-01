@@ -1,8 +1,12 @@
 # Progress
 
+## 2026-12-01 — QSV HEVC desktop GPU input
+
+The HD 530 probe previously rejected BGRA. The local candidate opens QSV HEVC with NV12 and can use the Intel device for the WGC frame pool on a hybrid laptop. The selected monitor stays on its original output. Windows Debug built; four focused CTest suites passed. Three final hardware runs encoded five GPU-only submissions from a retained 1680x1050 desktop texture, decoded the requested recovery frame and recorded zero main-frame CPU readbacks. An earlier test emitted a mutex warning at process exit; the three final runs exited cleanly. The isolated DHT GUI pair negotiated HEVC and confirmed hevc_qsv with D3D11 video-processor input, zero GPU input fallbacks, and Controller playback. The serving H.264 Host stayed connected during testing. After deployment, the physical Controller reconnected and negotiated HEVC at the 80% budget. The Host confirmed QSV GPU input with zero input fallbacks, encoding failures and transmission failures at verification. Ryan confirmed the picture looked normal on the Controller. A matched-scene H.264 versus HEVC comparison was not recorded.
+
 ## 2026-12-01 — HEVC bitrate budget
 
-Raised the Host HEVC target and floor from 70% to 80% following reported desktop softness. At 1080p30 the configured target rises from 3483 to 3980 kbps. Windows Debug built, both focused encoder CTests and all six comparison-tool cases passed. The diagnostic x265 round trip passed. The hardware HEVC round trip skipped after encoder open failed on this Host. The local DHT dual-GUI run passed strict desktop capture and playback on H.264 fallback (298 encoded, 297 transmitted, 245 presented). The screenshot check accepts the current and legacy window titles. Controller-side HEVC visual evaluation is pending.
+Raised the Host HEVC target and floor from 70% to 80% following reported desktop softness. At 1080p30 the configured target rises from 3483 to 3980 kbps. Windows Debug built, both focused encoder CTests and all six comparison-tool cases passed. The diagnostic x265 round trip passed. The hardware HEVC round trip skipped after encoder open failed on this Host. The local DHT dual-GUI run passed strict desktop capture and playback on H.264 fallback (298 encoded, 297 transmitted, 245 presented). The screenshot check accepts the current and legacy window titles. The later QSV deployment and Controller visual check are recorded above.
 
 ## 2026-11-26 — Codex is not a required independent reviewer
 

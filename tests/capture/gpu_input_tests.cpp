@@ -337,6 +337,68 @@ TEST(QsvInputHardware, MappedPoolPreservesVisibleCropAcrossResizeAndDeviceRecove
     encoder.stop();
 }
 
+// Developer-invoked on a desktop with Intel QSV. A retained GPU-only capture
+// also exercises the conversion on a static desktop after a recovery request.
+TEST(QsvInputHardware, HevcEncodesRetainedDesktopTextureWithoutCpuPixels) {
+    EncoderBackendCapabilities capabilities;
+    HevcHardwareEncoderProbe probe;
+    std::string error;
+    ASSERT_TRUE(detect_encoder_backend_capabilities(&capabilities, &error)) << error;
+    ASSERT_TRUE(probe_hevc_hardware_encoders(capabilities, &probe));
+    ASSERT_TRUE(probe.quicksync.available) << probe.quicksync.detail;
+
+    WindowsCaptureSession capture;
+    CaptureSessionConfig config;
+    capture.configureEncoderInput(EncoderCodec::kHevc, EncoderBackendType::kQuickSync);
+    config.frame_delivery = CaptureFrameDelivery::kGpu;
+    config.fallback_enabled = false;
+    ASSERT_TRUE(capture.start(config, &error)) << error;
+    auto frame = capture.acquireFrame();
+    ASSERT_TRUE(frame);
+    ASSERT_TRUE(capture.captureFrame(frame.get(), &error)) << error;
+    ASSERT_TRUE(frame->native_handle);
+    ASSERT_TRUE(frame->data.empty());
+    ASSERT_EQ(detect_captured_frame_adapter_vendor(*frame), CaptureAdapterVendor::kIntel);
+
+    EncoderProfileRequest request;
+    request.width = frame->width;
+    request.height = frame->height;
+    request.fps = 30;
+    request.preferred_codec = EncoderCodec::kHevc;
+    EncoderBackendBridgeRequest bridge;
+    bridge.codec = EncoderCodec::kHevc;
+    bridge.preferred_backend = EncoderBackendType::kQuickSync;
+    bridge.allow_hardware_fallback = false;
+    EncoderBackendBridgePlan plan;
+    EncoderExecutionSession encoder;
+    ASSERT_TRUE(start_encoder_execution_from_bridge(request, bridge, &encoder, &plan, &error)) << error;
+    for (unsigned i = 0; i < 5; ++i) {
+        if (i == 4) encoder.request_keyframe();
+        EncodedFramePacket packet;
+        ASSERT_TRUE(encoder.encode_bgra_frame(*frame, 1000 + 33 * i, &packet, &error)) << error;
+        ASSERT_EQ(packet.codec, EncoderCodec::kHevc);
+        ASSERT_FALSE(packet.payload.empty());
+        if (i == 4) {
+            ASSERT_TRUE(packet.keyframe);
+            redclaw::render::FfmpegVideoFrameDecoder decoder;
+            decoder.force_software_decode();
+            redclaw::render::DecodedVideoFrame decoded;
+            bool ready = false;
+            ASSERT_TRUE(decoder.decode_frame_view(redclaw::render::EncodedVideoCodec::kHevc,
+                request.width, request.height, packet.timestamp_ms, packet.keyframe,
+                packet.payload.data(), packet.payload.size(), &ready, &decoded, &error)) << error;
+            EXPECT_TRUE(ready);
+            EXPECT_EQ(decoded.width, request.width);
+            EXPECT_EQ(decoded.height, request.height);
+        }
+    }
+    const auto diag = encoder.diagnostics();
+    EXPECT_TRUE(diag.hardware_frame_input_confirmed);
+    EXPECT_TRUE(diag.d3d11_video_processor_scaling_active);
+    EXPECT_EQ(diag.hardware_input_fallback_count, 0U);
+    EXPECT_EQ(capture.telemetry().gpu_readback_count, 0U);
+}
+
 class GpuInputRealCapture : public ::testing::TestWithParam<CaptureBackendType> {};
 TEST_P(GpuInputRealCapture, ConfirmedFramesAvoidDesktopReadbackAcrossRestart) {
     WindowsCaptureSession capture;

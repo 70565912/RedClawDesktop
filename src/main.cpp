@@ -7051,6 +7051,7 @@ int run_runtime_mode(
             stream_encoder_started_at_ms = now_steady_ms();
             stream_encoder_start_retry_after_ms = 0;
             const auto encoder_diagnostics = stream_encoder_session.diagnostics();
+            stream_capture_session.configureEncoderInput(selected_codec, encoder_diagnostics.backend);
             {
                 const auto& negotiated = opening_negotiation;
                 const std::string codec_name = selected_codec == redclaw::capture::EncoderCodec::kHevc ? "hevc" : "h264";
