@@ -6268,6 +6268,12 @@ int run_runtime_mode(
             }
         }
 
+        if (stream_capture_started && stream_capture_session.encoderInputRestartPending()
+            && !stream_capture_gate.snapshot().navigation_pending) {
+            stream_capture_gate.begin_geometry_change(redclaw::capture::CaptureGeometryChange::kEncoderDevice, now_steady_ms());
+            stream_capture_session.stop();
+            stream_capture_started = false;
+        }
         if (!stream_capture_started) {
             redclaw::capture::CaptureSessionConfig capture_config;
             if (process_logger) {

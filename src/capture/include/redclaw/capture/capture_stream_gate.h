@@ -3,7 +3,7 @@
 #include <mutex>
 
 namespace redclaw::capture {
-enum class CaptureGeometryChange { kRegion, kDisplay };
+enum class CaptureGeometryChange { kRegion, kDisplay, kEncoderDevice };
 enum class CaptureStreamUpdate { kObservation, kAcquireTimeout };
 struct CaptureStreamSnapshot {
     CaptureAvailability availability = CaptureAvailability::kStopped;
@@ -24,7 +24,7 @@ public:
     void begin_geometry_change(CaptureGeometryChange change, std::uint64_t now_ms) {
         std::lock_guard lock(mutex_);
         ++state_.input_reset_revision;
-        if (change != CaptureGeometryChange::kDisplay) return;
+        if (change == CaptureGeometryChange::kRegion) return;
         if (state_.availability != CaptureAvailability::kRunning && !state_.navigation_pending) return;
         state_.navigation_pending = true;
         navigation_generation_ = state_.generation;

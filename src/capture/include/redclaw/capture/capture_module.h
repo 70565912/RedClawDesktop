@@ -567,6 +567,8 @@ public:
 	void retryCapture();
     // May be called by the encoder; applied by capture at the next frame boundary.
     void configureFrameDelivery(CaptureFrameDelivery delivery);
+    // Capture worker restarts at a planned generation boundary.
+    bool encoderInputRestartPending() const;
     void configureEncoderInput(EncoderCodec codec, EncoderBackendType backend);
 	void stop();
 	bool isRunning() const;

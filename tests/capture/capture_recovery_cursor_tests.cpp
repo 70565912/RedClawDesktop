@@ -494,6 +494,42 @@ TEST_F(CaptureSessionRecovery, TransientFailureAlsoInvalidatesOldFrameGeneration
     EXPECT_GT(frame.capture_generation, old_generation);
     EXPECT_EQ(attempts.size(), 1U);
 }
+TEST_F(CaptureSessionRecovery, EncoderRouteChangeRetainsConsentUntilNewFrameIsPresented) {
+    steps = {{dda}, {wgc}};
+    CaptureStreamGate gate;
+    ASSERT_TRUE(session.start({}));
+    ASSERT_TRUE(capture());
+    gate.update(CaptureAvailability::kRunning, frame.capture_generation);
+    gate.submitted_keyframe(frame.capture_generation, 10);
+    gate.presented(10, 1);
+    const auto pause_revision = gate.snapshot().input_pause_revision;
+    session.configureEncoderInput(EncoderCodec::kHevc, EncoderBackendType::kQuickSync);
+    ASSERT_TRUE(session.encoderInputRestartPending());
+    gate.begin_geometry_change(CaptureGeometryChange::kEncoderDevice, 2);
+    session.stop();
+    ASSERT_TRUE(session.start({}));
+    ASSERT_FALSE(session.encoderInputRestartPending());
+    gate.started_capture(session.telemetry().generation);
+    ASSERT_TRUE(capture());
+    gate.update(CaptureAvailability::kRunning, frame.capture_generation);
+    EXPECT_TRUE(gate.snapshot().navigation_pending);
+    ASSERT_TRUE(gate.submitted_keyframe(frame.capture_generation, 20));
+    EXPECT_FALSE(gate.presented(10, 3));
+    EXPECT_TRUE(gate.presented(20, 4));
+    EXPECT_FALSE(gate.snapshot().navigation_pending);
+    EXPECT_EQ(gate.snapshot().input_pause_revision, pause_revision);
+    EXPECT_EQ(attempts, (std::vector{dda, wgc}));
+}
+TEST_F(CaptureSessionRecovery, PreferredQsvWgcFailureRestoresDefaultBackendOrder) {
+    steps = {{wgc, 0, {0x887A0005U}}, {dda, 0x80004005U}, {wgc, 0, {0}}};
+    CaptureSessionConfig config;
+    config.max_consecutive_failures_before_fallback = 1;
+    session.configureEncoderInput(EncoderCodec::kHevc, EncoderBackendType::kQuickSync);
+    ASSERT_TRUE(session.start(config));
+    EXPECT_FALSE(capture());
+    ASSERT_TRUE(capture());
+    EXPECT_EQ(attempts, (std::vector{wgc, dda, wgc}));
+}
 TEST_F(CaptureSessionRecovery, WgcFailureTriesGdi) {
     steps = {{dda, 0x80070005U}, {wgc, 0, {0x80004005U}}, {gdi, 0, {0}}};
     CaptureSessionConfig config; config.max_consecutive_failures_before_fallback = 1;
