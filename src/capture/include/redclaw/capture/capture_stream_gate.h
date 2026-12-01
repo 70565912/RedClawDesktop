@@ -14,6 +14,18 @@ struct CaptureStreamSnapshot {
     std::uint64_t navigation_timeout_revision = 0;
     std::uint64_t input_reset_revision = 0;
     bool navigation_pending = false;
+    CaptureGeometryChange navigation_change = CaptureGeometryChange::kDisplay;
+
+    // Capture status is optional in a source-activity notice. Only the Host knows
+    // about an encoder restart. Advertising an unpresented generation to a v1
+    // Controller would revoke consent even though the Host already fences input.
+    std::uint32_t capture_status_v1() const {
+        if (availability == CaptureAvailability::kPaused) return 3;
+        if (navigation_pending) return navigation_change == CaptureGeometryChange::kEncoderDevice ? 0 : 1;
+        const bool expired = !presented && navigation_timeout_revision != 0
+            && navigation_timeout_revision == input_pause_revision;
+        return availability == CaptureAvailability::kRunning && !expired ? 1 : 2;
+    }
 };
 // Owns the boundary between the capture worker, encoder and presentation ACK.
 // Input authorization remains in RemoteInputSession, including explicit re-arm.
@@ -27,6 +39,7 @@ public:
         if (change == CaptureGeometryChange::kRegion) return;
         if (state_.availability != CaptureAvailability::kRunning && !state_.navigation_pending) return;
         state_.navigation_pending = true;
+        state_.navigation_change = change;
         navigation_generation_ = state_.generation;
         navigation_start_generation_ = 0;
         navigation_deadline_ms_ = now_ms + kNavigationTimeoutMs;

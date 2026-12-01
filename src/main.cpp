@@ -3600,20 +3600,15 @@ int run_runtime_mode(
         message.media_budget_waiting = stream_media_pacer.telemetry().rejected_wire_bytes != 0;
         if (peer_capture_status_version.load() >= 1) {
             const auto capture = stream_capture_gate.snapshot();
-            message.capture_status_version = 1;
             message.source_activity_revision = std::max<std::uint64_t>(1, message.source_activity_revision);
             message.stream_geometry_revision = std::max<std::uint64_t>(1, message.stream_geometry_revision);
             message.rate_revision = std::max<std::uint64_t>(1, message.rate_revision);
+            const auto status = capture.capture_status_v1();
+            if (status == 0) return message;
+            message.capture_status_version = 1;
+            message.capture_status = status;
             message.capture_generation = capture.generation;
             message.capture_first_frame_id = capture.first_frame_id;
-            // Capture-status v1 already represents planned first-frame waits as running
-            // with no frame ID. Publishing recovering here makes older Controllers re-arm.
-            const bool expired_unpresented = !capture.navigation_pending && !capture.presented
-                && capture.navigation_timeout_revision != 0
-                && capture.navigation_timeout_revision == capture.input_pause_revision;
-            message.capture_status = capture.availability == redclaw::capture::CaptureAvailability::kPaused ? 3U
-                : capture.navigation_pending || (!expired_unpresented
-                    && capture.availability == redclaw::capture::CaptureAvailability::kRunning) ? 1U : 2U;
         }
         return message;
     };
