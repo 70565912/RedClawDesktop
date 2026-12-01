@@ -494,6 +494,80 @@ TEST_F(CaptureSessionRecovery, TransientFailureAlsoInvalidatesOldFrameGeneration
     EXPECT_GT(frame.capture_generation, old_generation);
     EXPECT_EQ(attempts.size(), 1U);
 }
+TEST_F(CaptureSessionRecovery, EncoderRouteChangeRetainsConsentUntilNewFrameIsPresented) {
+    steps = {{dda}, {wgc}};
+    CaptureStreamGate gate;
+    redclaw::ui::CapturePlaybackState controller;
+    const auto observe_status = [&] {
+        const auto capture = gate.snapshot();
+        redclaw::protocol::StreamControlMessageV1 notice;
+        notice.capture_status = capture.capture_status_v1();
+        if (notice.capture_status != 0) {
+            notice.capture_status_version = 1;
+            notice.capture_generation = capture.generation;
+            notice.capture_first_frame_id = capture.first_frame_id;
+        }
+        controller.observe(notice);
+    };
+    ASSERT_TRUE(session.start({}));
+    ASSERT_TRUE(capture());
+    gate.update(CaptureAvailability::kRunning, frame.capture_generation);
+    gate.submitted_keyframe(frame.capture_generation, 10);
+    gate.presented(10, 1);
+    controller.presented(10);
+    observe_status();
+    ASSERT_TRUE(controller.request_control());
+    const auto pause_revision = gate.snapshot().input_pause_revision;
+    session.configureEncoderInput(EncoderCodec::kHevc, EncoderBackendType::kQuickSync);
+    ASSERT_TRUE(session.encoderInputRestartPending());
+    gate.begin_geometry_change(CaptureGeometryChange::kEncoderDevice, 2);
+    session.stop();
+    ASSERT_TRUE(session.start({}));
+    ASSERT_FALSE(session.encoderInputRestartPending());
+    gate.started_capture(session.telemetry().generation);
+    ASSERT_TRUE(capture());
+    gate.update(CaptureAvailability::kRunning, frame.capture_generation);
+    EXPECT_TRUE(gate.snapshot().navigation_pending);
+    ASSERT_TRUE(gate.submitted_keyframe(frame.capture_generation, 20));
+    observe_status(); // Status arrives before the new frame.
+    EXPECT_TRUE(controller.control_allowed());
+    EXPECT_EQ(gate.snapshot().capture_status_v1(), 0U);
+    EXPECT_FALSE(gate.presented(10, 3));
+    controller.presented(20);
+    EXPECT_TRUE(gate.presented(20, 4));
+    observe_status();
+    EXPECT_EQ(controller.generation(), frame.capture_generation);
+    EXPECT_TRUE(controller.control_allowed());
+    EXPECT_FALSE(gate.snapshot().navigation_pending);
+    EXPECT_EQ(gate.snapshot().input_pause_revision, pause_revision);
+    EXPECT_EQ(attempts, (std::vector{dda, wgc}));
+}
+TEST(CaptureRecovery, EncoderRestartTimeoutAndDeviceFailurePublishUnavailability) {
+    for (bool device_failure : {false, true}) {
+        CaptureStreamGate gate;
+        gate.update(CaptureAvailability::kRunning, 1);
+        gate.begin_geometry_change(CaptureGeometryChange::kEncoderDevice, 1);
+        gate.started_capture(2);
+        gate.update(CaptureAvailability::kRunning, 2);
+        if (device_failure) {
+            gate.update(CaptureAvailability::kPaused, 2);
+            EXPECT_EQ(gate.snapshot().capture_status_v1(), 3U);
+        } else {
+            EXPECT_EQ(gate.input_snapshot(1 + CaptureStreamGate::kNavigationTimeoutMs).capture_status_v1(), 2U);
+        }
+        EXPECT_FALSE(gate.snapshot().navigation_pending);
+    }
+}
+TEST_F(CaptureSessionRecovery, PreferredQsvWgcFailureRestoresDefaultBackendOrder) {
+    steps = {{wgc, 0, {0x887A0005U}}, {dda, 0x80004005U}, {wgc, 0, {0}}};
+    CaptureSessionConfig config;
+    config.max_consecutive_failures_before_fallback = 1;
+    session.configureEncoderInput(EncoderCodec::kHevc, EncoderBackendType::kQuickSync);
+    ASSERT_TRUE(session.start(config));
+    EXPECT_FALSE(capture());
+    ASSERT_TRUE(capture());
+    EXPECT_EQ(attempts, (std::vector{wgc, dda, wgc}));
+}
 TEST_F(CaptureSessionRecovery, WgcFailureTriesGdi) {
     steps = {{dda, 0x80070005U}, {wgc, 0, {0x80004005U}}, {gdi, 0, {0}}};
     CaptureSessionConfig config; config.max_consecutive_failures_before_fallback = 1;

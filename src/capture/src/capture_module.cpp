@@ -709,6 +709,12 @@ bool encoder_supports_pixel_format(const AVCodec* codec, AVPixelFormat pixel_for
 AVPixelFormat resolve_encoder_cpu_pixel_format(
     const AVCodec* codec,
     EncoderBackendType backend) {
+    // Match the QSV HEVC video-processor output during probe and initial open.
+    // Some Intel drivers reject BGRA even when FFmpeg lists it for hevc_qsv.
+    if (backend == EncoderBackendType::kQuickSync && codec != nullptr
+        && codec->id == AV_CODEC_ID_HEVC && encoder_supports_pixel_format(codec, AV_PIX_FMT_NV12)) {
+        return AV_PIX_FMT_NV12;
+    }
     if (encoder_supports_pixel_format(codec, AV_PIX_FMT_BGRA)) {
         return AV_PIX_FMT_BGRA;
     }
@@ -4105,7 +4111,15 @@ WgcThreadApartment& current_wgc_thread_apartment() {
 }
 
 class WgcCaptureBackend final : public ICaptureBackend {
+    struct CallbackLease {
+        std::mutex mutex;
+        WgcCaptureBackend* owner = nullptr;
+    };
+    std::shared_ptr<CallbackLease> callback_lease_;
+    const bool prefer_qsv_device_;
 public:
+    explicit WgcCaptureBackend(bool prefer_qsv_device) : prefer_qsv_device_(prefer_qsv_device) {}
+    ~WgcCaptureBackend() override { stop(); }
     bool start(const CaptureSessionConfig& config, std::string* error_detail) override {
         stop();
 
@@ -4167,9 +4181,27 @@ public:
                 config.adapter_index, &selected_adapter));
             ComPtr<IDXGIAdapter> adapter;
             winrt::check_hresult(selected_adapter.As(&adapter));
+            // Keep adapter for EnumOutputs: the frame-pool device and the
+            // monitor owner need not be the same on a hybrid laptop.
+            ComPtr<IDXGIAdapter1> frame_adapter = selected_adapter;
+            if (prefer_qsv_device_) {
+                DXGI_ADAPTER_DESC1 desc{};
+                winrt::check_hresult(selected_adapter->GetDesc1(&desc));
+                if (desc.VendorId != kDxgiVendorIdIntel) {
+                    for (UINT i = 0; ; ++i) {
+                        ComPtr<IDXGIAdapter1> candidate;
+                        winrt::check_hresult(factory->EnumAdapters1(i, &candidate));
+                        winrt::check_hresult(candidate->GetDesc1(&desc));
+                        if (desc.VendorId == kDxgiVendorIdIntel && !(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+                            frame_adapter = std::move(candidate);
+                            break;
+                        }
+                    }
+                }
+            }
             start_stage = CaptureFailureStage::kCreateDevice;
             winrt::check_hresult(D3D11CreateDevice(
-                adapter.Get(),
+                frame_adapter.Get(),
                 D3D_DRIVER_TYPE_UNKNOWN,
                 nullptr,
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -4274,11 +4306,14 @@ public:
                 desktop_geometry_revision_,
                 &output_desc);
 
+            callback_lease_ = std::make_shared<CallbackLease>();
+            callback_lease_->owner = this;
             frame_arrived_token_ = frame_pool_.FrameArrived(
-                [this](
+                [lease = callback_lease_](
                     const winrt::Windows::Graphics::Capture::Direct3D11CaptureFramePool& sender,
                     const winrt::Windows::Foundation::IInspectable&) noexcept {
-                    on_frame_arrived(sender);
+                    std::lock_guard lock(lease->mutex);
+                    if (lease->owner) lease->owner->on_frame_arrived(sender);
                 });
             capture_session_.StartCapture();
         } catch (const winrt::hresult_error& exception) {
@@ -4578,6 +4613,10 @@ public:
     }
 
     void stop() override {
+        if (auto lease = std::move(callback_lease_)) {
+            std::lock_guard lock(lease->mutex);
+            lease->owner = nullptr;
+        }
         {
             std::lock_guard lock(frame_mutex_);
             stopping_ = true;
@@ -5304,6 +5343,7 @@ public:
     bool start(const CaptureSessionConfig& config, std::string* error_detail) {
         stop();
         config_ = config;
+        qsv_selected_ = qsv_requested_.load();
         frame_delivery_.store(config.frame_delivery);
         telemetry_.generation = ++generation_counter_;
         failure_evidence_.configure(config.local_evidence_directory);
@@ -5396,9 +5436,10 @@ public:
                     if (config_.fallback_enabled && failed_backend != CaptureBackendType::kGdiBitBlt) {
                         ++telemetry_.fallback_attempt_count;
                         std::string fallback_error;
-                        const auto next = failed_backend == CaptureBackendType::kDesktopDuplication
+                        const auto next = active_qsv_wgc_ ? CaptureBackendType::kDesktopDuplication
+                            : failed_backend == CaptureBackendType::kDesktopDuplication
                             ? CaptureBackendType::kWindowsGraphicsCapture : CaptureBackendType::kGdiBitBlt;
-                        (void)start_chain(next, &fallback_error);
+                        (void)start_chain(next, &fallback_error, false);
                     } else {
                         pause(telemetry_.last_failure);
                     }
@@ -5418,6 +5459,10 @@ public:
         update_success_telemetry(*frame);
         assign_error({}, error_detail);
         return true;
+    }
+    bool encoder_input_restart_pending() const { return qsv_requested_.load() != qsv_selected_; }
+    void configure_encoder_input(EncoderCodec codec, EncoderBackendType backend) {
+        qsv_requested_.store(codec == EncoderCodec::kHevc && backend == EncoderBackendType::kQuickSync);
     }
     void configure_frame_delivery(CaptureFrameDelivery delivery) {
         frame_delivery_.store(delivery);
@@ -5501,7 +5546,7 @@ private:
         failure_evidence_.record(failure, desktop_context_, active_backend_, config_);
     }
 
-    bool try_start(CaptureBackendType type) {
+    bool try_start(CaptureBackendType type, bool prefer_qsv_device = false) {
         // Recheck immediately before every candidate, including fallback.
         desktop_context_ = probe_desktop();
         if (desktop_context_.access != CaptureDesktopAccess::kOrdinary) {
@@ -5513,7 +5558,7 @@ private:
         if (test_hooks.backend) { candidate = test_hooks.backend(type); }
         else switch (type) {
         case CaptureBackendType::kDesktopDuplication: candidate = std::make_unique<DdaCaptureBackend>(); break;
-        case CaptureBackendType::kWindowsGraphicsCapture: candidate = std::make_unique<WgcCaptureBackend>(); break;
+        case CaptureBackendType::kWindowsGraphicsCapture: candidate = std::make_unique<WgcCaptureBackend>(prefer_qsv_device); break;
         case CaptureBackendType::kGdiBitBlt: candidate = std::make_unique<GdiCaptureBackend>(); break;
         default: return false;
         }
@@ -5531,6 +5576,7 @@ private:
         if (active_backend_ != CaptureBackendType::kUnknown && active_backend_ != type) {
             ++telemetry_.backend_switch_count;
         }
+        active_qsv_wgc_ = prefer_qsv_device;
         backend_ = std::move(candidate);
         active_backend_ = type;
         telemetry_.active_backend = type;
@@ -5539,8 +5585,20 @@ private:
         return true;
     }
 
-    bool start_chain(CaptureBackendType first, std::string* error_detail) {
+    bool start_chain(CaptureBackendType first, std::string* error_detail, bool try_encoder_preference = true) {
         telemetry_.availability = CaptureAvailability::kRecovering;
+        if (try_encoder_preference && qsv_selected_ && first == config_.preferred_backend) {
+            if (try_start(CaptureBackendType::kWindowsGraphicsCapture, true)) {
+                assign_error({}, error_detail);
+                return true;
+            }
+            if (telemetry_.availability == CaptureAvailability::kPaused || !config_.fallback_enabled) {
+                if (telemetry_.availability != CaptureAvailability::kPaused) pause(telemetry_.last_failure);
+                assign_error(telemetry_.last_fallback_reason, error_detail);
+                return false;
+            }
+            ++telemetry_.fallback_attempt_count;
+        }
         if (first == CaptureBackendType::kUnknown) { first = CaptureBackendType::kDesktopDuplication; }
         const CaptureBackendType order[] = {CaptureBackendType::kDesktopDuplication,
             CaptureBackendType::kWindowsGraphicsCapture, CaptureBackendType::kGdiBitBlt};
@@ -5622,6 +5680,9 @@ private:
     CaptureSessionConfig config_;
     CaptureBackendType active_backend_ = CaptureBackendType::kUnknown;
     CaptureBackendTelemetry telemetry_;
+    std::atomic<bool> qsv_requested_{false};
+    bool active_qsv_wgc_ = false;
+    bool qsv_selected_ = false; // Capture thread only.
     std::atomic<CaptureFrameDelivery> frame_delivery_{CaptureFrameDelivery::kCpu};
     std::uint32_t black_frame_count_ = 0;
     std::uint64_t last_frame_hash_ = 0;
@@ -5654,6 +5715,12 @@ bool WindowsCaptureSession::captureFrame(CapturedFrame* frame, std::string* erro
 }
 
 void WindowsCaptureSession::retryCapture() { impl_->retry_capture(); }
+
+bool WindowsCaptureSession::encoderInputRestartPending() const { return impl_->encoder_input_restart_pending(); }
+
+void WindowsCaptureSession::configureEncoderInput(EncoderCodec codec, EncoderBackendType backend) {
+    impl_->configure_encoder_input(codec, backend);
+}
 
 void WindowsCaptureSession::configureFrameDelivery(CaptureFrameDelivery delivery) {
     impl_->configure_frame_delivery(delivery);
@@ -5766,6 +5833,8 @@ public:
 
     void stop() {}
     void retry_capture() {}
+    bool encoder_input_restart_pending() const { return false; }
+    void configure_encoder_input(EncoderCodec, EncoderBackendType) {}
     void configure_frame_delivery(CaptureFrameDelivery) {}
     bool is_running() const { return false; }
     CaptureBackendType active_backend() const { return CaptureBackendType::kUnknown; }
@@ -5791,6 +5860,12 @@ bool WindowsCaptureSession::captureFrame(CapturedFrame* frame, std::string* erro
 }
 
 void WindowsCaptureSession::retryCapture() { impl_->retry_capture(); }
+
+bool WindowsCaptureSession::encoderInputRestartPending() const { return impl_->encoder_input_restart_pending(); }
+
+void WindowsCaptureSession::configureEncoderInput(EncoderCodec codec, EncoderBackendType backend) {
+    impl_->configure_encoder_input(codec, backend);
+}
 
 void WindowsCaptureSession::configureFrameDelivery(CaptureFrameDelivery delivery) {
     impl_->configure_frame_delivery(delivery);
