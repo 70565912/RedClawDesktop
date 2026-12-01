@@ -7,7 +7,7 @@ Decision: [D10](../../DECISIONS.md#d10--hevc-is-preferred-when-both-peers-have-h
 - Host HEVC target and floor = 80% of the H.264 interactive budget for the same pixels and FPS (`kHevcBitratePercentOfH264` in `src/capture/include/redclaw/capture/capture_module.h`). The 400 kbps absolute floor and the 1.2x max/target ratio are unchanged.
 - Ryan raised the budget from 70% after observing softer desktop detail. The 80% target awaits a visual comparison on the same scenes.
 - Worked values from `test_hevc_budget_is_lower_than_h264_for_the_same_pixels`: 1920x1080 at 30 FPS is 4976 kbps for H.264 and 3980 kbps for HEVC. The interactive floor for 1680x1050 at 30 FPS is 3386 kbps for HEVC.
-- Because the rate controller is given the lower target, a wire bitrate near 80% of H.264 is expected by construction. **What the measurement decides is whether picture quality stays comparable at that bitrate**, plus the latency, CPU/GPU, and keyframe-size side effects.
+- Where the 400 kbps floor does not bind, the configured target ratio is about 0.80. At 400×300 and 30 FPS both targets are 400 kbps. Measure the wire bitrate for each scene and compare picture quality, latency, CPU/GPU load and keyframe sizes.
 
 ## Procedure
 
@@ -38,7 +38,7 @@ Keep generated reports local; they contain endpoint data. Record the summary (ra
 
 ## Pass / adjust rules
 
-- Comparable quality and latency at a measured HEVC/H.264 wire bitrate ratio near 0.80: keep 80%.
+- Keep 80% if comparable scenes maintain quality and latency while saving bandwidth. Interpret the measured wire ratio against the configured targets for that viewport, including the 400 kbps floor.
 - Visibly worse quality: raise `kHevcBitratePercentOfH264` and re-run.
 - Same quality with headroom: a lower value can be tried, one step at a time, with a re-run.
 - HEVC encode p95, frame-age p95, or Host CPU clearly worse than H.264: record it; the `h264` rollback stays available while it is investigated.
