@@ -181,6 +181,11 @@ struct MediaTransportEstimator::Impl {
     mutable std::mutex mutex;
     std::size_t sent_capacity = 0;
     std::deque<SentMediaTransportPacket> sent;
+    struct EarlyFeedback {
+        MediaTransportFeedbackBatch batch;
+        std::uint64_t received_us, current_revision;
+    };
+    std::optional<EarlyFeedback> early_feedback;
     std::deque<AckSample> acknowledged_window;
     std::deque<OutcomeSample> outcome_window;
     std::uint64_t last_sent_sequence = 0;
@@ -371,14 +376,6 @@ bool MediaTransportEstimator::record_sent(const SentMediaTransportPacket& packet
     if (packet.transport_sequence <= impl_->last_sent_sequence) {
         return false;
     }
-    if (impl_->sent.size() == impl_->sent_capacity) {
-        impl_->abandon_probe_packet(impl_->sent.front());
-        const auto evicted_bytes = impl_->sent.front().wire_bytes;
-        impl_->in_flight_bytes -= evicted_bytes;
-        impl_->sent.pop_front();
-        ++impl_->expired_in_flight_packets;
-        impl_->expired_in_flight_bytes += evicted_bytes;
-    }
     impl_->sent.push_back(packet);
     if (packet.frame_id != impl_->last_sent_frame_id) {
         if (impl_->last_sent_frame_us != 0 && packet.steady_send_us >= impl_->last_sent_frame_us) {
@@ -390,7 +387,29 @@ bool MediaTransportEstimator::record_sent(const SentMediaTransportPacket& packet
     }
     impl_->last_sent_sequence = packet.transport_sequence;
     impl_->in_flight_bytes += packet.wire_bytes;
+    if (impl_->early_feedback) finish_early_feedback_locked(&packet);
+    if (impl_->sent.size() > impl_->sent_capacity) {
+        impl_->abandon_probe_packet(impl_->sent.front());
+        const auto evicted_bytes = impl_->sent.front().wire_bytes;
+        impl_->in_flight_bytes -= evicted_bytes;
+        impl_->sent.pop_front();
+        ++impl_->expired_in_flight_packets;
+        impl_->expired_in_flight_bytes += evicted_bytes;
+    }
     return true;
+}
+
+void MediaTransportEstimator::finish_early_feedback_locked(const SentMediaTransportPacket* packet) {
+    auto& early = *impl_->early_feedback;
+    // The serial sender can be inside exactly one handoff. A failed send,
+    // a different sequence, or an ACK predating handoff cannot prove receipt.
+    if (!packet || packet->transport_sequence != early.batch.arrivals.back().transport_sequence
+        || early.received_us < (packet->send_begin_us ? packet->send_begin_us : packet->steady_send_us)) {
+        early.batch.arrivals.pop_back();
+    }
+    if (!early.batch.arrivals.empty())
+        apply_validated_feedback_locked(early.batch, early.received_us, early.current_revision);
+    impl_->early_feedback.reset();
 }
 
 bool MediaTransportEstimator::apply_feedback(
@@ -401,11 +420,14 @@ bool MediaTransportEstimator::apply_feedback(
     if (feedback.feedback_id == 0
         || feedback.feedback_id <= impl_->last_feedback_id
         || feedback.observed_rate_revision == 0
-        || feedback.arrivals.empty()) {
+        || feedback.arrivals.empty() || feedback.arrivals.size() > kTransportFeedbackPacketLimit) {
         ++impl_->ignored_feedback;
         return false;
     }
     std::uint64_t previous_sequence = impl_->last_processed_sequence;
+    if (impl_->early_feedback) {
+        previous_sequence = impl_->early_feedback->batch.arrivals.back().transport_sequence;
+    }
     std::uint64_t previous_arrival_us = 0;
     for (const auto& arrival : feedback.arrivals) {
         if (arrival.transport_sequence <= previous_sequence
@@ -419,6 +441,24 @@ bool MediaTransportEstimator::apply_feedback(
         previous_arrival_us = arrival.receiver_steady_us;
     }
 
+    if (feedback.arrivals.size() > 1
+        && feedback.arrivals[feedback.arrivals.size() - 2].transport_sequence > impl_->last_sent_sequence) {
+        ++impl_->ignored_feedback;
+        return false;
+    }
+    if (impl_->early_feedback) finish_early_feedback_locked(nullptr);
+    impl_->last_feedback_id = feedback.feedback_id;
+    if (feedback.arrivals.back().transport_sequence > impl_->last_sent_sequence) {
+        // Keep the batch intact so one control message contributes one vote.
+        // Registration and ACK processing share this mutex, never the transport send.
+        impl_->early_feedback.emplace(Impl::EarlyFeedback{feedback, host_steady_us, current_rate_revision});
+        return feedback.observed_rate_revision == current_rate_revision;
+    }
+    return apply_validated_feedback_locked(feedback, host_steady_us, current_rate_revision);
+}
+
+bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTransportFeedbackBatch& feedback,
+    std::uint64_t host_steady_us, std::uint64_t current_rate_revision) {
     const bool revision_matches =
         feedback.observed_rate_revision == current_rate_revision;
 
@@ -559,7 +599,6 @@ bool MediaTransportEstimator::apply_feedback(
             impl_->prune(arrival.receiver_steady_us);
         }
     }
-    impl_->last_feedback_id = feedback.feedback_id;
     if (!revision_matches) {
         // Old-revision acknowledgements remain useful for retiring payload-free
         // sent metadata and bounding the pacer in-flight window. They must not,
@@ -599,7 +638,7 @@ MediaTransportEstimate MediaTransportEstimator::snapshot(
     result.last_sent_sequence = impl_->last_sent_sequence;
     result.oldest_in_flight_sent_us = impl_->sent.empty() ? 0 : impl_->sent.front().steady_send_us;
     result.feedback_sample_id = impl_->last_current_feedback_id;
-    if (impl_->timing_sample.feedback_id == result.feedback_sample_id
+    if (!impl_->early_feedback && impl_->timing_sample.feedback_id == result.feedback_sample_id
         && impl_->timing_sample.sent_rate_revision == impl_->last_feedback_rate_revision) {
         result.matched_feedback_id = result.feedback_sample_id;
         result.bounded_queue_excess_ms = impl_->timing_sample.raw_queue_ms - impl_->queue_delay_ms;
@@ -670,6 +709,7 @@ std::string format_media_transport_timing_sample(
 void MediaTransportEstimator::reset() {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->sent.clear();
+    impl_->early_feedback.reset();
     impl_->acknowledged_window.clear();
     impl_->outcome_window.clear();
     impl_->last_sent_sequence = 0;

@@ -9405,6 +9405,7 @@ int run_runtime_mode(
                             > receiver_stats.latest_displayable_frame_id
                             ? receiver_stats.latest_complete_frame_id - receiver_stats.latest_displayable_frame_id : 0,
                         .queue_trial_allowed = queue_trial_allowed,
+                        .presentation_feedback_available = receiver_stats.playback_feedback_version == 1,
                         .matched_feedback_id = transport_estimate.feedback_fresh ? transport_estimate.matched_feedback_id : 0,
                         .trial_blocked = receiver_stats.playback_paused || congestion_sample.local_backpressure || congestion_decision.reduce_fps
                             || (transport_estimate.feedback_fresh && transport_estimate.loss_per_mille != 0)

@@ -143,6 +143,7 @@ struct ReceiverDecodeCapacitySample {
     std::optional<std::uint64_t> pending_frames;
     // Only populated with independently healthy transport and visible playback.
     bool queue_trial_allowed = false;
+    bool presentation_feedback_available = false;
     std::uint64_t matched_feedback_id = 0;
     bool trial_blocked = false;
     std::uint64_t presented_frames = 0;
@@ -375,6 +376,9 @@ public:
     void reset();
 
 private:
+    bool apply_validated_feedback_locked(const MediaTransportFeedbackBatch& feedback,
+        std::uint64_t host_steady_us, std::uint64_t current_rate_revision);
+    void finish_early_feedback_locked(const SentMediaTransportPacket* packet);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

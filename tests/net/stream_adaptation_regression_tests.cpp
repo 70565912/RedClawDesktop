@@ -188,9 +188,9 @@ TEST(MediaTransportTiming, ClockOffsetAcrossSilentIntervalAndRealQueuesStayDisti
 }
 
 TEST(StreamAdaptationRegression, WarmSenderRecoversOnlyWithNewMatchedFeedbackAndVisibleProgress) {
-    enum class Path { prompt_ack, delayed_ack, real_queue, stalled_playback, no_trial, ambiguous_delay };
+    enum class Path { prompt_ack, delayed_ack, real_queue, stalled_playback, stalled_prompt_ack, no_trial, ambiguous_delay };
     for (auto path : {Path::prompt_ack, Path::delayed_ack, Path::real_queue, Path::stalled_playback,
-             Path::no_trial, Path::ambiguous_delay}) {
+             Path::stalled_prompt_ack, Path::no_trial, Path::ambiguous_delay}) {
         SCOPED_TRACE(static_cast<int>(path));
         MediaTransportEstimator estimator;
         MediaCongestionController network;
@@ -204,6 +204,7 @@ TEST(StreamAdaptationRegression, WarmSenderRecoversOnlyWithNewMatchedFeedbackAnd
         ReceiverDecodeCapacitySample play;
         play.revision_consistent = play.source_active = true;
         play.current_target_fps = 1;
+        play.presentation_feedback_available = true;
         play.maximum_target_fps = 30;
         play.window_ms = 1000;
         play.rate_revision = play.source_revision = 1;
@@ -214,7 +215,8 @@ TEST(StreamAdaptationRegression, WarmSenderRecoversOnlyWithNewMatchedFeedbackAnd
             const auto offset_us = path == Path::ambiguous_delay ? 90000 : 216000;
             const auto arrival = stamp + 80000000 + (after_gap ? offset_us : 0);
             auto span = 24000U;
-            if (after_gap && path != Path::prompt_ack) span += path == Path::real_queue ? 216000 : 100000;
+            if (after_gap && path != Path::prompt_ack && path != Path::stalled_prompt_ack)
+                span += path == Path::real_queue ? 216000 : 100000;
             ASSERT_TRUE(acknowledge_timing_packet(estimator, tick, stamp, arrival, play.rate_revision, span));
             if (tick <= 800) continue;
             send.now_steady_ms = (stamp + span) / 1000;
@@ -228,7 +230,8 @@ TEST(StreamAdaptationRegression, WarmSenderRecoversOnlyWithNewMatchedFeedbackAnd
                 && send.transport.bounded_queue_excess_ms * 1000ULL > policy.queue_allowance_us;
             play.media_queue_ms = send.transport.queue_delay_ms + send.transport.bounded_queue_excess_ms;
             play.reassembled_frames = play.decoded_frames = play.current_target_fps;
-            play.presented_frames = path == Path::stalled_playback ? 1 : play.current_target_fps;
+            const bool stalled = path == Path::stalled_playback || path == Path::stalled_prompt_ack;
+            play.presented_frames = stalled ? 1 : play.current_target_fps;
             const auto vote = receiver.update(play);
             const auto next = select_stream_target_fps(play.current_target_fps, false, policy, vote);
             const auto elapsed = tick - 800;
@@ -244,7 +247,7 @@ TEST(StreamAdaptationRegression, WarmSenderRecoversOnlyWithNewMatchedFeedbackAnd
             EXPECT_LE(two_at, 10U);
             EXPECT_GT(four_at, 0U);
             EXPECT_LE(four_at, 30U);
-        } else if (path == Path::stalled_playback) {
+        } else if (path == Path::stalled_playback || path == Path::stalled_prompt_ack) {
             EXPECT_GT(two_at, 0U);
             EXPECT_GT(rollback_at, two_at);
             EXPECT_LE(rollback_at - two_at, 15U);
@@ -253,6 +256,42 @@ TEST(StreamAdaptationRegression, WarmSenderRecoversOnlyWithNewMatchedFeedbackAnd
             EXPECT_EQ(two_at, 0U);
         }
     }
+}
+
+TEST(MediaTransportTiming, SparseAckDuringHandoffIsMatchedOnceAfterRegistration) {
+    MediaTransportEstimator estimator(1);
+    ASSERT_TRUE(estimator.record_sent({1, 1, 1000, 1, 100, false}));
+    const MediaTransportFeedbackBatch batch{1, 1, {{1, 10200}, {2, 11100}}};
+    ASSERT_TRUE(estimator.apply_feedback(batch, 2200, 1));
+    EXPECT_FALSE(estimator.apply_feedback(batch, 2250, 1));
+    EXPECT_FALSE(estimator.apply_feedback({2, 1, {{2, 11150}}}, 2250, 1));
+    SentMediaTransportPacket second{2, 2, 2300, 1, 100, false};
+    second.send_begin_us = 2000;
+    ASSERT_TRUE(estimator.record_sent(second));
+    ASSERT_TRUE(estimator.record_sent({3, 3, 3000, 1, 100, false}));
+    ASSERT_TRUE(estimator.apply_feedback({2, 1, {{3, 12200}}}, 3300, 1));
+    const auto estimate = estimator.snapshot(3300, 1);
+    EXPECT_EQ(estimate.acknowledged_packets, 3U);
+    EXPECT_EQ(estimate.lost_packets, 0U);
+    EXPECT_EQ(estimate.expired_in_flight_packets, 0U);
+    EXPECT_EQ(estimate.in_flight_bytes, 0U);
+    EXPECT_EQ(estimator.timing_snapshot()->sample_count, 3U);
+}
+
+TEST(MediaTransportTiming, EarlyFeedbackCannotAcknowledgeAFutureSendOrCrossAnEpoch) {
+    MediaTransportEstimator estimator;
+    ASSERT_TRUE(estimator.apply_feedback({1, 1, {{1, 9000}}}, 2000, 1));
+    SentMediaTransportPacket future{1, 1, 3000, 1, 100, false};
+    future.send_begin_us = 2900;
+    ASSERT_TRUE(estimator.record_sent(future));
+    EXPECT_EQ(estimator.snapshot(3100, 1).acknowledged_packets, 0U);
+    ASSERT_TRUE(estimator.apply_feedback({2, 1, {{1, 10100}, {2, 11000}}}, 4100, 1));
+    estimator.reset();
+    ASSERT_TRUE(estimator.record_sent({1, 1, 1000, 1, 100, false}));
+    ASSERT_TRUE(estimator.record_sent({2, 2, 1100, 1, 100, false}));
+    EXPECT_FALSE(estimator.timing_snapshot());
+    EXPECT_EQ(estimator.snapshot(4200, 1).acknowledged_packets, 0U);
+    EXPECT_EQ(estimator.snapshot(4200, 1).in_flight_bytes, 200U);
 }
 
 TEST(MediaTransportTiming, LatestAppliedPairSurvivesRetirementWithoutMutatingEstimates) {

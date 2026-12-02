@@ -106,7 +106,9 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     decoded_ += sample.decoded_frames;
     const bool trial_eligible = fresh_trial && !sample.trial_blocked && trial_cooldown_ms_ == 0
         && sample.presented_frames != 0 && sample.pending_frames.value_or(0) <= 1;
-    const bool may_increase = sample.network_stable || trial_eligible;
+    const bool stable_increase = sample.network_stable && (!sample.presentation_feedback_available
+        || (fresh_matched && !sample.trial_blocked && sample.presented_frames != 0));
+    const bool may_increase = trial_cooldown_ms_ == 0 && (stable_increase || trial_eligible);
     if (sample.hard_pressure) {
         healthy_ms_ = 0;
     } else if (may_increase) {
@@ -158,7 +160,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             1,
             sample.maximum_target_fps);
         if (stable_windows_ >= 5 && decision.target_fps < maximum_target_fps) {
-            if (!sample.network_stable) {
+            if (sample.presentation_feedback_available || !sample.network_stable) {
                 trial_ = {decision.target_fps, sample.media_queue_ms, sample.source_revision};
             }
             ++decision.target_fps;
