@@ -258,6 +258,28 @@ TEST(StreamAdaptationRegression, WarmSenderRecoversOnlyWithNewMatchedFeedbackAnd
     }
 }
 
+TEST(StreamAdaptationRegression, DisplayReportLagDoesNotUndoDeliveredTrial) {
+    for (bool stable : {false, true}) {
+        ReceiverDecodeCapacityController controller;
+        ReceiverDecodeCapacitySample sample;
+        sample.source_active = sample.revision_consistent = sample.playback_sample_valid = true;
+        sample.presentation_feedback_available = true;
+        sample.network_stable = stable;
+        sample.queue_trial_allowed = !stable;
+        sample.current_target_fps = 20;
+        sample.maximum_target_fps = 30;
+        sample.window_ms = 1000;
+        for (unsigned second = 1; second <= 15; ++second) {
+            sample.matched_feedback_id = second;
+            sample.reassembled_frames = sample.decoded_frames = sample.presented_frames = sample.current_target_fps;
+            sample.pending_frames = second % 5 == 0 ? 2 : 4;
+            const auto vote = controller.update(sample);
+            EXPECT_EQ(vote.target_fps, second < 5 ? 20U : second < 15 ? 21U : 22U);
+            sample.current_target_fps = vote.target_fps;
+        }
+    }
+}
+
 TEST(MediaTransportTiming, SparseAckDuringHandoffIsMatchedOnceAfterRegistration) {
     MediaTransportEstimator estimator(1);
     ASSERT_TRUE(estimator.record_sent({1, 1, 1000, 1, 100, false}));

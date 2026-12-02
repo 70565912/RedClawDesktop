@@ -73,8 +73,9 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 && (fresh_trial || sample.network_stable) && trial_.observed_ms >= 5000
                 && std::min(trial_.presented, trial_.decoded) * 2000
                     >= (2ULL * trial_.baseline_fps + 1) * trial_.observed_ms;
-            const bool backlog = sample.revision_consistent && sample.pending_frames.value_or(0) > 1;
-            if (!active || sample.hard_pressure || sample.trial_blocked || growing_queue || backlog
+            // The GUI reports frame IDs asynchronously. Judge delivery over the
+            // observation window; a single ID gap can coexist with full throughput.
+            if (!active || sample.hard_pressure || sample.trial_blocked || growing_queue
                 || (!delivered && trial_.elapsed_ms >= 15000)) {
                 decision.target_changed = true;
                 decision.target_fps = trial_.baseline_fps;
@@ -105,7 +106,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     reassembled_ += sample.reassembled_frames;
     decoded_ += sample.decoded_frames;
     const bool trial_eligible = fresh_trial && !sample.trial_blocked && trial_cooldown_ms_ == 0
-        && sample.presented_frames != 0 && sample.pending_frames.value_or(0) <= 1;
+        && sample.presented_frames != 0;
     const bool stable_increase = sample.network_stable && (!sample.presentation_feedback_available
         || (fresh_matched && !sample.trial_blocked && sample.presented_frames != 0));
     const bool may_increase = trial_cooldown_ms_ == 0 && (stable_increase || trial_eligible);

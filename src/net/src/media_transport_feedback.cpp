@@ -424,10 +424,9 @@ bool MediaTransportEstimator::apply_feedback(
         ++impl_->ignored_feedback;
         return false;
     }
-    std::uint64_t previous_sequence = impl_->last_processed_sequence;
-    if (impl_->early_feedback) {
-        previous_sequence = impl_->early_feedback->batch.arrivals.back().transport_sequence;
-    }
+    const auto& pending = impl_->early_feedback;
+    std::uint64_t previous_sequence = pending ? pending->batch.arrivals.back().transport_sequence
+                                              : impl_->last_processed_sequence;
     std::uint64_t previous_arrival_us = 0;
     for (const auto& arrival : feedback.arrivals) {
         if (arrival.transport_sequence <= previous_sequence
