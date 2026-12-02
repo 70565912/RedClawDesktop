@@ -30,8 +30,15 @@ std::uint32_t resolve_media_pacing_floor_kbps(
 
 MediaCongestionDecision MediaCongestionController::update(const MediaCongestionSample& sample) {
     std::lock_guard lock(mutex_);
+    const bool queue_vote = sample.native_send_queue_blocked
+        && (!latest_.native_send_queue_blocked
+            || (sample.transport.feedback_fresh && sample.transport.feedback_sample_id > periodic_ack_id_)
+            || (sample.rtt_fresh && sample.rtt_sample_id > periodic_rtt_id_));
+    if (sample.transport.feedback_fresh)
+        periodic_ack_id_ = std::max(periodic_ack_id_, sample.transport.feedback_sample_id);
+    if (sample.rtt_fresh) periodic_rtt_id_ = std::max(periodic_rtt_id_, sample.rtt_sample_id);
     latest_ = sample;
-    return update_locked(latest_);
+    return update_locked(latest_, queue_vote);
 }
 
 MediaCongestionDecision MediaCongestionController::on_feedback(
@@ -45,10 +52,11 @@ MediaCongestionDecision MediaCongestionController::on_feedback(
     const auto receiver_period = latest_.demand.receiver_frame_period_us;
     latest_.demand = demand;
     latest_.demand.receiver_frame_period_us = receiver_period;
-    return update_locked(latest_);
+    return update_locked(latest_, false);
 }
 
-MediaCongestionDecision MediaCongestionController::update_locked(const MediaCongestionSample& sample) {
+MediaCongestionDecision MediaCongestionController::update_locked(
+    const MediaCongestionSample& sample, bool native_queue_vote) {
     auto& d = decision_;
     ++d.decision_revision;
     d.probe = d.backoff = d.reduce_fps = d.isolated_loss = false;
@@ -95,8 +103,9 @@ MediaCongestionDecision MediaCongestionController::update_locked(const MediaCong
     }
     const bool sustained_loss = consecutive_loss_windows_ >= 3 && usable_rate
         && t.delivery_bitrate_kbps + variation < confirmed_rate_kbps_;
-    const bool pressure = sample.local_backpressure || queue_us > allowance || sustained_loss;
-    const bool severe = sample.local_backpressure || queue_us > allowance * 2;
+    const bool local_pressure = sample.local_backpressure || sample.native_send_queue_blocked;
+    const bool pressure = local_pressure || queue_us > allowance || sustained_loss;
+    const bool severe = local_pressure || queue_us > allowance * 2;
     if (new_feedback) {
         media_queue_pressure_rounds_ = usable_rate && media_queue_us > allowance
             ? std::min<std::uint32_t>(2, media_queue_pressure_rounds_ + 1) : 0;
@@ -143,14 +152,14 @@ MediaCongestionDecision MediaCongestionController::update_locked(const MediaCong
     const bool new_network_evidence
         = (new_feedback && (confirmed_media_pressure || sustained_loss))
         || (new_rtt && rtt_pressure_rounds_ >= 2);
-    const bool new_pressure_evidence = sample.local_backpressure || new_network_evidence;
+    const bool new_pressure_evidence = sample.local_backpressure || native_queue_vote || new_network_evidence;
     if (!pressure) {
         pressure_backoff_ = PressureBackoff::kNone;
     }
     const bool can_back_off = pressure_backoff_ == PressureBackoff::kNone
         || (pressure_backoff_ == PressureBackoff::kLocal && new_network_evidence);
     if (pressure && new_pressure_evidence && can_back_off
-        && (!probe_cancelled_for_pressure || sample.local_backpressure || sustained_loss)
+        && (!probe_cancelled_for_pressure || local_pressure || sustained_loss)
         && (last_backoff_sample_ms_ == 0
             || sample.now_steady_ms >= last_backoff_sample_ms_ + (horizon + 999) / 1000)) {
         // A single low delivery batch may be a keyframe burst or ACK gap.
@@ -187,13 +196,14 @@ MediaCongestionDecision MediaCongestionController::update_locked(const MediaCong
         ++backoff_count_;
         pressure_backoff_ = new_network_evidence ? PressureBackoff::kNetwork : PressureBackoff::kLocal;
         d.backoff = true;
-        d.reduce_fps = !sample.demand.resource_limited;
         d.reason = "measured_congestion_drain";
     }
     d.pressure = pressure ? (severe ? MediaNetworkPressure::kSevere : MediaNetworkPressure::kMild)
         : MediaNetworkPressure::kStable;
+    // A full native queue still gates sends while the peer is unreachable.
+    // Its unchanged level cannot establish ten independent capacity reductions.
     d.reduce_fps = pressure && !sample.demand.resource_limited
-        && (sample.local_backpressure || sustained_loss || confirmed_media_pressure
+        && (sample.local_backpressure || native_queue_vote || sustained_loss || confirmed_media_pressure
             || (new_rtt && rtt_pressure_rounds_ >= 2));
     // Never normalize sustained congestion into a larger acceptable queue.
     if (new_feedback && !pressure && t.loss_per_mille == 0
@@ -221,7 +231,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(const MediaCong
         && t.in_flight_bytes == 0 && sample.buffered_amount == 0;
     const bool media_demand = sample.demand.pending_bytes > kPacketBytes
         && sample.demand.token_limited && !sample.demand.resource_limited;
-    if (!pressure && sample.media_channel_open && !sample.local_backpressure
+    if (!pressure && sample.media_channel_open
         && recovery_probe_.phase != MediaRecoveryProbePhase::kProbing
         && sample.now_steady_ms >= next_probe_ms_
         && ((new_feedback && usable_rate && media_demand) || recovery_needed)) {
@@ -297,6 +307,7 @@ void MediaCongestionController::reset() {
     consecutive_loss_windows_ = rtt_pressure_rounds_ = media_queue_pressure_rounds_ = 0;
     probe_count_ = backoff_count_ = 0;
     last_transport_feedback_sample_id_ = last_rtt_sample_id_ = 0;
+    periodic_ack_id_ = periodic_rtt_id_ = 0;
     recovery_probe_ = {};
     recovery_probe_started_ms_ = last_backoff_sample_ms_ = last_network_drain_ms_ = 0;
     recovery_probe_original_rate_ = 0;

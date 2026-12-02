@@ -93,7 +93,7 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 
 Updated: 2026-12-02
 
-Long-session 1 FPS recovery passed the focused local regression gate. Physical cross-site long-session qualification remains open. See [progress](../../PROGRESS.md#2026-12-02--long-session-media-queue-and-frame-rate-recovery).
+Long-session 1 FPS recovery passed the initial local regression gate. A physical Controller disconnect exposed a separate stale send-queue and reconnect cadence issue. See [progress](../../PROGRESS.md#2026-12-02--long-session-media-queue-and-frame-rate-recovery).
 
 - `M06-T01` Host/Controller lifecycle, reconnect, and latest-frame semantics — baseline done; 2026-10-16 incident follow-up in-progress. Local automatic reconnect publishes requests successfully but receives only expired authoritative Host records, leaving the new runtime before ICE with no valid remote revision. Initial close cause and missing fresh Host publication remain unresolved; same-session Agent is disconnected and Host-local evidence is required. No runtime/network changes or build in this read-only phase; see the development log.
 - `M06-T02` Long-duration cross-site stability — planned.

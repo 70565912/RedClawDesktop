@@ -49,6 +49,7 @@ ReceiverAssemblyQuality evaluate_receiver_assembly_quality(
 
 ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     const ReceiverDecodeCapacitySample& sample) {
+    std::lock_guard lock(mutex_);
     ReceiverDecodeCapacityDecision decision;
     decision.target_fps = std::max<std::uint32_t>(1, sample.current_target_fps);
     decision.decrease_total = decrease_total_;
@@ -188,6 +189,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
 }
 
 void ReceiverDecodeCapacityController::reset() {
+    std::lock_guard lock(mutex_);
     trial_ = {};
     trial_cooldown_ms_ = last_trial_feedback_id_ = 0;
     pressure_windows_ = 0;

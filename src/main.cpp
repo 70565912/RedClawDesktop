@@ -86,12 +86,14 @@
 #include "runtime/runtime_options.h"
 #include "runtime/desktop_preview_output.h"
 #include "runtime/desktop_stream_counters.h"
+#include "runtime/stream_adaptive_control_state.h"
 #include "runtime/local_control_output.h"
 #include "runtime/input_qa_receipts.h"
 #include "runtime/runtime_loop_wake.h"
 
 namespace {
-constexpr std::uint32_t kDesktopStreamTargetFps = 30;
+using redclaw::runtime::kDesktopStreamTargetFps;
+using redclaw::runtime::StreamAdaptiveControlState;
 constexpr std::uint64_t kDesktopStreamFrameIntervalMs = 1000ULL / kDesktopStreamTargetFps;
 constexpr std::uint32_t kDesktopStreamCaptureAcquireTimeoutMs = 50;
 constexpr std::uint32_t kDesktopStreamCaptureIdleWaitMs = 50;
@@ -1775,52 +1777,6 @@ struct StreamRttTelemetry {
     std::uint32_t min_rtt_ms = 0;
     std::uint32_t max_rtt_ms = 0;
     std::uint32_t smoothed_rtt_ms = 0;
-};
-
-struct StreamAdaptiveControlState {
-    std::uint64_t rate_revision = 1;
-    std::uint32_t target_fps = kDesktopStreamTargetFps;
-    std::uint32_t target_bitrate_kbps = 0;
-    std::uint32_t target_max_bitrate_kbps = 0;
-    std::uint32_t applied_fps = 0;
-    std::uint32_t applied_bitrate_kbps = 0;
-    std::uint32_t applied_max_bitrate_kbps = 0;
-    std::uint32_t last_capture_fps_hint = 0;
-    std::uint32_t last_frame_present_fps_hint = 0;
-    std::uint32_t last_source_gap = 0;
-    std::uint32_t last_encode_budget_gap = 0;
-    std::uint32_t last_encoder_backpressure_delta = 0;
-    std::uint32_t last_transmit_failures_delta = 0;
-    std::uint32_t last_transmit_backpressure_delta = 0;
-    std::uint32_t last_receiver_assembly_loss_per_mille = 0;
-    redclaw::net::ReceiverAssemblyPressure last_receiver_assembly_pressure =
-        redclaw::net::ReceiverAssemblyPressure::kStable;
-    std::uint32_t last_receiver_decode_fps = 0;
-    std::uint32_t receiver_decode_pressure_windows = 0;
-    std::uint32_t receiver_decode_stable_windows = 0;
-    std::uint64_t receiver_decode_fps_decrease_total = 0;
-    std::uint64_t receiver_decode_fps_increase_total = 0;
-    std::uint32_t last_rtt_ms = 0;
-    std::uint32_t last_rtt_baseline_ms = 0;
-    std::uint32_t last_rtt_queue_delay_ms = 0;
-    std::uint32_t pressure_window_count = 0;
-    std::uint32_t relief_window_count = 0;
-    std::uint32_t encoder_restart_count = 0;
-    std::uint32_t fresh_feedback_count = 0;
-    std::uint32_t delayed_feedback_count = 0;
-    std::uint32_t expired_feedback_count = 0;
-    std::uint32_t stale_revision_feedback_count = 0;
-    std::uint32_t unknown_frame_feedback_count = 0;
-    std::uint32_t immediate_feedback_rate_change_count = 0;
-    std::uint32_t delayed_feedback_queued_count = 0;
-    std::uint32_t ignored_feedback_count = 0;
-    std::uint64_t last_feedback_age_ms = 0;
-    std::uint64_t last_rate_control_attempt_revision = 0;
-    std::uint64_t rate_control_restart_fallback_revision = 0;
-    std::uint64_t last_playback_starvation_ms = 0;
-    std::uint64_t last_reconfigure_ms = 0;
-    bool encoder_reconfigure_pending = false;
-    bool playback_starvation_pacing_active = false;
 };
 
 struct PendingIncompleteMediaFeedback {
@@ -8811,11 +8767,10 @@ int run_runtime_mode(
                     stream_qa_pending_incomplete_feedback.reset();
                     stream_rtt_telemetry_snapshot = {};
                     next_stream_rtt_ping_steady_ms = 0;
-                    stream_adaptive_control_snapshot.last_rtt_ms = 0;
-                    stream_adaptive_control_snapshot.last_rtt_baseline_ms = 0;
-                    stream_adaptive_control_snapshot.last_rtt_queue_delay_ms = 0;
-                    stream_adaptive_control_snapshot.pressure_window_count = 0;
-                    stream_adaptive_control_snapshot.relief_window_count = 0;
+                    stream_adaptive_control_snapshot.reset_for_new_peer();
+                    stream_receiver_stats_snapshot = {};
+                    last_stream_receiver_stats_snapshot = {};
+                    stream_data_channel_transport_stats_snapshot = {};
                     stream_transport_estimate_snapshot = {};
                     stream_congestion_decision_snapshot = {};
                     stream_counters.last_error.clear();
@@ -9345,11 +9300,12 @@ int run_runtime_mode(
                 congestion_sample.rtt_fresh = rtt_sample_fresh;
                 const auto admission_telemetry = stream_media_pacer.telemetry();
                 congestion_sample.local_backpressure = severe_receiver_damage
-                    || transmit_failures_delta > 0
-                    || media_transport_stats.send_blocked
+                    || transmit_failures_delta > 0;
+                congestion_sample.native_send_queue_blocked = media_transport_stats.send_blocked
                     || media_transport_stats.buffered_amount
                         >= std::max<std::size_t>(kDesktopStreamVideoFragmentPacketBytes,
                             admission_telemetry.buffered_limit_bytes);
+                const bool send_pressure = congestion_sample.local_backpressure || congestion_sample.native_send_queue_blocked;
                 congestion_sample.transport = transport_estimate;
                 congestion_sample.demand = admission_telemetry.demand();
                 congestion_sample.demand.target_fps = clamp_stream_target_fps(adaptive_control.target_fps);
@@ -9377,7 +9333,7 @@ int run_runtime_mode(
                 const bool queue_trial_allowed = recovery_path_healthy && !receiver_decode_network_stable
                     && transport_estimate.bounded_queue_excess_ms * 1000ULL > congestion_decision.queue_allowance_us
                     && receiver_stats.playback_feedback_version == 1
-                    && congestion_sample.media_channel_open && !congestion_sample.local_backpressure
+                    && congestion_sample.media_channel_open && !send_pressure
                     && !congestion_sample.demand.token_limited && !congestion_sample.demand.resource_limited
                     && !congestion_sample.recovery_budget_blocked && !congestion_decision.backoff
                     && !congestion_decision.reduce_fps && transport_estimate.loss_per_mille == 0
@@ -9407,7 +9363,7 @@ int run_runtime_mode(
                         .queue_trial_allowed = queue_trial_allowed,
                         .presentation_feedback_available = receiver_stats.playback_feedback_version == 1,
                         .matched_feedback_id = transport_estimate.feedback_fresh ? transport_estimate.matched_feedback_id : 0,
-                        .trial_blocked = receiver_stats.playback_paused || congestion_sample.local_backpressure || congestion_decision.reduce_fps
+                        .trial_blocked = receiver_stats.playback_paused || send_pressure || congestion_decision.reduce_fps
                             || (transport_estimate.feedback_fresh && transport_estimate.loss_per_mille != 0)
                             || (rtt_sample_fresh && !low_rtt_sample) || recent_playback_starvation,
                         .presented_frames = stream_total_delta(receiver_stats.rendered_frames,
@@ -9493,7 +9449,7 @@ int run_runtime_mode(
                               << " loss_per_mille=" << transport_estimate.loss_per_mille
                               << " in_flight=" << transport_estimate.in_flight_bytes
                               << " buffered=" << media_transport_stats.buffered_amount
-                              << " blocked=" << congestion_sample.local_backpressure
+                              << " blocked=" << send_pressure
                               << " encoder_pressure=" << encoder_backpressure_delta
                               << " network_pressure=" << static_cast<int>(congestion_decision.pressure)
                               << " capacity_mature=" << receiver_decode_capacity.valid
@@ -12366,6 +12322,10 @@ int run_runtime_mode(
                               << static_cast<int>(adaptive_control.last_receiver_assembly_pressure)
                               << " receiver_decode_fps="
                               << adaptive_control.last_receiver_decode_fps
+                              << " peer_decoded_total=" << last_stream_receiver_stats_snapshot.decoded_frames
+                              << " peer_presented_total=" << last_stream_receiver_stats_snapshot.rendered_frames
+                              << " peer_playback_version=" << last_stream_receiver_stats_snapshot.playback_feedback_version
+                              << " peer_playback_paused=" << last_stream_receiver_stats_snapshot.playback_paused
                               << " receiver_decode_pressure_windows="
                               << adaptive_control.receiver_decode_pressure_windows
                               << " receiver_decode_stable_windows="

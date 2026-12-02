@@ -170,6 +170,7 @@ public:
     void reset();
 
 private:
+    std::mutex mutex_;
     struct FrameRateTrial {
         std::uint32_t baseline_fps = 0, initial_queue_ms = 0;
         std::uint64_t source_revision = 0, elapsed_ms = 0, observed_ms = 0, presented = 0, decoded = 0;
@@ -411,6 +412,7 @@ struct MediaCongestionSample {
     std::uint64_t rtt_sample_id = 0;
     bool rtt_fresh = false;
     bool local_backpressure = false;
+    bool native_send_queue_blocked = false;
     MediaTransportEstimate transport;
     bool recovery_budget_blocked = false;
     bool media_channel_open = false;
@@ -468,7 +470,7 @@ public:
     void reset();
 
 private:
-    MediaCongestionDecision update_locked(const MediaCongestionSample& sample);
+    MediaCongestionDecision update_locked(const MediaCongestionSample& sample, bool native_queue_vote);
     std::mutex mutex_;
     MediaCongestionSample latest_;
     MediaCongestionDecision decision_;
@@ -484,6 +486,7 @@ private:
     std::uint32_t consecutive_loss_windows_ = 0;
     std::uint64_t probe_count_ = 0;
     std::uint64_t backoff_count_ = 0;
+    std::uint64_t periodic_ack_id_ = 0, periodic_rtt_id_ = 0;
     std::uint64_t last_transport_feedback_sample_id_ = 0;
     std::uint64_t last_rtt_sample_id_ = 0;
     MediaRecoveryProbe recovery_probe_;

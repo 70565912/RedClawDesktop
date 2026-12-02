@@ -2,6 +2,8 @@
 
 ## 2026-12-02 — Long-session media feedback
 
+The Host separates native queue occupancy from fresh send failures. A peer-session rebuild restores the starting submission cadence and clears obsolete receiver feedback. Physical regression coverage includes reconnecting a Controller to the same running Host.
+
 The pacer now records the local transport handoff start. The estimator pairs it with the control callback arrival for the same acknowledged fragment and exposes raw and bounded queue measurements. The receiver-capacity controller uses current-revision acknowledgements and playback counters for reversible frame-rate trials. See [progress](../../PROGRESS.md#2026-12-02--long-session-media-queue-and-frame-rate-recovery).
 
 ## 2026-12-01 — Intel HEVC desktop input
