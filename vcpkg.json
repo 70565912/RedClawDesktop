@@ -1,6 +1,6 @@
 {
   "name": "redclawdesktop",
-  "version-string": "0.1.13",
+  "version-string": "0.1.14",
   "dependencies": [
     "openssl",
     "boost-json",

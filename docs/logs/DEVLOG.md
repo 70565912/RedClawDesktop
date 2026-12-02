@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-02 — Windows x64 Developer Preview v0.1.14
+
+The operator accepted desktop clarity, stability and interactive response on two physical machines. The [release notes](../releases/v0.1.14.md) cover the changes since v0.1.13.
+
 ## 2026-12-02 — Long-session media feedback
 
 The Host separates native queue occupancy from fresh send failures. A peer-session rebuild restores the starting submission cadence and clears obsolete receiver feedback. Physical regression coverage includes reconnecting a Controller to the same running Host.
