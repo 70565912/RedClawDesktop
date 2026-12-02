@@ -1,6 +1,6 @@
 # Module Kanban
 
-Updated: 2026-12-01
+Updated: 2026-12-02
 
 This board tracks public project status. Detailed machine-specific evidence stays outside the repository. The v0.1.9 Developer Preview is published from `8c1c1d0`, with Release build, final coverage of 126 automatic suites after targeted test-fixture repairs, verified GitHub assets and passing cloud package smoke. Local Debug is updated and reconnected with a verified rollback bundle. The original source CI stopped before compilation on an AMD AMF archive hash mismatch; the verified dependency overlay below repairs that download while retaining integrity checks. The preceding v0.1.8 checkpoint has verified Release build, all 125 automatic CTest suites and local/GitHub package smoke. v0.1.7 remains the preceding navigation/input repair; v0.1.6 remains the optimization release and v0.1.5 the audio release. v0.1.4 remains the 2026-09-22 package. v0.1.3 remains the 2026-09-20 combined package; the operator selected current main and superseded the separate v0.1.2-first plan on 2026-09-20.
 
@@ -91,7 +91,9 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 
 ## M06 Session
 
-Updated: 2026-10-16
+Updated: 2026-12-02
+
+Long-session 1 FPS recovery passed the focused local regression gate. Physical cross-site long-session qualification remains open. See [progress](../../PROGRESS.md#2026-12-02--long-session-media-queue-and-frame-rate-recovery).
 
 - `M06-T01` Host/Controller lifecycle, reconnect, and latest-frame semantics — baseline done; 2026-10-16 incident follow-up in-progress. Local automatic reconnect publishes requests successfully but receives only expired authoritative Host records, leaving the new runtime before ICE with no valid remote revision. Initial close cause and missing fresh Host publication remain unresolved; same-session Agent is disconnected and Host-local evidence is required. No runtime/network changes or build in this read-only phase; see the development log.
 - `M06-T02` Long-duration cross-site stability — planned.

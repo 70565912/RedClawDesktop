@@ -5132,7 +5132,7 @@ int run_runtime_mode(
                     current_rate_revision = stream_adaptive_control_snapshot.rate_revision;
                     smoothed_rtt_ms = stream_rtt_telemetry_snapshot.smoothed_rtt_ms;
                 }
-                const std::uint64_t host_steady_us = now_steady_ms() * 1000ULL;
+                const std::uint64_t host_steady_us = received_monotonic_us;
                 const bool applied = stream_transport_estimator.apply_feedback(
                     feedback,
                     host_steady_us,
@@ -9364,9 +9364,7 @@ int run_runtime_mode(
                 congestion_sample.buffered_amount = media_transport_stats.buffered_amount;
                 const auto congestion_decision = stream_congestion_controller.update(
                     congestion_sample);
-                const bool receiver_decode_network_stable =
-                    congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable
-                    && transport_estimate.feedback_fresh
+                const bool recovery_path_healthy = transport_estimate.feedback_fresh
                     && !recent_playback_starvation
                     && transmit_failures_delta == 0
                     && transmit_backpressure_delta == 0
@@ -9374,6 +9372,18 @@ int run_runtime_mode(
                     && encode_budget_pressure
                         == redclaw::net::AvailableEncodeBudgetPressure::kStable
                     && low_rtt_sample;
+                const bool receiver_decode_network_stable = recovery_path_healthy
+                    && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable;
+                const bool queue_trial_allowed = recovery_path_healthy && !receiver_decode_network_stable
+                    && transport_estimate.bounded_queue_excess_ms * 1000ULL > congestion_decision.queue_allowance_us
+                    && receiver_stats.playback_feedback_version == 1
+                    && congestion_sample.media_channel_open && !congestion_sample.local_backpressure
+                    && !congestion_sample.demand.token_limited && !congestion_sample.demand.resource_limited
+                    && !congestion_sample.recovery_budget_blocked && !congestion_decision.backoff
+                    && !congestion_decision.reduce_fps && transport_estimate.loss_per_mille == 0
+                    && receiver_dropped_delta == 0 && receiver_reassembly_timeout_delta == 0
+                    && congestion_decision.recovery_probe.phase != redclaw::net::MediaRecoveryProbePhase::kProbing
+                    && rtt_signal.queue_delay_ms * 1000ULL <= congestion_decision.queue_allowance_us;
                 const auto receiver_decode_capacity =
                     stream_receiver_decode_capacity_controller.update({
                         .playback_sample_valid = redclaw::protocol::decode_capacity_feedback_is_valid(
@@ -9394,6 +9404,14 @@ int run_runtime_mode(
                         .pending_frames = receiver_stats.latest_complete_frame_id
                             > receiver_stats.latest_displayable_frame_id
                             ? receiver_stats.latest_complete_frame_id - receiver_stats.latest_displayable_frame_id : 0,
+                        .queue_trial_allowed = queue_trial_allowed,
+                        .matched_feedback_id = transport_estimate.feedback_fresh ? transport_estimate.matched_feedback_id : 0,
+                        .trial_blocked = receiver_stats.playback_paused || congestion_sample.local_backpressure || congestion_decision.reduce_fps
+                            || (transport_estimate.feedback_fresh && transport_estimate.loss_per_mille != 0)
+                            || (rtt_sample_fresh && !low_rtt_sample) || recent_playback_starvation,
+                        .presented_frames = stream_total_delta(receiver_stats.rendered_frames,
+                            last_stream_receiver_stats_snapshot.rendered_frames),
+                        .media_queue_ms = transport_estimate.queue_delay_ms + transport_estimate.bounded_queue_excess_ms,
                     });
                 stream_media_pacer.update_policy(
                     congestion_decision,
@@ -9480,6 +9498,7 @@ int run_runtime_mode(
                               << " capacity_mature=" << receiver_decode_capacity.valid
                               << " capacity_pressure=" << receiver_decode_capacity.pressure
                               << " recovery_healthy=" << receiver_decode_network_stable
+                              << " queue_trial_feedback=" << (queue_trial_allowed ? transport_estimate.matched_feedback_id : 0)
                               << " pacing_kbps=" << congestion_decision.pacing_bitrate_kbps
                               << " pacing_floor_kbps=" << congestion_decision.pacing_floor_kbps
                               << " pacing_cap_reason=" << congestion_decision.cap_reason << '\n';

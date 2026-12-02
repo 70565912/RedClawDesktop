@@ -114,7 +114,11 @@ bool MediaTransportFeedbackRecorder::record(
     observed_rate_revision_ = observed_rate_revision;
     pending_.push_back({transport_sequence, receiver_steady_us});
     if (next_feedback_due_us_ == 0) {
-        next_feedback_due_us_ = receiver_steady_us + kTransportFeedbackIntervalUs;
+        // When the previous ACK is already an interval old, sparse media can
+        // use this feedback slot immediately. Bursts still share one batch.
+        const auto interval_start = last_feedback_us_ == 0 ? receiver_steady_us
+            : std::min(last_feedback_us_, receiver_steady_us);
+        next_feedback_due_us_ = interval_start + kTransportFeedbackIntervalUs;
     }
     return true;
 }
@@ -135,6 +139,7 @@ std::optional<MediaTransportFeedbackBatch> MediaTransportFeedbackRecorder::take_
     MediaTransportFeedbackBatch feedback;
     feedback.feedback_id = next_feedback_id_++;
     feedback.observed_rate_revision = observed_rate_revision_;
+    last_feedback_us_ = receiver_steady_us;
     const std::size_t count = std::min(pending_.size(), kTransportFeedbackPacketLimit);
     feedback.arrivals.reserve(count);
     for (std::size_t index = 0; index < count; ++index) {
@@ -150,6 +155,7 @@ std::optional<MediaTransportFeedbackBatch> MediaTransportFeedbackRecorder::take_
 void MediaTransportFeedbackRecorder::reset() {
     next_feedback_id_ = 1;
     last_transport_sequence_ = 0;
+    last_feedback_us_ = 0;
     next_feedback_due_us_ = 0;
     observed_rate_revision_ = 0;
     pending_.clear();
@@ -197,6 +203,12 @@ struct MediaTransportEstimator::Impl {
     std::uint64_t anchor_arrival_us = 0;
     double smoothed_relative_transit_us = 0.0;
     double minimum_smoothed_relative_transit_us = 0.0;
+    // Smoothed with the transit filter's weights. One ACK batch is one vote,
+    // including when it acknowledges a whole frame of fragments.
+    double feedback_bound_us = 0.0;
+    unsigned bound_batches = 0;
+    std::uint64_t last_bound_vote = 0;
+    bool bound_initialized = false;
     TransitClockRate clock_rate;
     std::uint64_t last_transit_send_us = 0;
     std::uint32_t acknowledged_bitrate_kbps = 0;
@@ -239,6 +251,41 @@ struct MediaTransportEstimator::Impl {
     } probe_train;
     std::optional<SentMediaTransportPacket> previous_delivery;
     std::uint64_t previous_arrival_us = 0;
+
+    void bound_queue(const SentMediaTransportPacket& packet, const MediaTransportArrival& arrival,
+                     const MediaTransportFeedbackBatch& batch, std::uint64_t ack_us) {
+        const auto& prev = timing_sample;
+        const bool ordered = packet.steady_send_us >= prev.steady_send_us
+            && arrival.receiver_steady_us >= prev.receiver_steady_us && ack_us >= prev.feedback_host_us;
+        if (!ordered || packet.send_begin_us == 0 || packet.send_begin_us > packet.steady_send_us
+            || ack_us < packet.send_begin_us || packet.rate_revision != batch.observed_rate_revision) {
+            bound_initialized = false;
+            bound_batches = 0;
+            feedback_bound_us = 0;
+            return;
+        }
+        // The Host clock brackets handoff, forward path, batching and return.
+        // The extra millisecond covers the peer's timestamp quantization.
+        const double upper_us = static_cast<double>(ack_us - packet.send_begin_us) + 1000.0;
+        if (packet.rate_revision != prev.sent_rate_revision) bound_batches = 0;
+        if (!bound_initialized || packet.steady_send_us - prev.steady_send_us > 5000000) {
+            feedback_bound_us = std::max(upper_us, queue_delay_ms * 1000.0);
+            bound_batches = 0;
+            bound_initialized = true;
+        } else {
+            feedback_bound_us = 0.9 * feedback_bound_us + 0.1 * upper_us;
+        }
+        const auto bound_ms = static_cast<std::uint32_t>(std::min(120000.0, feedback_bound_us / 1000.0));
+        if (queue_delay_ms <= bound_ms) {
+            bound_batches = 0;
+            return;
+        }
+        if (last_bound_vote != batch.feedback_id) {
+            last_bound_vote = batch.feedback_id;
+            bound_batches = std::min(2U, bound_batches + 1);
+        }
+        if (bound_batches >= 2) queue_delay_ms = bound_ms;
+    }
 
     void abandon_probe_packet(const SentMediaTransportPacket& packet) {
         if (packet.probe_generation == 0 || packet.probe_generation < probe_train.generation) return;
@@ -473,6 +520,8 @@ bool MediaTransportEstimator::apply_feedback(
                 impl_->queue_delay_ms = static_cast<std::uint32_t>(
                     std::min<double>(queue_us / 1000.0, 120000.0));
             }
+            const auto raw_queue_ms = impl_->queue_delay_ms;
+            impl_->bound_queue(sent, arrival, feedback, host_steady_us);
             impl_->clock_rate.observe(sent.steady_send_us, relative_transit_us);
             impl_->last_transit_send_us = sent.steady_send_us;
             // Fixed-size overwrite under the existing lock: no allocation or
@@ -496,6 +545,9 @@ bool MediaTransportEstimator::apply_feedback(
                 .queue_delay_ms = impl_->queue_delay_ms,
                 .clock_rate_ppm = impl_->clock_rate.rate() * 1000000.0,
                 .clock_rate_ready = impl_->clock_rate.ready(),
+                .raw_queue_ms = raw_queue_ms,
+                .feedback_bound_ms = static_cast<std::uint32_t>(
+                    std::min(120000.0, impl_->feedback_bound_us / 1000.0)),
             };
         }
         if (!blocked_by_newer_revision) {
@@ -547,6 +599,11 @@ MediaTransportEstimate MediaTransportEstimator::snapshot(
     result.last_sent_sequence = impl_->last_sent_sequence;
     result.oldest_in_flight_sent_us = impl_->sent.empty() ? 0 : impl_->sent.front().steady_send_us;
     result.feedback_sample_id = impl_->last_current_feedback_id;
+    if (impl_->timing_sample.feedback_id == result.feedback_sample_id
+        && impl_->timing_sample.sent_rate_revision == impl_->last_feedback_rate_revision) {
+        result.matched_feedback_id = result.feedback_sample_id;
+        result.bounded_queue_excess_ms = impl_->timing_sample.raw_queue_ms - impl_->queue_delay_ms;
+    }
     result.rate_revision = impl_->last_feedback_rate_revision;
     result.acknowledged_bitrate_kbps = impl_->acknowledged_bitrate_kbps;
     result.loss_per_mille = impl_->loss_per_mille;
@@ -604,7 +661,9 @@ std::string format_media_transport_timing_sample(
          << " queue_ms=" << sample.queue_delay_ms
          << " rtt_queue_latest_ms=" << rtt_queue_latest_ms
          << " clock_ppm=" << sample.clock_rate_ppm
-         << " clock_ready=" << (sample.clock_rate_ready ? 1 : 0);
+         << " clock_ready=" << (sample.clock_rate_ready ? 1 : 0)
+         << " raw_queue_ms=" << sample.raw_queue_ms
+         << " feedback_bound_ms=" << sample.feedback_bound_ms;
     return line.str();
 }
 
@@ -634,6 +693,10 @@ void MediaTransportEstimator::reset() {
     impl_->smoothed_relative_transit_us = 0.0;
     impl_->minimum_smoothed_relative_transit_us = 0.0;
     impl_->clock_rate = {};
+    impl_->bound_batches = 0;
+    impl_->last_bound_vote = 0;
+    impl_->bound_initialized = false;
+    impl_->feedback_bound_us = 0.0;
     impl_->last_transit_send_us = 0;
     impl_->acknowledged_bitrate_kbps = 0;
     impl_->loss_per_mille = 0;

@@ -58,6 +58,8 @@ Accepted limits of the D3D11 coverage poll: shaped windows with holes can overco
 
 This list points at existing gates. It does not create new ones.
 
+- Desktop media adaptation must distinguish a long-session clock offset from a real forward queue. On an active source with healthy playback, a sender previously running at 30 FPS must be able to recover from 1 FPS. An unconfirmed frame-rate increase must be reversible when the additional frames fail to reach playback.
+
 - QSV HEVC GPU input is confirmed by encoded output from a native desktop texture and D3D11 video-processor activity. Track full-frame CPU readbacks separately from optional navigation thumbnails.
 - Desktop UI is the acceptance surface: machine codes, wait/connect, and visible Controller playback. Users are not asked to type an IP. Root [AGENTS.md](AGENTS.md) priority list (2026-05-10) and [P0 desktop-stream runbook](docs/testing/p0-dual-machine-desktop-stream-runbook.md).
 - The product path uses online rendezvous and ICE. Direct IP/TCP, file signaling, and local dual-process smoke are diagnostics. A CLI pair that reaches `cli_pair_connected_ui_playback_required` is not the P0-DS-07 pass; Controller UI playback evidence is.
