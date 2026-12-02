@@ -1,5 +1,9 @@
 # Progress
 
+## 2026-12-02 — v0.1.14 Windows x64 Developer Preview
+
+The operator confirmed stable, clear video and smooth interaction on two physical machines using the mainline reconnect fix. The measured reconnect window and the remaining cross-site long-session coverage are recorded below. See the [release notes](docs/releases/v0.1.14.md).
+
 ## 2026-12-02 — Long-session media queue and frame-rate recovery
 
 A subsequent physical run on the merged build reproduced a separate disconnect case. The last media ACK stayed the same while the native send queue reached 356,758 bytes. Ten one-second decisions took the target from 30 to 1 FPS. After the Controller reconnected, the same Host process kept that target even with fresh feedback and an empty send queue. One later ten-second window captured 60 FPS and sent 3 FPS. The reconnect fix resets the peer cadence and playback pressure and retains the running encoder profile. The Host also logs the decoded and presented totals reported by the Controller so both connection windows can be measured.
@@ -356,4 +360,4 @@ Items 1–5 remain open. Item 6 is the publish step after this preparation is on
 3. Keep the Windows product on direct-first P2P. TURN stays optional and user-provided. Do not add a product-owned relay to paper over the cellular ICE failure.
 4. The next phase named in [README.md](README.md) — wider cross-site and TURN coverage, unattended install and upgrade, code signing, and lower GUI / Agent scheduling cost — stays backlog. It is not the next edit unless Ryan assigns it.
 5. Ryan confirms the open questions in [SPEC.md](SPEC.md): Flutter companion versus the sealed spike, and whether `RC7TST01` is still relevant.
-6. Publish v0.1.13 from a clean Windows checkout of `main` using `scripts/release/publish-github-release.ps1 -Version 0.1.13`. The GitHub Release page records publication.
+6. Use the [GitHub Releases page](https://github.com/70565912/RedClawDesktop/releases) for published Windows ZIPs and their checksums.
