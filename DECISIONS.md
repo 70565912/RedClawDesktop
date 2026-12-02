@@ -188,6 +188,8 @@ Before Qt startup, discard inherited logging rule settings and exclude the ordin
 
 Use the Host monotonic interval from transport handoff to feedback arrival as a conservative limit on the corresponding forward delay. Apply the limit across distinct matched feedback batches with the same smoothing as transit. Keep the clock model and the independent RTT, loss, resource and send-pressure signals. A reversible one-FPS trial may use the existing pacing budget when the measured contradiction exceeds the queue allowance and playback and transport are healthy. Confirm it with delivered playback before another increase. Retain congestion backoff when the observations are ambiguous.
 
+The native send queue continues to throttle admission while ACKs and RTT observations are stale. A continuous blocked queue alone may initiate one cadence cut. A rebuilt peer session starts with a fresh rate revision and the normal 30 FPS submission target. Encoder geometry, codec and their bitrate budget stay with the retained encoder.
+
 ## Not decided in this file
 
 - Whether the Flutter companion plan is paused along with the native spike ([SPEC.md](SPEC.md) open question 1).

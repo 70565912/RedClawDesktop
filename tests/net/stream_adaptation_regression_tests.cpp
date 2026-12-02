@@ -2,6 +2,7 @@
 #include <iostream>
 #include <limits>
 #include "redclaw/net/video_frame_transport.h"
+#include "../../src/runtime/stream_adaptive_control_state.h"
 
 namespace redclaw::net {
 TEST(StreamAdaptationRegression, RttIsConsumedOnceAndDirectPressureRemainsImmediate) {
@@ -33,6 +34,58 @@ TEST(StreamAdaptationRegression, RttIsConsumedOnceAndDirectPressureRemainsImmedi
         ++sample.now_steady_ms;
         EXPECT_TRUE(controller.update(sample).reduce_fps);
     }
+}
+
+TEST(StreamAdaptationRegression, DisconnectedSendQueueDrainsWithoutTenFrameRateCuts) {
+    MediaCongestionController controller;
+    MediaCongestionSample sample;
+    sample.encoder_target_bitrate_kbps = 8300;
+    sample.demand.target_fps = 30;
+    sample.now_steady_ms = 1000;
+    sample.media_channel_open = true;
+    (void)controller.update(sample);
+    sample.native_send_queue_blocked = true;
+    sample.transport.feedback_sample_id = 16366;
+    for (auto buffered : {6572, 199186, 317180, 315690, 356758, 356758, 356758, 356758, 356758, 356758}) {
+        sample.buffered_amount = buffered;
+        sample.now_steady_ms += 1000;
+        const auto decision = controller.update(sample);
+        EXPECT_EQ(decision.pressure, MediaNetworkPressure::kSevere);
+        EXPECT_EQ(decision.backoff_count, 1U);
+        EXPECT_FALSE(controller.on_feedback(sample.transport, sample.demand, sample.now_steady_ms + 1).reduce_fps);
+        sample.demand.target_fps = select_stream_target_fps(sample.demand.target_fps, false, decision, {});
+    }
+    EXPECT_EQ(sample.demand.target_fps, 27U);
+    sample.rtt_fresh = true;
+    ++sample.rtt_sample_id;
+    EXPECT_TRUE(controller.update(sample).reduce_fps);
+    EXPECT_FALSE(controller.update(sample).reduce_fps);
+    sample.transport.feedback_fresh = true;
+    ++sample.transport.feedback_sample_id;
+    EXPECT_FALSE(controller.on_feedback(sample.transport, sample.demand, sample.now_steady_ms + 2).reduce_fps);
+    EXPECT_TRUE(controller.update(sample).reduce_fps);
+    EXPECT_FALSE(controller.update(sample).reduce_fps);
+}
+
+TEST(StreamAdaptationRegression, NewPeerStartsAtConfiguredCadenceWithAnExistingSlowEncoder) {
+    runtime::StreamAdaptiveControlState state;
+    state.rate_revision = 20;
+    state.target_fps = state.applied_fps = 1;
+    state.target_bitrate_kbps = state.applied_bitrate_kbps = 3010;
+    state.target_max_bitrate_kbps = state.applied_max_bitrate_kbps = 3612;
+    state.playback_starvation_pacing_active = true;
+    state.last_playback_starvation_ms = 190022246;
+    state.last_rate_control_attempt_revision = 20;
+    state.reset_for_new_peer();
+    EXPECT_EQ(state.target_fps, runtime::kDesktopStreamTargetFps);
+    EXPECT_EQ(state.applied_fps, 1U);
+    EXPECT_EQ(state.rate_revision, 21U);
+    EXPECT_EQ(state.target_bitrate_kbps, 3010U);
+    EXPECT_EQ(state.applied_bitrate_kbps, 3010U);
+    EXPECT_EQ(state.applied_max_bitrate_kbps, 3612U);
+    EXPECT_FALSE(state.playback_starvation_pacing_active);
+    EXPECT_EQ(state.last_playback_starvation_ms, 0U);
+    EXPECT_EQ(state.last_rate_control_attempt_revision, 0U);
 }
 
 TEST(StreamAdaptationRegression, PressureCapsDoNotStackOrGetOverriddenByRecovery) {
