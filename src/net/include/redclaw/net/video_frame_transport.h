@@ -141,6 +141,13 @@ struct ReceiverDecodeCapacitySample {
     std::uint64_t rate_revision = 0;
     std::uint64_t source_revision = 0;
     std::optional<std::uint64_t> pending_frames;
+    // Only populated with independently healthy transport and visible playback.
+    bool queue_trial_allowed = false;
+    bool presentation_feedback_available = false;
+    std::uint64_t matched_feedback_id = 0;
+    bool trial_blocked = false;
+    std::uint64_t presented_frames = 0;
+    std::uint32_t media_queue_ms = 0;
 };
 
 struct ReceiverDecodeCapacityDecision {
@@ -163,6 +170,11 @@ public:
     void reset();
 
 private:
+    struct FrameRateTrial {
+        std::uint32_t baseline_fps = 0, initial_queue_ms = 0;
+        std::uint64_t source_revision = 0, elapsed_ms = 0, observed_ms = 0, presented = 0, decoded = 0;
+    } trial_;
+    std::uint64_t trial_cooldown_ms_ = 0, last_trial_feedback_id_ = 0;
     std::uint32_t pressure_windows_ = 0;
     std::uint32_t stable_windows_ = 0;
     std::uint64_t decrease_total_ = 0;
@@ -256,6 +268,7 @@ public:
 private:
     std::uint64_t next_feedback_id_ = 1;
     std::uint64_t last_transport_sequence_ = 0;
+    std::uint64_t last_feedback_us_ = 0;
     std::uint64_t next_feedback_due_us_ = 0;
     std::uint64_t observed_rate_revision_ = 0;
     std::deque<MediaTransportArrival> pending_;
@@ -273,6 +286,8 @@ struct SentMediaTransportPacket {
     std::uint32_t target_bitrate_kbps = 0;
     bool application_limited = false;
     std::uint64_t probe_generation = 0;
+    // Host monotonic timestamp before handing the packet to the transport.
+    std::uint64_t send_begin_us = 0;
 };
 
 struct MediaTransportEstimate {
@@ -304,6 +319,9 @@ struct MediaTransportEstimate {
     // Local snapshot provenance; packet expiry also schedules blocked admission.
     std::uint64_t sampled_host_us = 0, last_feedback_host_us = 0;
     std::uint64_t last_sent_sequence = 0, oldest_in_flight_sent_us = 0;
+    // Exact current-revision timing match and the portion excluded by its causal bound.
+    std::uint64_t matched_feedback_id = 0;
+    std::uint32_t bounded_queue_excess_ms = 0;
 };
 
 // Diagnostic only: one latest applied packet, not a packet history or a
@@ -327,6 +345,8 @@ struct MediaTransportTimingSample {
     std::uint32_t queue_delay_ms = 0;
     double clock_rate_ppm = 0.0;
     bool clock_rate_ready = false;
+    std::uint32_t raw_queue_ms = 0;
+    std::uint32_t feedback_bound_ms = 0;
 };
 
 // Call only on the periodic diagnostic path, never for each packet. The RTT
@@ -356,6 +376,9 @@ public:
     void reset();
 
 private:
+    bool apply_validated_feedback_locked(const MediaTransportFeedbackBatch& feedback,
+        std::uint64_t host_steady_us, std::uint64_t current_rate_revision);
+    void finish_early_feedback_locked(const SentMediaTransportPacket* packet);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

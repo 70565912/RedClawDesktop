@@ -184,6 +184,10 @@ For this profile, set and verify `WS_EX_NOACTIVATE` on the native Tool before it
 
 Before Qt startup, discard inherited logging rule settings and exclude the ordinary user configuration directory using Qt test mode; refuse an existing `QtProject/qtlogging.ini` in the remaining search paths. The private Controller always forwards `--no-system-clipboard`; specify it on the separate test CLI Host too. Both advertise and negotiate clipboard version zero without a native demand port. Forward admitted private time limits directly, not through editable widgets. Ordinary clipboard and Qt logging behavior remain unchanged.
 
+## D16 — Bound media queue estimates with matched packet feedback
+
+Use the Host monotonic interval from transport handoff to feedback arrival as a conservative limit on the corresponding forward delay. Apply the limit across distinct matched feedback batches with the same smoothing as transit. Keep the clock model and the independent RTT, loss, resource and send-pressure signals. A reversible one-FPS trial may use the existing pacing budget when the measured contradiction exceeds the queue allowance and playback and transport are healthy. Confirm it with delivered playback before another increase. Retain congestion backoff when the observations are ambiguous.
+
 ## Not decided in this file
 
 - Whether the Flutter companion plan is paused along with the native spike ([SPEC.md](SPEC.md) open question 1).

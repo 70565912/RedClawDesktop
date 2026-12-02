@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-02 — Long-session media feedback
+
+The pacer now records the local transport handoff start. The estimator pairs it with the control callback arrival for the same acknowledged fragment and exposes raw and bounded queue measurements. The receiver-capacity controller uses current-revision acknowledgements and playback counters for reversible frame-rate trials. See [progress](../../PROGRESS.md#2026-12-02--long-session-media-queue-and-frame-rate-recovery).
+
 ## 2026-12-01 — Intel HEVC desktop input
 
 The encoder worker reports its active codec/backend to the capture session. The capture worker applies device changes at frame boundaries, including after renegotiation, while retaining the selected monitor and checking desktop access. See [progress](../../PROGRESS.md#2026-12-01--qsv-hevc-desktop-gpu-input).

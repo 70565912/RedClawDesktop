@@ -612,7 +612,7 @@ struct DesktopMediaSendPacer::Impl {
                     return;
                 }
             }
-            const auto send_begin_us = tracing ? steady_now_us() : 0;
+            const auto send_begin_us = steady_now_us();
             if (tracing && trace.first_send_us == 0) trace.first_send_us = send_begin_us;
             if (send_callback) {
                 send_result = send_callback(packet);
@@ -666,6 +666,7 @@ struct DesktopMediaSendPacer::Impl {
                 .target_bitrate_kbps = frame.target_bitrate_kbps,
                 .application_limited = fragment_index == 0 && application_limited,
                 .probe_generation = probe_generation,
+                .send_begin_us = send_begin_us,
             };
             {
                 std::lock_guard lock(mutex);

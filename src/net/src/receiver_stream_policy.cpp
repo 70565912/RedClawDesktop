@@ -54,6 +54,41 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     decision.decrease_total = decrease_total_;
     decision.increase_total = increase_total_;
 
+    const bool fresh_matched = sample.matched_feedback_id > last_trial_feedback_id_;
+    const bool fresh_trial = fresh_matched && sample.queue_trial_allowed;
+    if (fresh_matched) last_trial_feedback_id_ = sample.matched_feedback_id;
+    trial_cooldown_ms_ -= std::min(trial_cooldown_ms_, sample.window_ms);
+    if (trial_.baseline_fps != 0) {
+        if (decision.target_fps == trial_.baseline_fps + 1) {
+            trial_.elapsed_ms += std::min<std::uint64_t>(sample.window_ms, 15000);
+            const bool active = sample.source_active && sample.source_revision == trial_.source_revision;
+            const bool growing_queue = fresh_matched && sample.media_queue_ms > trial_.initial_queue_ms
+                + 1000U / std::max(1U, sample.maximum_target_fps);
+            if (active && sample.playback_sample_valid && sample.revision_consistent && sample.window_ms <= 10000) {
+                trial_.observed_ms += sample.window_ms;
+                trial_.presented += std::min<std::uint64_t>(sample.presented_frames, 100000);
+                trial_.decoded += std::min<std::uint64_t>(sample.decoded_frames, 100000);
+            }
+            const bool delivered = sample.playback_sample_valid && sample.revision_consistent && fresh_matched
+                && (fresh_trial || sample.network_stable) && trial_.observed_ms >= 5000
+                && std::min(trial_.presented, trial_.decoded) * 2000
+                    >= (2ULL * trial_.baseline_fps + 1) * trial_.observed_ms;
+            // The GUI reports frame IDs asynchronously. Judge delivery over the
+            // observation window; a single ID gap can coexist with full throughput.
+            if (!active || sample.hard_pressure || sample.trial_blocked || growing_queue
+                || (!delivered && trial_.elapsed_ms >= 15000)) {
+                decision.target_changed = true;
+                decision.target_fps = trial_.baseline_fps;
+                decision.decrease_total = ++decrease_total_;
+                trial_cooldown_ms_ = 30000;
+            } else if (!delivered) {
+                return decision;
+            }
+        }
+        trial_ = {};
+        healthy_ms_ = window_ms_ = reassembled_ = decoded_ = stable_windows_ = 0;
+        return decision;
+    }
     if (!sample.playback_sample_valid || !sample.revision_consistent || !sample.source_active
         || sample.rate_revision != rate_revision_ || sample.source_revision != source_revision_) {
         pressure_windows_ = 0;
@@ -70,9 +105,14 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     window_ms_ += sample.window_ms;
     reassembled_ += sample.reassembled_frames;
     decoded_ += sample.decoded_frames;
+    const bool trial_eligible = fresh_trial && !sample.trial_blocked && trial_cooldown_ms_ == 0
+        && sample.presented_frames != 0;
+    const bool stable_increase = sample.network_stable && (!sample.presentation_feedback_available
+        || (fresh_matched && !sample.trial_blocked && sample.presented_frames != 0));
+    const bool may_increase = trial_cooldown_ms_ == 0 && (stable_increase || trial_eligible);
     if (sample.hard_pressure) {
         healthy_ms_ = 0;
-    } else if (sample.network_stable) {
+    } else if (may_increase) {
         healthy_ms_ += sample.window_ms;
     }
     // GUI decode counters trail runtime reassembly. Judge a mature window,
@@ -114,13 +154,16 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 pressure_windows_ = 0;
             }
         }
-    } else if (decision.stable && sample.network_stable) {
+    } else if (decision.stable && may_increase) {
         pressure_windows_ = 0;
         stable_windows_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(5, healthy_ms_ / 1000));
         const std::uint32_t maximum_target_fps = std::max<std::uint32_t>(
             1,
             sample.maximum_target_fps);
         if (stable_windows_ >= 5 && decision.target_fps < maximum_target_fps) {
+            if (sample.presentation_feedback_available || !sample.network_stable) {
+                trial_ = {decision.target_fps, sample.media_queue_ms, sample.source_revision};
+            }
             ++decision.target_fps;
             decision.target_changed = true;
             ++increase_total_;
@@ -145,6 +188,8 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
 }
 
 void ReceiverDecodeCapacityController::reset() {
+    trial_ = {};
+    trial_cooldown_ms_ = last_trial_feedback_id_ = 0;
     pressure_windows_ = 0;
     stable_windows_ = 0;
     decrease_total_ = 0;
