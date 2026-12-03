@@ -33,11 +33,11 @@ Current module surface:
 ## C++ Style
 
 - Follow `docs/setup/coding-conventions.md`.
-- Prefer 4-space indentation for C++ edits and match surrounding style when touching existing code.
+- Use four spaces for new or edited C/C++ declarations and statements. Keep unrelated formatting outside the diff.
 - Use `snake_case` for variables, functions, and namespaces.
 - Use `PascalCase` for types/classes and `kPascalCase` for enum values in newly designed APIs.
 - Keep public contracts small, typed, and validated at boundaries.
-- Add comments only when they explain non-obvious control flow, security decisions, or platform constraints.
+- Document public interface contracts as specified in the root [AGENTS.md](../AGENTS.md). In implementations, explain non-obvious control flow, security decisions, or platform constraints.
 
 ## CMake Rules
 
