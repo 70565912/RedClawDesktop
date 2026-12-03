@@ -1,6 +1,5 @@
 add_library(redclaw_net STATIC
-  src/net_module.cpp
-  src/stun_server_probe.cpp
+  src/sdk_peer.cpp
   src/ice_candidate_diagnostics.cpp
   src/ice_udp_mapping.cpp
   src/video_frame_transport.cpp
@@ -15,7 +14,6 @@ add_library(redclaw_net STATIC
   src/receiver_stream_policy.cpp
 )
 
-find_package(LibDataChannel CONFIG REQUIRED)
 find_package(OpenSSL REQUIRED)
 
 target_include_directories(redclaw_net
@@ -25,9 +23,8 @@ target_include_directories(redclaw_net
 
 target_link_libraries(redclaw_net
   PUBLIC
-    LibDataChannel::LibDataChannel
     redclaw_security
-  PRIVATE OpenSSL::Crypto
+  PRIVATE RedClawP2P::p2p OpenSSL::Crypto
 )
 
 if(WIN32)

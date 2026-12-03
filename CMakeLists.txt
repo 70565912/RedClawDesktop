@@ -48,8 +48,8 @@ option(
 
 option(
   REDCLAW_ENABLE_DHT_BACKENDS
-  "Build libtorrent/miniupnpc backed DHT rendezvous support"
-  OFF
+  "Enable online DHT rendezvous and UDP port mapping through RedClawP2P"
+  ON
 )
 
 set(CMAKE_CXX_STANDARD 20)
@@ -65,6 +65,13 @@ function(redclaw_apply_warnings target_name)
   endif()
 endfunction()
 
+include(cmake/RedClawP2P.lock.cmake)
+find_package(RedClawP2P ${REDCLAW_P2P_VERSION} EXACT CONFIG REQUIRED)
+set_target_properties(RedClawP2P::p2p PROPERTIES
+  MAP_IMPORTED_CONFIG_DEBUG Debug
+  MAP_IMPORTED_CONFIG_RELEASE Release
+  MAP_IMPORTED_CONFIG_RELWITHDEBINFO Release
+  MAP_IMPORTED_CONFIG_MINSIZEREL Release)
 add_subdirectory(src)
 
 if(WIN32)

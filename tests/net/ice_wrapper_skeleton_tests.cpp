@@ -23,7 +23,7 @@ bool expect_true(bool condition, const std::string& message) {
 }
 
 bool test_start_gathering_emits_state_callback() {
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
 
     bool saw_gathering_state = false;
     wrapper.onConnectionStateChanged([&](redclaw::net::IceConnectionState state) {
@@ -83,7 +83,7 @@ bool test_fixed_udp_port_rejects_existing_exclusive_binding() {
     }
 
     const auto port = ntohs(endpoint.sin_port);
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
     std::string error;
     const bool reserved = wrapper.reserveFixedUdpPort(port, {}, &error);
 
@@ -128,7 +128,7 @@ bool test_fixed_udp_port_reservation_is_held_before_gathering() {
     const auto port = ntohs(endpoint.sin_port);
     closesocket(allocator);
 
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
     std::string error;
     const bool reserved = wrapper.reserveFixedUdpPort(port, {}, &error);
 
@@ -167,7 +167,7 @@ bool test_fixed_udp_port_reservation_is_held_before_gathering() {
 }
 
 bool test_apply_remote_candidate_requires_initialized_peer() {
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
 
     std::string error;
     const bool ok = wrapper.applyRemoteCandidate(
@@ -182,7 +182,7 @@ bool test_apply_remote_candidate_requires_initialized_peer() {
 }
 
 bool test_apply_remote_candidate_rejects_invalid_payload() {
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
 
     std::string error;
     if (!wrapper.startGathering({}, &error)) {
@@ -197,7 +197,7 @@ bool test_apply_remote_candidate_rejects_invalid_payload() {
 }
 
 bool test_apply_remote_candidate_rejects_invalid_candidate_prefix() {
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
 
     std::string error;
     if (!wrapper.startGathering({}, &error)) {
@@ -215,7 +215,7 @@ bool test_apply_remote_candidate_rejects_invalid_candidate_prefix() {
 }
 
 bool test_apply_remote_candidate_rejects_missing_typ_segment() {
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
 
     std::string error;
     if (!wrapper.startGathering({}, &error)) {
@@ -233,7 +233,7 @@ bool test_apply_remote_candidate_rejects_missing_typ_segment() {
 }
 
 bool test_apply_remote_candidate_rejects_invalid_mid() {
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
 
     std::string error;
     if (!wrapper.startGathering({}, &error)) {
@@ -251,7 +251,7 @@ bool test_apply_remote_candidate_rejects_invalid_mid() {
 }
 
 bool test_media_and_control_transport_state_are_independent() {
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
     redclaw::net::DataChannelTransportStats media;
     redclaw::net::DataChannelTransportStats control;
     redclaw::net::DataChannelTransportStats agent;
@@ -345,7 +345,7 @@ bool test_media_is_realtime_while_control_remains_reliable() {
 }
 
 bool test_only_optional_channels_can_be_rebuilt_independently() {
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
     std::string error;
     const bool control = wrapper.ensureDataChannel(
         redclaw::net::DataChannelKind::kControl, &error);
@@ -361,8 +361,8 @@ bool test_deferred_answer_is_not_emitted_automatically() {
     std::condition_variable ready;
     std::string host_offer;
     std::vector<bool> controller_description_types;
-    redclaw::net::IceConnectivityWrapper host;
-    redclaw::net::IceConnectivityWrapper controller;
+    redclaw::net::IceConnectivityWrapper host{redclaw::net::PeerAuthentication::kExternal};
+    redclaw::net::IceConnectivityWrapper controller{redclaw::net::PeerAuthentication::kExternal};
 
     host.onLocalDescription([&](const std::string& sdp, bool is_offer) {
         if (!is_offer) {
@@ -458,7 +458,7 @@ bool test_first_optional_channel_explicitly_starts_offer() {
     std::mutex mutex;
     std::condition_variable ready;
     std::vector<bool> description_types;
-    redclaw::net::IceConnectivityWrapper host;
+    redclaw::net::IceConnectivityWrapper host{redclaw::net::PeerAuthentication::kExternal};
     host.onLocalDescription([&](const std::string&, bool is_offer) {
         {
             std::lock_guard lock(mutex);
@@ -508,7 +508,7 @@ bool test_first_optional_channel_explicitly_starts_offer() {
 }
 
 bool test_closing_unavailable_typed_channel_fails_closed() {
-    redclaw::net::IceConnectivityWrapper wrapper;
+    redclaw::net::IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
     std::string error;
 
     const bool closed = wrapper.closeDataChannel(

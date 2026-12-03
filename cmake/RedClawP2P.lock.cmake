@@ -1,0 +1,28 @@
+# Windows x64 Debug + Release development archive used by the desktop acceptance run.
+set(REDCLAW_P2P_VERSION "0.2.1")
+set(REDCLAW_P2P_ARCHIVE_SHA256 "7242348f6d959e18baffd33227bc75606e3d11152c43c58e7cce1a242e53a324")
+set(REDCLAW_P2P_ARCHIVE "" CACHE FILEPATH "Optional RedClawP2P Windows x64 development ZIP")
+option(REDCLAW_P2P_DOWNLOAD "Download the pinned Windows x64 SDK development ZIP" OFF)
+if(REDCLAW_P2P_DOWNLOAD AND NOT REDCLAW_P2P_ARCHIVE)
+  set(archive_name "RedClawP2P-${REDCLAW_P2P_VERSION}-win-x64-devel.zip")
+  file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/_deps/downloads")
+  set(REDCLAW_P2P_ARCHIVE "${CMAKE_BINARY_DIR}/_deps/downloads/${archive_name}")
+  file(DOWNLOAD
+    "https://github.com/70565912/RedClawP2P/releases/download/v${REDCLAW_P2P_VERSION}/${archive_name}"
+    "${REDCLAW_P2P_ARCHIVE}" EXPECTED_HASH "SHA256=${REDCLAW_P2P_ARCHIVE_SHA256}"
+    TLS_VERIFY ON TIMEOUT 300)
+endif()
+if(REDCLAW_P2P_ARCHIVE)
+  file(SHA256 "${REDCLAW_P2P_ARCHIVE}" archive_digest)
+  if(NOT archive_digest STREQUAL REDCLAW_P2P_ARCHIVE_SHA256)
+    message(FATAL_ERROR "RedClawP2P development archive SHA-256 does not match the project lock")
+  endif()
+  set(install_root "${CMAKE_BINARY_DIR}/_deps/RedClawP2P/${archive_digest}")
+  set(package_dir "${install_root}/lib/cmake/RedClawP2P")
+  if(NOT EXISTS "${install_root}/.extracted")
+    file(MAKE_DIRECTORY "${install_root}")
+    file(ARCHIVE_EXTRACT INPUT "${REDCLAW_P2P_ARCHIVE}" DESTINATION "${install_root}")
+    file(TOUCH "${install_root}/.extracted")
+  endif()
+  set(RedClawP2P_DIR "${package_dir}")
+endif()

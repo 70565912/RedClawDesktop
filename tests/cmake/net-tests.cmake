@@ -1,12 +1,16 @@
+# Optional comparison against the native backend, separate from the installed SDK.
+find_package(LibDataChannel CONFIG QUIET)
 # Test-only peer pairs, not part of the shipping net library.
 add_executable(redclaw_connection_auth_integration_tests net/connection_auth_integration_tests.cpp)
 target_link_libraries(redclaw_connection_auth_integration_tests PRIVATE redclaw_net GTest::gtest_main)
 redclaw_apply_warnings(redclaw_connection_auth_integration_tests)
 add_test(NAME redclaw_connection_auth_integration_tests COMMAND redclaw_connection_auth_integration_tests)
 set_tests_properties(redclaw_connection_auth_integration_tests PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
-add_library(redclaw_net_test_support STATIC net/support/peer_harness.cpp)
-target_link_libraries(redclaw_net_test_support PRIVATE redclaw_net)
-redclaw_apply_warnings(redclaw_net_test_support)
+if(TARGET LibDataChannel::LibDataChannel)
+  add_library(redclaw_net_test_support STATIC net/support/peer_harness.cpp)
+  target_link_libraries(redclaw_net_test_support PRIVATE redclaw_net LibDataChannel::LibDataChannel)
+  redclaw_apply_warnings(redclaw_net_test_support)
+endif()
 
 # Registered in the parent tests directory; relative sources stay anchored there.
 add_executable(redclaw_adaptive_media_sender_tests net/adaptive_media_sender_tests.cpp)
@@ -69,20 +73,22 @@ redclaw_apply_warnings(redclaw_stream_adaptation_regression_tests)
 
 add_test(NAME redclaw_stream_adaptation_regression_tests COMMAND redclaw_stream_adaptation_regression_tests)
 
-add_executable(redclaw_net_peer_loopback_poc_tests
-  net/peer_loopback_poc_tests.cpp
-)
+if(TARGET LibDataChannel::LibDataChannel)
+  add_executable(redclaw_net_peer_loopback_poc_tests
+    net/peer_loopback_poc_tests.cpp
+  )
 
-target_link_libraries(redclaw_net_peer_loopback_poc_tests PRIVATE
-  redclaw_net_test_support
-)
+  target_link_libraries(redclaw_net_peer_loopback_poc_tests PRIVATE
+    redclaw_net_test_support
+  )
 
-redclaw_apply_warnings(redclaw_net_peer_loopback_poc_tests)
+  redclaw_apply_warnings(redclaw_net_peer_loopback_poc_tests)
 
-add_test(
-  NAME redclaw_net_peer_loopback_poc_tests
-  COMMAND redclaw_net_peer_loopback_poc_tests
-)
+  add_test(
+    NAME redclaw_net_peer_loopback_poc_tests
+    COMMAND redclaw_net_peer_loopback_poc_tests
+  )
+endif()
 
 add_executable(redclaw_net_ice_wrapper_skeleton_tests
   net/ice_wrapper_skeleton_tests.cpp
@@ -114,23 +120,32 @@ add_test(
   COMMAND redclaw_net_video_frame_transport_tests
 )
 
-add_executable(redclaw_net_lan_peer_integration_tests
-  net/lan_peer_integration_tests.cpp
-)
+if(TARGET LibDataChannel::LibDataChannel)
+  add_executable(redclaw_net_lan_peer_integration_tests
+    net/lan_peer_integration_tests.cpp
+  )
 
-target_link_libraries(redclaw_net_lan_peer_integration_tests PRIVATE
-  redclaw_net_test_support
-)
+  target_link_libraries(redclaw_net_lan_peer_integration_tests PRIVATE
+    redclaw_net_test_support
+  )
 
-redclaw_apply_warnings(redclaw_net_lan_peer_integration_tests)
+  redclaw_apply_warnings(redclaw_net_lan_peer_integration_tests)
 
-add_test(
-  NAME redclaw_net_lan_peer_integration_tests
-  COMMAND redclaw_net_lan_peer_integration_tests
-)
+  add_test(
+    NAME redclaw_net_lan_peer_integration_tests
+    COMMAND redclaw_net_lan_peer_integration_tests
+  )
+endif()
 
 add_executable(redclaw_sender_timing_provenance_tests net/sender_timing_provenance_tests.cpp)
 target_link_libraries(redclaw_sender_timing_provenance_tests PRIVATE redclaw_net GTest::gtest_main)
 redclaw_apply_warnings(redclaw_sender_timing_provenance_tests)
 add_test(NAME redclaw_sender_timing_provenance_tests COMMAND redclaw_sender_timing_provenance_tests)
 set_tests_properties(redclaw_sender_timing_provenance_tests PROPERTIES TIMEOUT 15)
+
+if(TARGET LibDataChannel::LibDataChannel)
+  foreach(target redclaw_ice_udp_mapping_tests redclaw_net_lifecycle_integration_tests)
+    target_link_libraries(${target} PRIVATE LibDataChannel::LibDataChannel)
+    target_compile_definitions(${target} PRIVATE REDCLAW_NATIVE_TEST_ORACLE)
+  endforeach()
+endif()

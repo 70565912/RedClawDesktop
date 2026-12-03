@@ -61,6 +61,15 @@ if(WIN32)
     advapi32
   )
   redclaw_apply_warnings(redclaw_debug_bridge)
+
+  # These entry points share the same per-configuration runtime directory.
+  add_custom_target(redclaw_app_sdk_runtime
+    COMMAND ${CMAKE_COMMAND} "-Dsdk_dir=$<TARGET_FILE_DIR:RedClawP2P::p2p>"
+      "-Ddest_dir=$<TARGET_FILE_DIR:redclaw_desktop>" -P "${PROJECT_SOURCE_DIR}/cmake/DeployP2PRuntime.cmake"
+    VERBATIM)
+  foreach(app IN ITEMS redclaw_desktop redclaw_debug_bridge redclaw_host_service redclaw_rendezvous_service)
+    add_dependencies(${app} redclaw_app_sdk_runtime)
+  endforeach()
 endif()
 
 if (REDCLAW_QT_GUI_ENABLED)

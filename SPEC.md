@@ -19,6 +19,18 @@ Those runtime boards were not rewritten for this snapshot. Where they disagree w
 
 ## Product
 
+The standalone P2P SDK uses C++20 internally and a public C ABI. RedClawDesktop
+is its desktop integration consumer. Ryan's 2026-12-03 sequence requires an
+existing one-to-one baseline and a bidirectional cross-network exchange between
+pure C programs built against an SDK installation before switching the desktop
+runtime. See the [SDK extraction and integration design](docs/architecture/standalone-p2p-sdk-plan.md).
+
+Both desktop roles consume the installed SDK for the authenticated WebRTC peer,
+online DHT I/O and router mapping. Desktop owns machine-code UI, session policy,
+signaling record selection, media, consent and input. Acceptance on the designated
+remote Host requires real desktop presentation, authorized input and recovery
+after disconnect, with the candidate binaries identified on both endpoints.
+
 RedClawDesktop is a Windows-first P2P remote desktop and remote Agent workspace. A developer connects to their own Windows development machine by machine code, sees the real desktop, sends explicitly authorized keyboard and mouse input, and works with AI coding Agents on the Host. The normal product flow does not ask for a peer IP address.
 
 Online public DHT is the rendezvous. ICE/STUN negotiates the path and prefers a direct P2P link. TURN is optional and user-provided. There is no RedClaw-owned public signaling server or default relay.

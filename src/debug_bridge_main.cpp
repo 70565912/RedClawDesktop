@@ -1493,7 +1493,7 @@ private:
 
     BridgeOptions options_;
     std::string passphrase_;
-    redclaw::net::IceConnectivityWrapper ice_;
+    redclaw::net::IceConnectivityWrapper ice_{redclaw::net::PeerAuthentication::kExternal};
     std::unique_ptr<redclaw::agent::RemoteAgentBroker> agent_broker_;
     std::atomic<bool> stopping_{false};
     std::atomic<bool> connected_{false};

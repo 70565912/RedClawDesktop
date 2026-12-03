@@ -18,6 +18,10 @@ jobs:
         shell: pwsh
         run: |
           git clone https://github.com/microsoft/vcpkg "$env:GITHUB_WORKSPACE/vcpkg"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C "$env:GITHUB_WORKSPACE/vcpkg" checkout --detach $baseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:GITHUB_WORKSPACE/vcpkg/bootstrap-vcpkg.bat"
 
       - name: Configure (Release)
@@ -25,7 +29,8 @@ jobs:
         run: |
           cmake -S "$env:GITHUB_WORKSPACE" -B "$env:GITHUB_WORKSPACE/build/ci-installer" -G "Visual Studio 17 2022" -A x64 `
             -DCMAKE_TOOLCHAIN_FILE="$env:GITHUB_WORKSPACE/vcpkg/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows
+            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            -DREDCLAW_P2P_DOWNLOAD=ON
 
       - name: Build runtime binaries (Release)
         shell: pwsh

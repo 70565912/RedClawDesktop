@@ -1928,7 +1928,7 @@ bool launch_gui_shell(
 
   auto* signal_passphrase = new QLineEdit(session_form_box);
   signal_passphrase->setEchoMode(QLineEdit::Password);
-  signal_passphrase->setPlaceholderText("Required for sealed-file (min 16 chars)");
+  signal_passphrase->setPlaceholderText("Optional for DHT; required for sealed-file (min 16 chars)");
 
   auto* runtime_config_path = new QLineEdit(session_form_box);
   runtime_config_path->setPlaceholderText("Optional runtime profile path (key=value file)");
@@ -5214,7 +5214,7 @@ bool launch_gui_shell(
         args << "--helper-role" << helper_role_combo->currentText();
       }
 
-      if (transport == "sealed-file" && !passphrase.isEmpty()) {
+      if ((transport == "sealed-file" || transport == "dht") && !passphrase.isEmpty()) {
         args << "--signal-passphrase" << passphrase;
       }
 

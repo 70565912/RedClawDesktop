@@ -201,7 +201,7 @@ TEST(FilteredIce, RouterAssignedPortIsPublishedAndConnectsToUnchangedPeer) {
     std::mutex mutex; std::condition_variable cv;
     std::string offer, answer, mapped_candidate, peer_candidate, host_mid, peer_mid, received;
     unsigned opened = 0;
-    IceConnectivityWrapper host, controller;
+    IceConnectivityWrapper host{redclaw::net::PeerAuthentication::kExternal}, controller{redclaw::net::PeerAuthentication::kExternal};
     host.onLocalDescription([&](const auto& sdp, bool is_offer) {
         if (is_offer) { std::lock_guard lock(mutex); offer = description_without_candidates(sdp, false); cv.notify_all(); }
     });
@@ -259,7 +259,7 @@ TEST_P(FilteredIce, ProductionChecksDistinguishFilteringFromCredentialRejection)
     std::string offer, answer, host_candidate, controller_candidate;
     std::string host_mid, controller_mid;
     unsigned opened = 0; bool failed = false;
-    IceConnectivityWrapper controller, host;
+    IceConnectivityWrapper controller{redclaw::net::PeerAuthentication::kExternal}, host{redclaw::net::PeerAuthentication::kExternal};
     host.onLocalDescription([&](const auto& sdp, bool is_offer) {
         if (is_offer) { std::lock_guard lock(mutex); if (offer.empty()) offer = description_without_candidates(sdp, scenario.wrong_password); cv.notify_all(); }
     });
@@ -382,7 +382,7 @@ TEST(FilteredIce, InitialWindowCannotBeRenewedByTrickleAndCloseDrains) {
     std::string offer, candidate, mid;
     bool failed = false;
     unsigned opened = 0;
-    IceConnectivityWrapper controller, host;
+    IceConnectivityWrapper controller{redclaw::net::PeerAuthentication::kExternal}, host{redclaw::net::PeerAuthentication::kExternal};
     host.onLocalDescription([&](const auto& sdp, bool is_offer) {
         if (is_offer) { std::lock_guard lock(mutex); offer = description_without_candidates(sdp, false); cv.notify_all(); }
     });
@@ -431,7 +431,7 @@ TEST(FilteredIce, PreDispatchFloodIsCountedWithoutUnboundedLogsAndResetsWithPeer
     std::mutex mutex;
     std::condition_variable cv;
     unsigned candidates = 0;
-    IceConnectivityWrapper host;
+    IceConnectivityWrapper host{redclaw::net::PeerAuthentication::kExternal};
     host.onLocalCandidate([&](const auto& candidate, const auto&) {
         if (!mappings.translate(0, candidate).empty()) {
             std::lock_guard lock(mutex); ++candidates; cv.notify_all();
@@ -479,7 +479,7 @@ TEST(FilteredIce, PreDispatchFloodIsCountedWithoutUnboundedLogsAndResetsWithPeer
 
 TEST(FilteredIce, DiscoveryResponsesDoNotMasqueradeAsPeerIngress) {
     LocalDiscoveryServer server;
-    IceConnectivityWrapper host;
+    IceConnectivityWrapper host{redclaw::net::PeerAuthentication::kExternal};
     IceGatheringConfig config; config.bind_address = "127.0.0.1";
     config.initiate_offer = true; config.ice_servers = {server.uri()};
     ASSERT_TRUE(host.startGathering(config));
@@ -502,7 +502,7 @@ TEST(FilteredIce, ClosedLoopbackPeerCountsIgnoredUdpErrorWithoutCredentialFailur
     std::mutex mutex;
     std::condition_variable cv;
     std::string offer, candidate, mid;
-    IceConnectivityWrapper host, controller;
+    IceConnectivityWrapper host{redclaw::net::PeerAuthentication::kExternal}, controller{redclaw::net::PeerAuthentication::kExternal};
     host.onLocalDescription([&](const auto& sdp, bool) {
         std::lock_guard lock(mutex); offer = sdp; cv.notify_all();
     });
@@ -537,7 +537,7 @@ TEST(FilteredIce, DhtCandidatesBeforeExplicitAnswerThroughFilteredMappings) {
     std::condition_variable cv;
     std::string offer, answer, hc, cc, hm, cm;
     unsigned opened = 0;
-    IceConnectivityWrapper controller, host;
+    IceConnectivityWrapper controller{redclaw::net::PeerAuthentication::kExternal}, host{redclaw::net::PeerAuthentication::kExternal};
     host.onLocalDescription([&](const auto& sdp, bool is_offer) {
         if (is_offer) { std::lock_guard lock(mutex); offer = description_without_candidates(sdp, false); cv.notify_all(); }
     });

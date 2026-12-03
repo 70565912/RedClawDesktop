@@ -1,4 +1,16 @@
 # Registered in the parent tests directory; relative sources stay anchored there.
+option(REDCLAW_TEST_INSTALLED_P2P_SDK "Exercise Desktop credentials against the installed RedClawP2P SDK" ON)
+if(REDCLAW_TEST_INSTALLED_P2P_SDK)
+  add_executable(redclaw_installed_p2p_integration_tests security/connection_auth_tests.cpp)
+  target_compile_definitions(redclaw_installed_p2p_integration_tests PRIVATE REDCLAW_TEST_INSTALLED_P2P_SDK)
+  target_link_libraries(redclaw_installed_p2p_integration_tests
+    PRIVATE RedClawP2P::p2p redclaw_security GTest::gtest_main)
+  redclaw_apply_warnings(redclaw_installed_p2p_integration_tests)
+  add_test(NAME redclaw_installed_p2p_integration_tests
+    COMMAND redclaw_installed_p2p_integration_tests --gtest_filter=InstalledP2P.*)
+  set_tests_properties(redclaw_installed_p2p_integration_tests PROPERTIES TIMEOUT 30)
+endif()
+
 add_executable(redclaw_privileged_input_gate_integration_tests
   integration/privileged_input_gate_integration_tests.cpp
 )

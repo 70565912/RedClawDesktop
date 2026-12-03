@@ -93,7 +93,9 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 
 ## M06 Session
 
-Updated: 2026-12-02
+Updated: 2026-12-03
+
+The independent SDK passed its two-site installed-C echo gate. Both desktop roles now use the installed SDK. Mixed-version desktop pairs passed local authentication and frame transfer. Cross-site desktop acceptance is tracked in PROGRESS.md. See [progress](../../PROGRESS.md#2026-12-03--independent-p2p-sdk).
 
 Long-session 1 FPS recovery passed the initial local regression gate. A physical Controller disconnect exposed a separate stale send-queue and reconnect cadence issue. See [progress](../../PROGRESS.md#2026-12-02--long-session-media-queue-and-frame-rate-recovery).
 

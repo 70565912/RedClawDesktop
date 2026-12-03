@@ -190,6 +190,22 @@ Use the Host monotonic interval from transport handoff to feedback arrival as a 
 
 The native send queue continues to throttle admission while ACKs and RTT observations are stale. A continuous blocked queue alone may initiate one cadence cut. A rebuilt peer session starts with a fresh rate revision and the normal 30 FPS submission target. Encoder geometry, codec and their bitrate budget stay with the retained encoder.
 
+## D17 — Independent SDK with a C ABI
+
+Ryan selected an independently maintained C++20 networking SDK with a pure C
+interface. Its first deliverable extracts the authenticated one-to-one DHT/ICE
+data path. Two C consumers must exchange binary data across different networks
+using the installed package. Desktop migration follows that evidence and retains
+the existing password, mixed-version, presentation, and capability contracts.
+Multi-client discovery remains a subsequent SDK milestone.
+
+The desktop adapter consumes the installed `RedClawP2P::p2p` target and its C
+peer and discovery headers. Each WebRTC channel keeps its wire label, delivery
+policy and generation-bound senders. The Host and Controller use the same
+adapter. Upgrades deploy the executable with its matching SDK runtime directory
+and restart the relevant processes. Isolated acceptance instances can run
+alongside the live pair when signaling topics, local ports and control pipes differ.
+
 ## Not decided in this file
 
 - Whether the Flutter companion plan is paused along with the native spike ([SPEC.md](SPEC.md) open question 1).

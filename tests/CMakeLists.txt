@@ -141,6 +141,16 @@ if(NOT REDCLAW_TESTS_IN_DEFAULT_BUILD)
   endforeach()
 endif()
 
+if(WIN32 AND redclaw_tests_executable_targets)
+  add_custom_target(redclaw_test_sdk_runtime
+    COMMAND ${CMAKE_COMMAND} "-Dsdk_dir=$<TARGET_FILE_DIR:RedClawP2P::p2p>"
+      "-Ddest_dir=$<TARGET_FILE_DIR:redclaw_connection_auth_integration_tests>"
+      -P "${PROJECT_SOURCE_DIR}/cmake/DeployP2PRuntime.cmake" VERBATIM)
+  foreach(exe IN LISTS redclaw_tests_executable_targets)
+    add_dependencies(${exe} redclaw_test_sdk_runtime)
+  endforeach()
+endif()
+
 if(redclaw_tests_executable_targets)
   add_custom_target(redclaw_tests_all)
   add_dependencies(redclaw_tests_all ${redclaw_tests_executable_targets})
