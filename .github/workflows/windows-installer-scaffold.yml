@@ -18,6 +18,10 @@ jobs:
         shell: pwsh
         run: |
           git clone https://github.com/microsoft/vcpkg "$env:GITHUB_WORKSPACE/vcpkg"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C "$env:GITHUB_WORKSPACE/vcpkg" checkout --detach $baseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:GITHUB_WORKSPACE/vcpkg/bootstrap-vcpkg.bat"
 
       - name: Configure (Release)
