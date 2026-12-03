@@ -39,7 +39,7 @@ Sources: [README.md](README.md), [solution architecture](docs/architecture/solut
 
 ## In scope on current main
 
-Product version metadata is 0.1.13. The [v0.1.13 release notes](docs/releases/v0.1.13.md) describe the Windows x64 Developer Preview, and the [GitHub releases](https://github.com/70565912/RedClawDesktop/releases) list what is available to download. The user-facing capability list is the table in [README.md](README.md). The acceptance-critical subset is:
+Product version metadata is 0.1.14. The [v0.1.14 release notes](docs/releases/v0.1.14.md) describe the Windows x64 Developer Preview, and the [GitHub releases](https://github.com/70565912/RedClawDesktop/releases) list what is available to download. The user-facing capability list is the table in [README.md](README.md). The acceptance-critical subset is:
 
 1. Windows x64 Host and Controller in one desktop GUI: local machine code, peer machine code, connection password, wait/connect, and a playback area. The GUI shows connection progress and errors. Runtime diagnostics are written to local log files.
 2. Connection password required. Passwordless v0.1.3 and earlier builds are rejected. See [connection password](docs/architecture/connection-password-v1.md).

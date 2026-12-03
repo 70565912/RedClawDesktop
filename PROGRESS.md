@@ -36,7 +36,7 @@ The live predecessor pair remained available throughout the separate acceptance.
 The remote Agent independently confirmed the final 22 clicks and one T key,
 closed only the candidate Host and test window, and observed continued capture
 on the original Host. The candidate Controller was closed and the original
-Controller was verified streaming. No production process was replaced.
+Controller was verified streaming. The production pair was subsequently upgraded using its original pairing. The operator confirmed reconnection, visible desktop and interactive control on the updated Host. The Controller observed a new Host instance and an advancing DHT revision. In a 10.18-second sample it received 255 frames and presented 258, with zero synthetic frames and zero decode or presentation failures. Both Controller processes loaded the expected SDK DLL. Host binary identity in this run was reported by the operator.
 
 ## 2026-12-03 — Independent P2P SDK
 
@@ -53,6 +53,10 @@ SDK **0.1.3 passed the two-site installed-C gate**. It restores the Desktop thre
 The Desktop build now has an opt-in installed-SDK credential compatibility target. A Debug Desktop process linked to the Release SDK failed with Windows heap corruption; nine same-named dependencies in the Debug test directory differed from their Release counterparts. The 0.1.3 development ZIP separates Debug runtime dependencies under `bin/Debug` and Release under `bin`. A fresh extraction passed the Desktop credential integration target in both Debug and Release. It verified that an SDK-generated verifier authenticates the Desktop wire exchange and that the SDK listener accepts a Desktop verifier and rejects malformed input. The packaged Release SDK DLL matches the one used for WAN acceptance.
 
 Configure with `-DREDCLAW_TEST_INSTALLED_P2P_SDK=ON` and point `RedClawP2P_DIR` at the development package's `lib/cmake/RedClawP2P` directory. Build and run `redclaw_installed_p2p_integration_tests` in the intended configuration. The production Host/Controller still use the existing transport. Desktop channel registration, media policy, reconnect and supported mixed-version GUI sessions remain production migration work. The SDK currently supports one peer and one reliable binary application channel per endpoint.
+
+## 2026-12-02 — v0.1.14 Windows x64 Developer Preview
+
+The operator confirmed stable, clear video and smooth interaction on two physical machines using the mainline reconnect fix. The measured reconnect window and the remaining cross-site long-session coverage are recorded below. See the [release notes](docs/releases/v0.1.14.md).
 
 ## 2026-12-02 — Long-session media queue and frame-rate recovery
 
@@ -410,4 +414,4 @@ Items 1–5 remain open. Item 6 is the publish step after this preparation is on
 3. Keep the Windows product on direct-first P2P. TURN stays optional and user-provided. Do not add a product-owned relay to paper over the cellular ICE failure.
 4. The next phase named in [README.md](README.md) — wider cross-site and TURN coverage, unattended install and upgrade, code signing, and lower GUI / Agent scheduling cost — stays backlog. It is not the next edit unless Ryan assigns it.
 5. Ryan confirms the open questions in [SPEC.md](SPEC.md): Flutter companion versus the sealed spike, and whether `RC7TST01` is still relevant.
-6. Publish v0.1.13 from a clean Windows checkout of `main` using `scripts/release/publish-github-release.ps1 -Version 0.1.13`. The GitHub Release page records publication.
+6. Use the [GitHub Releases page](https://github.com/70565912/RedClawDesktop/releases) for published Windows ZIPs and their checksums.

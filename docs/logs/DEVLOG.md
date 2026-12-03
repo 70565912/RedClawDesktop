@@ -12,6 +12,10 @@ remote acceptance evidence is tracked in [PROGRESS.md](../../PROGRESS.md).
 
 The independent RedClawP2P package exposes authenticated sessions, binary messages, backpressure, route statistics and endpoint lifetime through a C ABI. Installed 0.1.3 C peers exchanged binary messages directly across sites. A Desktop integration target consumes the installed package to check compatibility with existing authentication credentials. See [progress](../../PROGRESS.md#2026-12-03--independent-p2p-sdk).
 
+## 2026-12-02 — Windows x64 Developer Preview v0.1.14
+
+The operator accepted desktop clarity, stability and interactive response on two physical machines. The [release notes](../releases/v0.1.14.md) cover the changes since v0.1.13.
+
 ## 2026-12-02 — Long-session media feedback
 
 The Host separates native queue occupancy from fresh send failures. A peer-session rebuild restores the starting submission cadence and clears obsolete receiver feedback. Physical regression coverage includes reconnecting a Controller to the same running Host.

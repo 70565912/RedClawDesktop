@@ -4,6 +4,8 @@ Updated: 2026-12-02
 
 This board tracks public project status. Detailed machine-specific evidence stays outside the repository. The v0.1.9 Developer Preview is published from `8c1c1d0`, with Release build, final coverage of 126 automatic suites after targeted test-fixture repairs, verified GitHub assets and passing cloud package smoke. Local Debug is updated and reconnected with a verified rollback bundle. The original source CI stopped before compilation on an AMD AMF archive hash mismatch; the verified dependency overlay below repairs that download while retaining integrity checks. The preceding v0.1.8 checkpoint has verified Release build, all 125 automatic CTest suites and local/GitHub package smoke. v0.1.7 remains the preceding navigation/input repair; v0.1.6 remains the optimization release and v0.1.5 the audio release. v0.1.4 remains the 2026-09-22 package. v0.1.3 remains the 2026-09-20 combined package; the operator selected current main and superseded the separate v0.1.2-first plan on 2026-09-20.
 
+The operator accepted the reconnect fix on two physical machines, reporting clear, stable video and smooth interaction. See the [v0.1.14 release notes](../releases/v0.1.14.md).
+
 Status values: `done`, `in-progress`, `planned`.
 
 Release v0.1.9 qualification (2026-10-18): input recovery and the styled prompt are accepted on the remote Host. The first 126-suite sweep passes 123 suites; repaired synchronization fixtures then pass bounded repeated checks, leaving no unresolved failures or skips. Release/Debug builds and 16 maintenance checks pass. See [release notes](../releases/v0.1.9.md) and the [development log](../logs/DEVLOG.md).
