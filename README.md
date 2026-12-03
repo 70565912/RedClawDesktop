@@ -120,7 +120,7 @@ GitHub 托管虚拟机不作为真实桌面验收环境。自动测试与版本�
 
 ## 从源码构建
 
-桌面工程目前锁定 RedClawP2P 0.2.1。在本机 CMake preset 中将 `REDCLAW_P2P_ARCHIVE` 指向 Windows x64 双配置开发 ZIP，配置阶段会按项目锁定的 SHA-256 验包并解压。也可将环境变量 `RedClawP2P_ROOT` 指向已解包的安装前缀，或将 `RedClawP2P_DIR` 指向包内的 `lib/cmake/RedClawP2P`。Debug 构建使用 `bin/Debug`，Release 使用 `bin`。标准构建会将对应的 SDK 运行库复制到桌面程序旁。
+桌面工程锁定 RedClawP2P 0.2.1。在 CMake preset 中启用 `REDCLAW_P2P_DOWNLOAD=ON` 可下载并校验锁定的 Windows x64 开发包。离线构建可将 `REDCLAW_P2P_ARCHIVE` 指向同一 ZIP，或将 `RedClawP2P_ROOT` 指向已安装的前缀。Debug 构建使用 `bin/Debug`，Release 使用 `bin`。标准构建会将对应的 SDK 运行库复制到桌面程序旁。[SDK 开发包与使用说明](https://github.com/70565912/RedClawP2P/releases/tag/v0.2.1)
 
 **本源码树的桌面视频默认行为：** 仅打开 GUI 不会等待连接、连接对端或采集画面。Host 点击等待、Controller 点击连接并通过密码验证后，默认采集、编码并传输真实桌面；两端都不需要 `--stream-smoke`。只诊断信令时，请在**两端**都传 `--no-desktop-video`（配置文件：`desktop_video=false`），它只关闭本端视频。限时测试仍可用 `--stream-smoke` 检查收发或渲染，用 `--stream-require-capture` 严格检查 Host 的真实采集。启用视频不会授予远程输入权限。
 
