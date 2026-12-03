@@ -38,6 +38,7 @@
 - [解决方案架构](architecture/solution-architecture.md)
 - [DHT rendezvous 与本地 helper](architecture/serverless-dht-rendezvous-and-local-helper-design.md)
 - [可靠连接协商](architecture/reliable-fast-connection-negotiation-v2.md)
+- [独立 P2P SDK 拆分、公共 C API 与桌面迁移方案](architecture/standalone-p2p-sdk-plan.md)
 - [压缩 Protobuf 线格式](architecture/compressed-protobuf-wire-v1.md)
 - [自适应桌面流控制](architecture/adaptive-desktop-stream-control-v1.md)
 - [远程系统音频](architecture/remote-system-audio-v1.md)

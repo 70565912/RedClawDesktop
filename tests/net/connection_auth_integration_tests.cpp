@@ -14,7 +14,7 @@ constexpr std::array kinds{Kind::kMedia, Kind::kControl, Kind::kAgent, Kind::kNa
     Kind::kDebugBridge, Kind::kTerminal, Kind::kTransfer};
 class AuthPair {
 public:
-    IceConnectivityWrapper host, client;
+    IceConnectivityWrapper host{redclaw::net::PeerAuthentication::kExternal}, client{redclaw::net::PeerAuthentication::kExternal};
     std::atomic<unsigned> host_open{0}, client_open{0}, host_received{0}, client_received{0};
     std::atomic<bool> native_connected{false};
     std::mutex mutex;

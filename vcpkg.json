@@ -25,24 +25,15 @@
         "nvcodec",
         "amf"
       ]
-    },
-    {
-      "name": "libdatachannel",
-      "features": [
-        "srtp"
-      ]
     }
   ],
   "features": {
     "dht-backends": {
-      "description": "Build libtorrent Mainline DHT and miniupnpc port mapping support.",
-      "dependencies": [
-        {
-          "name": "libtorrent",
-          "default-features": false
-        },
-        "miniupnpc"
-      ]
+      "description": "Legacy preset feature. Online rendezvous is provided by the installed RedClawP2P SDK."
+    },
+    "native-test-oracle": {
+      "description": "Compare SDK results with native WebRTC diagnostics in developer tests.",
+      "dependencies": [{ "name": "libdatachannel", "features": ["srtp"] }]
     }
   }
 }

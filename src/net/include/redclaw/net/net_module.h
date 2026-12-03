@@ -162,9 +162,11 @@ enum class RemoteCandidateApplyOutcome {
     kApplied, kNotReady, kClosed, kSuperseded, kInvalid, kNativeFailure,
 };
 
+enum class PeerAuthentication { kRequired, kExternal };
+
 class IceConnectivityWrapper {
 public:
-	IceConnectivityWrapper();
+	explicit IceConnectivityWrapper(PeerAuthentication mode = PeerAuthentication::kRequired);
 	~IceConnectivityWrapper();
     bool requireConnectionAuthentication(security::ConnectionCredential credential);
     security::ConnectionAuthState authenticationState(std::string* error = nullptr);

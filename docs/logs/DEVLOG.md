@@ -1,5 +1,17 @@
 # Development Log
 
+## 2026-12-03 — Host and Controller use the installed SDK
+
+The normal desktop connection path now imports the SDK C ABI for WebRTC,
+authentication, asynchronous DHT I/O and UDP mapping. Debug and Release deploy
+their respective SDK DLLs with the application. Native WebRTC comparison tests
+can use the optional vcpkg `native-test-oracle` feature. Mixed-version and
+remote acceptance evidence is tracked in [PROGRESS.md](../../PROGRESS.md).
+
+## 2026-12-03 — Independent SDK consumer boundary
+
+The independent RedClawP2P package exposes authenticated sessions, binary messages, backpressure, route statistics and endpoint lifetime through a C ABI. Installed 0.1.3 C peers exchanged binary messages directly across sites. A Desktop integration target consumes the installed package to check compatibility with existing authentication credentials. See [progress](../../PROGRESS.md#2026-12-03--independent-p2p-sdk).
+
 ## 2026-12-02 — Long-session media feedback
 
 The Host separates native queue occupancy from fresh send failures. A peer-session rebuild restores the starting submission cadence and clears obsolete receiver feedback. Physical regression coverage includes reconnecting a Controller to the same running Host.

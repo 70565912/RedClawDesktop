@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 #include <deque>
+#ifdef REDCLAW_TEST_INSTALLED_P2P_SDK
+#include <array>
+#include <rcp2p/rcp2p.h>
+#endif
 #include "redclaw/security/connection_auth.h"
 
 namespace {
@@ -38,6 +42,37 @@ TEST(ConnectionAuth, CorrectPasswordAndFreshReconnectRequireBothProofs) {
     EXPECT_EQ(host.state(), ConnectionAuthState::kAccepted);
     EXPECT_EQ(client.state(), ConnectionAuthState::kAccepted);
 }
+#ifdef REDCLAW_TEST_INSTALLED_P2P_SDK
+TEST(InstalledP2P, SdkVerifierAuthenticatesDesktopWireProofs) {
+    constexpr char password[] = " interop password ";
+    std::array<char, 1024> verifier{};
+    ASSERT_EQ(rcp2p_abi_version(), 1u);
+    ASSERT_EQ(rcp2p_make_verifier(password, verifier.data(), verifier.size()), RCP2P_OK);
+    ConnectionAuthenticator host({true, verifier.data()});
+    ConnectionAuthenticator controller({false, password});
+    exchange(host, controller);
+    EXPECT_EQ(host.state(), ConnectionAuthState::kAccepted);
+    EXPECT_EQ(controller.state(), ConnectionAuthState::kAccepted);
+}
+
+TEST(InstalledP2P, SdkListenerAcceptsDesktopVerifierAndRejectsMalformedInput) {
+    const auto credential = host_credential("Desktop migration fixture");
+    rcp2p_options_t options{};
+    options.struct_size = sizeof(options);
+    options.service_id = "desktop-sdk-interop";
+    options.pairing_secret = "fixture-discovery-only";
+    options.bind_ipv4 = "127.0.0.1";
+    options.credential = "invalid-verifier";
+    rcp2p_server_t* server = nullptr;
+    EXPECT_EQ(rcp2p_server_listen(&options, &server), RCP2P_INVALID);
+    ASSERT_EQ(server, nullptr);
+    options.credential = credential.secret.c_str();
+    ASSERT_EQ(rcp2p_server_listen(&options, &server), RCP2P_OK);
+    ASSERT_NE(server, nullptr);
+    rcp2p_server_release(server);
+}
+#endif
+
 TEST(ConnectionAuth, IncorrectCaseWhitespaceEmptyAndChangedPasswordsFail) {
     for (const auto* password : {"password", " Password ", "wrong"}) {
         ConnectionAuthenticator host(host_credential()), client({false, password});

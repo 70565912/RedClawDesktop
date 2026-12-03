@@ -1,5 +1,7 @@
 #include "redclaw/net/net_module.h"
+#ifdef REDCLAW_NATIVE_TEST_ORACLE
 #include <rtc/global.hpp>
+#endif
 #include <gtest/gtest.h>
 #include <atomic>
 #include <chrono>
@@ -20,7 +22,7 @@ TEST(TransportLifetime, RetirementDrainsHeldDescriptionBeforePublicationReset) {
         std::condition_variable cv;
         bool entered = false, release = false, written = false, retained_old = false;
         unsigned callbacks = 0, ignored_new = 0;
-        IceConnectivityWrapper wrapper;
+        IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
         wrapper.onLocalDescription([&](const auto&, bool offer) {
             if (!offer) return;
             std::unique_lock lock(mutex);
@@ -63,7 +65,7 @@ TEST(TransportLifetime, RetirementDrainsHeldDescriptionBeforePublicationReset) {
 }
 
 TEST(TransportLifetime, RetirementFromCallbackIsRejectedWithoutBlockingOrClosing) {
-    IceConnectivityWrapper wrapper;
+    IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
     bool rejected = false;
     wrapper.onConnectionStateChanged([&](auto state) {
         if (state == IceConnectionState::kGathering) rejected = !wrapper.retireAndDrain();
@@ -82,7 +84,7 @@ TEST(TransportLifetime, CandidateResultDoesNotDependOnErrorTextOrOutputPointer) 
     std::mutex mutex;
     std::condition_variable cv;
     std::string offer;
-    IceConnectivityWrapper controller, host;
+    IceConnectivityWrapper controller{redclaw::net::PeerAuthentication::kExternal}, host{redclaw::net::PeerAuthentication::kExternal};
     std::string error = "arbitrary previous error";
     EXPECT_EQ(controller.tryApplyRemoteCandidate(candidate, "0", &error), Outcome::kNotReady);
     EXPECT_EQ(controller.tryApplyRemoteCandidate(candidate, "0"), Outcome::kNotReady);
@@ -113,6 +115,7 @@ TEST(TransportLifetime, CandidateResultDoesNotDependOnErrorTextOrOutputPointer) 
 }
 
 TEST_P(DelayedAnswerTransport, OpensRequiredChannelsOrExpiresAtHardDeadline) {
+#ifdef REDCLAW_NATIVE_TEST_ORACLE
     // Keep only fixed diagnostic categories, never raw SDP/native log messages.
     struct Probe {
         std::atomic<unsigned> failures{0}, starts{0}, finishes{0}, timeouts{0};
@@ -134,13 +137,14 @@ TEST_P(DelayedAnswerTransport, OpensRequiredChannelsOrExpiresAtHardDeadline) {
         }
     });
     struct LoggerReset { ~LoggerReset() { rtc::InitLogger(rtc::LogLevel::None); } } logger_reset;
+#endif
     std::mutex mutex;
     std::condition_variable cv;
     std::string pending_answer;
     std::vector<std::pair<std::string, std::string>> pending_candidates;
     unsigned opened = 0;
     bool terminal = false;
-    IceConnectivityWrapper receiver, host;
+    IceConnectivityWrapper receiver{redclaw::net::PeerAuthentication::kExternal}, host{redclaw::net::PeerAuthentication::kExternal};
     receiver.onConnectionStateChanged([&](auto state) {
         if (state == IceConnectionState::kFailed || state == IceConnectionState::kClosed) {
             std::lock_guard lock(mutex); terminal = true; cv.notify_all();
@@ -182,17 +186,22 @@ TEST_P(DelayedAnswerTransport, OpensRequiredChannelsOrExpiresAtHardDeadline) {
         ASSERT_FALSE(candidates.empty());
         for (const auto& [candidate, mid] : candidates) ASSERT_TRUE(host.applyRemoteCandidate(candidate, mid));
         { std::unique_lock lock(mutex); EXPECT_TRUE(cv.wait_for(lock, 20s, [&] { return opened == 4; })); }
+#ifdef REDCLAW_NATIVE_TEST_ORACLE
         EXPECT_EQ(probe->failures.load(), 0U);
         EXPECT_EQ(probe->finishes.load(), 2U);
+#endif
     } else {
         std::unique_lock lock(mutex);
         EXPECT_TRUE(cv.wait_for(lock, 125s, [&] { return terminal; }));
         EXPECT_EQ(opened, 0U);
+#ifdef REDCLAW_NATIVE_TEST_ORACLE
         EXPECT_GE(probe->timeout_ms.load() - probe->first_start_ms.load(), 119000);
         EXPECT_LE(probe->timeout_ms.load() - probe->first_start_ms.load(), 125000);
+#endif
     }
     EXPECT_TRUE(receiver.shutdown());
     EXPECT_TRUE(host.shutdown());
+#ifdef REDCLAW_NATIVE_TEST_ORACLE
     RecordProperty("native_dtls_handshake_failures", probe->failures.load());
     RecordProperty("native_dtls_starts", probe->starts.load());
     RecordProperty("native_dtls_finishes", probe->finishes.load());
@@ -200,6 +209,7 @@ TEST_P(DelayedAnswerTransport, OpensRequiredChannelsOrExpiresAtHardDeadline) {
     RecordProperty("native_dtls_first_start_ms", std::to_string(probe->first_start_ms.load()));
     RecordProperty("native_dtls_last_start_ms", std::to_string(probe->last_start_ms.load()));
     RecordProperty("native_dtls_timeout_ms", std::to_string(probe->timeout_ms.load()));
+#endif
     unsigned host_ice_connected = 0, host_ice_completed = 0;
     for (const auto& event : host.diagnostics().recent_events) {
         if (event.layer != TransportDiagnosticLayer::kIce) continue;
@@ -217,7 +227,7 @@ INSTANTIATE_TEST_SUITE_P(DhtSignaling, DelayedAnswerTransport,
 
 TEST(TransportLifetime, ConcurrentSendStatsCloseAndRecreateAreGenerationBounded) {
     std::atomic<unsigned> reads{0};
-    IceConnectivityWrapper wrapper;
+    IceConnectivityWrapper wrapper{redclaw::net::PeerAuthentication::kExternal};
     IceGatheringConfig config;
     config.initiate_offer = false;
     ASSERT_TRUE(wrapper.startGathering(config));
@@ -252,7 +262,7 @@ TEST(TransportLifetime, AgentOnlyRecreationPreservesRequiredChannels) {
     std::condition_variable cv;
     unsigned opened = 0, agent_closed = 0, required_closed = 0;
     unsigned received = 0, terminal = 0;
-    IceConnectivityWrapper receiver, host;
+    IceConnectivityWrapper receiver{redclaw::net::PeerAuthentication::kExternal}, host{redclaw::net::PeerAuthentication::kExternal};
     receiver.onLocalCandidate([&](const auto& candidate, const auto& mid) { (void)host.applyRemoteCandidate(candidate, mid); });
     host.onLocalCandidate([&](const auto& candidate, const auto& mid) { (void)receiver.applyRemoteCandidate(candidate, mid); });
     receiver.onLocalDescription([&](const auto& sdp, bool offer) { (void)host.applyRemoteDescription(sdp, offer); });
@@ -311,7 +321,7 @@ TEST(TransportLifetime, RealChannelCallbackReentryAndOwnerDrain) {
     std::condition_variable cv;
     bool host_open = false, receiver_open = false, entered = false, release = false;
     bool callback_shutdown_drained = true;
-    IceConnectivityWrapper receiver, host;
+    IceConnectivityWrapper receiver{redclaw::net::PeerAuthentication::kExternal}, host{redclaw::net::PeerAuthentication::kExternal};
     receiver.onLocalCandidate([&](const auto& candidate, const auto& mid) { (void)host.applyRemoteCandidate(candidate, mid); });
     host.onLocalCandidate([&](const auto& candidate, const auto& mid) { (void)receiver.applyRemoteCandidate(candidate, mid); });
     receiver.onLocalDescription([&](const auto& sdp, bool offer) { (void)host.applyRemoteDescription(sdp, offer); });

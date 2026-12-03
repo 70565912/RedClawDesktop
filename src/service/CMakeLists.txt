@@ -3,7 +3,6 @@ find_package(OpenSSL REQUIRED)
 set(REDCLAW_SERVICE_SOURCES
   src/service_module.cpp
   src/dht_rendezvous.cpp
-  src/dht_listen_port_selection.cpp
   src/dht_publication_transaction.cpp
   src/ipc_channel_contracts.cpp
   src/ipc_channel.cpp
@@ -13,7 +12,6 @@ set(REDCLAW_SERVICE_SOURCES
   src/helper_launcher.cpp
   src/session_detection.cpp
   src/connection_negotiation.cpp
-  src/upnp_port_mapping.cpp
 )
 
 set(REDCLAW_SERVICE_PRIVATE_LIBS
@@ -23,13 +21,10 @@ set(REDCLAW_SERVICE_PRIVATE_LIBS
 )
 
 if(REDCLAW_ENABLE_DHT_BACKENDS)
-  find_package(LibtorrentRasterbar CONFIG REQUIRED)
-  find_package(miniupnpc CONFIG REQUIRED)
-  list(APPEND REDCLAW_SERVICE_SOURCES src/dht_rendezvous_libtorrent.cpp)
-  list(APPEND REDCLAW_SERVICE_PRIVATE_LIBS
-    LibtorrentRasterbar::torrent-rasterbar
-    miniupnpc::miniupnpc
-  )
+  list(APPEND REDCLAW_SERVICE_SOURCES src/sdk_discovery.cpp src/sdk_dht_port.cpp)
+  list(APPEND REDCLAW_SERVICE_PRIVATE_LIBS RedClawP2P::p2p)
+else()
+  list(APPEND REDCLAW_SERVICE_SOURCES src/upnp_port_mapping.cpp)
 endif()
 
 if(WIN32)

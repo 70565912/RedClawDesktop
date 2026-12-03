@@ -39,6 +39,13 @@ else()
   )
 endif()
 
+if(WIN32)
+  add_custom_command(TARGET redclaw_desktop POST_BUILD
+    COMMAND ${CMAKE_COMMAND} "-Dsdk_dir=$<TARGET_FILE_DIR:RedClawP2P::p2p>"
+      "-Ddest_dir=$<TARGET_FILE_DIR:redclaw_desktop>" -P "${PROJECT_SOURCE_DIR}/cmake/DeployP2PRuntime.cmake"
+    VERBATIM)
+endif()
+
 add_executable(redclaw_host_service
   host_service_main.cpp
 )
