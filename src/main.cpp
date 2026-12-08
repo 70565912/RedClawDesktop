@@ -9340,6 +9340,13 @@ int run_runtime_mode(
                     && receiver_dropped_delta == 0 && receiver_reassembly_timeout_delta == 0
                     && congestion_decision.recovery_probe.phase != redclaw::net::MediaRecoveryProbePhase::kProbing
                     && rtt_signal.queue_delay_ms * 1000ULL <= congestion_decision.queue_allowance_us;
+                const bool playback_identity_changed = receiver_stats.playback_feedback_version == 1
+                    && last_stream_receiver_stats_snapshot.playback_feedback_version == 1
+                    && (receiver_stats.playback_session != last_stream_receiver_stats_snapshot.playback_session
+                        || receiver_stats.playback_revision != last_stream_receiver_stats_snapshot.playback_revision);
+                const bool displayable_caught_up = receiver_stats.latest_displayable_frame_id != 0
+                    && (receiver_stats.latest_complete_frame_id <= receiver_stats.latest_displayable_frame_id
+                        || receiver_stats.latest_complete_frame_id - receiver_stats.latest_displayable_frame_id == 1);
                 const auto receiver_decode_capacity =
                     stream_receiver_decode_capacity_controller.update({
                         .playback_sample_valid = redclaw::protocol::decode_capacity_feedback_is_valid(
@@ -9357,15 +9364,15 @@ int run_runtime_mode(
                             || encoder_backpressure_delta > 0,
                         .rate_revision = adaptive_control.rate_revision,
                         .source_revision = adaptation_source_snapshot.revision,
-                        .pending_frames = receiver_stats.latest_complete_frame_id
-                            > receiver_stats.latest_displayable_frame_id
-                            ? receiver_stats.latest_complete_frame_id - receiver_stats.latest_displayable_frame_id : 0,
+                        .displayable_caught_up = displayable_caught_up,
                         .queue_trial_allowed = queue_trial_allowed,
                         .presentation_feedback_available = receiver_stats.playback_feedback_version == 1,
                         .matched_feedback_id = transport_estimate.feedback_fresh ? transport_estimate.matched_feedback_id : 0,
-                        .trial_blocked = receiver_stats.playback_paused || send_pressure || congestion_decision.reduce_fps
+                        .trial_blocked = send_pressure || congestion_decision.reduce_fps
                             || (transport_estimate.feedback_fresh && transport_estimate.loss_per_mille != 0)
                             || (rtt_sample_fresh && !low_rtt_sample) || recent_playback_starvation,
+                        .playback_interrupted = receiver_stats.playback_paused || playback_identity_changed,
+                        .native_send_queue_empty = media_transport_stats.buffered_amount == 0,
                         .presented_frames = stream_total_delta(receiver_stats.rendered_frames,
                             last_stream_receiver_stats_snapshot.rendered_frames),
                         .media_queue_ms = transport_estimate.queue_delay_ms + transport_estimate.bounded_queue_excess_ms,
@@ -9454,6 +9461,8 @@ int run_runtime_mode(
                               << " network_pressure=" << static_cast<int>(congestion_decision.pressure)
                               << " capacity_mature=" << receiver_decode_capacity.valid
                               << " capacity_pressure=" << receiver_decode_capacity.pressure
+                              << " capacity_decode_fps=" << receiver_decode_capacity.observed_decode_fps
+                              << " displayable_caught_up=" << displayable_caught_up
                               << " recovery_healthy=" << receiver_decode_network_stable
                               << " queue_trial_feedback=" << (queue_trial_allowed ? transport_estimate.matched_feedback_id : 0)
                               << " pacing_kbps=" << congestion_decision.pacing_bitrate_kbps

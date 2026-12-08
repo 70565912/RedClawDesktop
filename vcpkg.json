@@ -1,7 +1,7 @@
 {
   "name": "redclawdesktop",
   "builtin-baseline": "c27eeddba73f608f10605d80bc0144c1166f8fb7",
-  "version-string": "0.1.14",
+  "version-string": "0.1.15",
   "dependencies": [
     "openssl",
     "boost-json",

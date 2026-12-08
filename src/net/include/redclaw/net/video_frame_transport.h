@@ -140,12 +140,14 @@ struct ReceiverDecodeCapacitySample {
     bool hard_pressure = false;
     std::uint64_t rate_revision = 0;
     std::uint64_t source_revision = 0;
-    std::optional<std::uint64_t> pending_frames;
+    bool displayable_caught_up = false;
     // Only populated with independently healthy transport and visible playback.
     bool queue_trial_allowed = false;
     bool presentation_feedback_available = false;
     std::uint64_t matched_feedback_id = 0;
     bool trial_blocked = false;
+    bool playback_interrupted = false;
+    bool native_send_queue_empty = true;
     std::uint64_t presented_frames = 0;
     std::uint32_t media_queue_ms = 0;
 };
@@ -176,17 +178,20 @@ private:
         std::uint64_t source_revision = 0, elapsed_ms = 0, observed_ms = 0, presented = 0, decoded = 0;
     } trial_;
     std::uint64_t trial_cooldown_ms_ = 0, last_trial_feedback_id_ = 0;
+    std::size_t low_fps_retry_step_ = 0;
     std::uint32_t pressure_windows_ = 0;
     std::uint32_t stable_windows_ = 0;
     std::uint64_t decrease_total_ = 0;
     std::uint64_t increase_total_ = 0;
-    std::uint64_t window_ms_ = 0;
-    std::uint64_t reassembled_ = 0;
-    std::uint64_t decoded_ = 0;
+    struct DecodeWindow {
+        std::uint64_t elapsed_ms = 0;
+        std::uint64_t reassembled = 0;
+        std::uint64_t decoded = 0;
+        std::uint32_t progress_samples = 0;
+    } decode_window_;
     std::uint64_t healthy_ms_ = 0;
     std::uint64_t rate_revision_ = 0;
     std::uint64_t source_revision_ = 0;
-    std::uint64_t previous_backlog_ = 0;
 };
 
 struct StreamRttSignal {

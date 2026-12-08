@@ -190,6 +190,8 @@ Use the Host monotonic interval from transport handoff to feedback arrival as a 
 
 The native send queue continues to throttle admission while ACKs and RTT observations are stale. A continuous blocked queue alone may initiate one cadence cut. A rebuilt peer session starts with a fresh rate revision and the normal 30 FPS submission target. Encoder geometry, codec and their bitrate budget stay with the retained encoder.
 
+Amended 2026-12-08. For a trial that rolls back to 1–3 FPS, wait 5, 10, 20 and then at most 30 seconds on consecutive failures. Verified delivery and peer-session reset clear the failure streak. Playback and source transitions can cancel a trial without using a retry step. Count healthy observations during the low-rate cooldown. Require an empty native send queue and fresh eligible playback feedback before another trial. Confirm the increase with decoded and presented frames.
+
 ## D17 — Independent SDK with a C ABI
 
 Ryan selected an independently maintained C++20 networking SDK with a pure C

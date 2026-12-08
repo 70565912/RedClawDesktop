@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-08 — Low frame-rate recovery and SDK 0.3.0
+
+The Host evaluates receiver decode pressure over mature feedback windows and uses the bounded low-FPS retry schedule in [D16](../../DECISIONS.md#d16--bound-media-queue-estimates-with-matched-packet-feedback). The desktop release pins the published RedClawP2P 0.3.0 development package. See [Progress](../../PROGRESS.md) for physical playback and remaining recovery coverage.
+
 ## 2026-12-03 — Host and Controller use the installed SDK
 
 The normal desktop connection path now imports the SDK C ABI for WebRTC,
