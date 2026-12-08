@@ -4,10 +4,10 @@
 
 **面向开发者的 Windows P2P 远程桌面与远端 Agent 工作台**
 
-[English](README.en.md) · [下载 v0.1.14](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.14) · [构建文档](docs/README.md) · [问题反馈](https://github.com/70565912/RedClawDesktop/issues)
+[English](README.en.md) · [下载 v0.1.15](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15) · [构建文档](docs/README.md) · [问题反馈](https://github.com/70565912/RedClawDesktop/issues)
 
-[![Release](https://img.shields.io/badge/release-v0.1.14-blue)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.14)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.14)
+[![Release](https://img.shields.io/badge/release-v0.1.15-blue)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)](CMakeLists.txt)
 [![Qt 6](https://img.shields.io/badge/Qt-6-41CD52?logo=qt)](https://www.qt.io/)
@@ -16,7 +16,7 @@
 
 RedClawDesktop 让开发者通过机器码连接自己的 Windows 开发机，在同一个界面中查看真实桌面、发送经过授权的键鼠输入，并与开发机上的 AI coding Agent 交互。连接采用在线 DHT rendezvous 与 ICE/STUN/TURN 协商，优先建立端到端 P2P 直连。
 
-> `v0.1.14` 是 Windows x64 Developer Preview。本版修复重连后持续 1 FPS 的问题，提高 HEVC 码率预算，并支持 Intel Quick Sync HEVC 在 GPU 上完成颜色转换。详见[发行说明](docs/releases/v0.1.14.md)。
+> `v0.1.15` 是 Windows x64 Developer Preview。本版缩短低帧率恢复重试的首次冷却，按成熟的解码反馈判断积压，并更新到 RedClawP2P 0.3.0。详见[发行说明](docs/releases/v0.1.15.md)。
 
 ![RedClawDesktop 连接首页：本机机器码、对方机器码和连接密码](docs/assets/redclaw-connection-homepage.png)
 
@@ -30,7 +30,7 @@ RedClawDesktop 让开发者通过机器码连接自己的 Windows 开发机，�
 
 ## 当前能力
 
-| 能力 | v0.1.14 状态 |
+| 能力 | v0.1.15 状态 |
 | --- | --- |
 | 连接密码 | 必填；无密码的 v0.1.3 及更早版本会被拒绝 |
 | Windows Host / Controller 图形界面 | 可用 |
@@ -51,11 +51,11 @@ RedClawDesktop 让开发者通过机器码连接自己的 Windows 开发机，�
 
 ## 快速开始
 
-1. 从 [v0.1.14 Release](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.14) 下载 `RedClawDesktop-windows-x64-v0.1.14.zip` 和 `SHA256SUMS.txt`。
+1. 从 [v0.1.15 Release](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15) 下载 `RedClawDesktop-windows-x64-v0.1.15.zip` 和 `SHA256SUMS.txt`。
 2. 校验 ZIP：
 
    ```powershell
-   Get-FileHash .\RedClawDesktop-windows-x64-v0.1.14.zip -Algorithm SHA256
+   Get-FileHash .\RedClawDesktop-windows-x64-v0.1.15.zip -Algorithm SHA256
    ```
 
 3. 解压到一个全新目录，运行 `redclaw_desktop.exe`。具备连接密码能力的 Host 和 Controller 通过共同能力互通；连接不要求相同版本或相同二进制。
@@ -120,7 +120,7 @@ GitHub 托管虚拟机不作为真实桌面验收环境。自动测试与版本�
 
 ## 从源码构建
 
-桌面工程锁定 RedClawP2P 0.2.1。在 CMake preset 中启用 `REDCLAW_P2P_DOWNLOAD=ON` 可下载并校验锁定的 Windows x64 开发包。离线构建可将 `REDCLAW_P2P_ARCHIVE` 指向同一 ZIP，或将 `RedClawP2P_ROOT` 指向已安装的前缀。Debug 构建使用 `bin/Debug`，Release 使用 `bin`。标准构建会将对应的 SDK 运行库复制到桌面程序旁。[SDK 开发包与使用说明](https://github.com/70565912/RedClawP2P/releases/tag/v0.2.1)
+桌面工程锁定 RedClawP2P 0.3.0。在 CMake preset 中启用 `REDCLAW_P2P_DOWNLOAD=ON` 可下载并校验锁定的 Windows x64 开发包。离线构建可将 `REDCLAW_P2P_ARCHIVE` 指向同一 ZIP，或将 `RedClawP2P_ROOT` 指向已安装的前缀。Debug 构建使用 `bin/Debug`，Release 使用 `bin`。标准构建会将对应的 SDK 运行库复制到桌面程序旁。[SDK 开发包与使用说明](https://github.com/70565912/RedClawP2P/releases/tag/v0.3.0)
 
 **本源码树的桌面视频默认行为：** 仅打开 GUI 不会等待连接、连接对端或采集画面。Host 点击等待、Controller 点击连接并通过密码验证后，默认采集、编码并传输真实桌面；两端都不需要 `--stream-smoke`。只诊断信令时，请在**两端**都传 `--no-desktop-video`（配置文件：`desktop_video=false`），它只关闭本端视频。限时测试仍可用 `--stream-smoke` 检查收发或渲染，用 `--stream-require-capture` 严格检查 Host 的真实采集。启用视频不会授予远程输入权限。
 

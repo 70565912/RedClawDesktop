@@ -71,6 +71,8 @@ Accepted limits of the D3D11 coverage poll: shaped windows with holes can overco
 This list points at existing gates. It does not create new ones.
 
 - Desktop media adaptation must distinguish a long-session clock offset from a real forward queue. On an active source with healthy playback, a sender previously running at 30 FPS must be able to recover from 1 FPS. An unconfirmed frame-rate increase must be reversible when the additional frames fail to reach playback.
+- On an active source running at 1–3 FPS, an unsuccessful recovery trial starts with a five-second cooldown. Consecutive failures back off to a 30-second maximum. Visible playback progress and an empty native send queue gate the next low-rate trial. Delayed decode reports must not cause a cadence cut by themselves.
+
 - A replacement Controller session starts at the normal submission cadence. A send queue left full during a disconnect must not carry the old frame-rate limit into that session.
 
 - QSV HEVC GPU input is confirmed by encoded output from a native desktop texture and D3D11 video-processor activity. Track full-frame CPU readbacks separately from optional navigation thumbnails.

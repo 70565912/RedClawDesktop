@@ -146,20 +146,140 @@ TEST(StreamAdaptationRegression, SupersededFramesAreNotGrowingDecodeBacklog) {
     sample.window_ms = 1000;
     sample.reassembled_frames = 10;
     sample.decoded_frames = 6;
-    sample.pending_frames = 0;
+    sample.displayable_caught_up = true;
     sample.revision_consistent = sample.source_active = sample.network_stable = true;
     for (int tick = 0; tick < 10; ++tick) {
         EXPECT_FALSE(controller.update(sample).pressure);
     }
     controller.reset();
+    sample.displayable_caught_up = false;
     for (int tick = 0; tick < 10; ++tick) {
-        sample.pending_frames = 4 * (tick + 1);
         auto decision = controller.update(sample);
         if (tick == 9) {
             EXPECT_TRUE(decision.target_changed);
             EXPECT_EQ(decision.target_fps, 6U);
         }
     }
+}
+
+TEST(StreamAdaptationRegression, FieldThreeFpsWindowWaitsForDelayedPlaybackReport) {
+    ReceiverDecodeCapacityController controller;
+    ReceiverDecodeCapacitySample sample;
+    sample.current_target_fps = sample.maximum_target_fps = 3;
+    sample.window_ms = 1000;
+    sample.revision_consistent = sample.source_active = sample.network_stable = true;
+    sample.rate_revision = sample.source_revision = 1;
+    sample.presentation_feedback_available = true;
+
+    // Dec 7, 23:19:15: the Controller reassembled and decoded all 30 frames
+    // in ten seconds. Later the Host saw stalled playback counters even while
+    // the Controller kept decoding. Model those observations in one window.
+    sample.reassembled_frames = 3;
+    for (unsigned second = 1; second <= 10; ++second) {
+        SCOPED_TRACE(second);
+        // Two delayed partial reports arrive exactly at the old maturity boundary.
+        sample.decoded_frames = sample.presented_frames = second % 5 == 0 ? 1 : 0;
+        sample.matched_feedback_id = second;
+        const auto decision = controller.update(sample);
+        EXPECT_FALSE(decision.pressure);
+        EXPECT_FALSE(decision.target_changed);
+        EXPECT_EQ(decision.target_fps, 3U);
+    }
+    sample.displayable_caught_up = true;
+    sample.decoded_frames = sample.presented_frames = 31;
+    ++sample.matched_feedback_id;
+    const auto recovered = controller.update(sample);
+    EXPECT_TRUE(recovered.valid);
+    EXPECT_TRUE(recovered.stable);
+    EXPECT_EQ(recovered.target_fps, 3U);
+
+    controller.reset();
+    sample.displayable_caught_up = false;
+    sample.decoded_frames = sample.presented_frames = 0;
+    for (unsigned second = 1; second < 30; ++second) {
+        EXPECT_FALSE(controller.update(sample).target_changed);
+    }
+    const auto stalled = controller.update(sample);
+    EXPECT_TRUE(stalled.pressure);
+    EXPECT_TRUE(stalled.target_changed);
+    EXPECT_EQ(stalled.target_fps, 2U);
+
+    controller.reset();
+    sample.decoded_frames = sample.presented_frames = 1;
+    for (unsigned second = 1; second <= 10; ++second) {
+        SCOPED_TRACE(second);
+        ++sample.matched_feedback_id;
+        const auto overloaded = controller.update(sample);
+        EXPECT_EQ(overloaded.target_changed, second == 10);
+        if (second == 10) {
+            EXPECT_TRUE(overloaded.pressure);
+            EXPECT_EQ(overloaded.target_fps, 1U);
+        }
+    }
+}
+
+TEST(StreamAdaptationRegression, FieldOneFpsTrialUsesCappedRetryBackoff) {
+    ReceiverDecodeCapacityController controller;
+    ReceiverDecodeCapacitySample sample;
+    sample.current_target_fps = 1;
+    sample.maximum_target_fps = 2;
+    sample.window_ms = 1000;
+    sample.revision_consistent = sample.source_active = sample.network_stable = true;
+    sample.presentation_feedback_available = true;
+    sample.rate_revision = sample.source_revision = 1;
+
+    const auto tick = [&] {
+        ++sample.matched_feedback_id;
+        sample.reassembled_frames = sample.decoded_frames = sample.presented_frames = sample.current_target_fps;
+        const auto decision = controller.update(sample);
+        if (decision.target_changed) ++sample.rate_revision;
+        sample.current_target_fps = decision.target_fps;
+        return decision.target_fps;
+    };
+    for (unsigned second = 1; second < 5; ++second) EXPECT_EQ(tick(), 1U);
+    ASSERT_EQ(tick(), 2U);
+
+    // Playback interruptions and source changes cancel without using a retry step.
+    sample.playback_interrupted = true;
+    ASSERT_EQ(tick(), 1U);
+    sample.playback_interrupted = false;
+    for (unsigned second = 1; second < 5; ++second) EXPECT_EQ(tick(), 1U);
+    ASSERT_EQ(tick(), 2U);
+    ++sample.source_revision;
+    ASSERT_EQ(tick(), 1U);
+    for (unsigned second = 1; second < 5; ++second) EXPECT_EQ(tick(), 1U);
+    ASSERT_EQ(tick(), 2U);
+
+    // The 23:19:58 and 23:21:37 trials rolled back after three seconds
+    // with RTT queue samples of 89 and 136 ms and an empty send queue.
+    const auto rollback = [&](std::uint32_t rtt_queue_ms) {
+        EXPECT_EQ(tick(), 2U);
+        EXPECT_EQ(tick(), 2U);
+        sample.trial_blocked = !evaluate_stream_rtt_signal(40 + rtt_queue_ms, 40, 40, 120, 200).relief;
+        sample.network_stable = false;
+        EXPECT_EQ(tick(), 1U);
+        sample.trial_blocked = false;
+        sample.network_stable = true;
+    };
+    for (const unsigned cooldown : {5, 10, 20, 30, 30}) {
+        SCOPED_TRACE(cooldown);
+        rollback(cooldown == 5 ? 89 : 136);
+        for (unsigned elapsed = 1; elapsed < cooldown; ++elapsed) EXPECT_EQ(tick(), 1U);
+        ASSERT_EQ(tick(), 2U);
+    }
+    for (unsigned second = 0; second < 5; ++second) EXPECT_EQ(tick(), 2U);
+
+    // A confirmed trial ends the failure streak before another congestion cut.
+    sample.current_target_fps = 1;
+    ++sample.rate_revision;
+    for (unsigned second = 1; second < 5; ++second) EXPECT_EQ(tick(), 1U);
+    ASSERT_EQ(tick(), 2U);
+    rollback(89);
+    for (unsigned elapsed = 1; elapsed < 5; ++elapsed) EXPECT_EQ(tick(), 1U);
+    sample.native_send_queue_empty = false;
+    EXPECT_EQ(tick(), 1U);
+    sample.native_send_queue_empty = true;
+    EXPECT_EQ(tick(), 2U);
 }
 
 TEST(StreamAdaptationRegression, LongEmptyWindowAndRevisionChangeDoNotBankRecovery) {
@@ -291,7 +411,7 @@ TEST(StreamAdaptationRegression, WarmSenderRecoversOnlyWithNewMatchedFeedbackAnd
             if (next == 2 && !two_at) two_at = elapsed;
             if (next == 4 && !four_at) four_at = elapsed;
             if (next < play.current_target_fps && !rollback_at) rollback_at = elapsed;
-            if (rollback_at && elapsed < rollback_at + 30) EXPECT_EQ(next, 1U);
+            if (rollback_at && elapsed < rollback_at + 5) EXPECT_EQ(next, 1U);
             if (next != play.current_target_fps) ++play.rate_revision;
             play.current_target_fps = next;
         }
@@ -325,7 +445,6 @@ TEST(StreamAdaptationRegression, DisplayReportLagDoesNotUndoDeliveredTrial) {
         for (unsigned second = 1; second <= 15; ++second) {
             sample.matched_feedback_id = second;
             sample.reassembled_frames = sample.decoded_frames = sample.presented_frames = sample.current_target_fps;
-            sample.pending_frames = second % 5 == 0 ? 2 : 4;
             const auto vote = controller.update(sample);
             EXPECT_EQ(vote.target_fps, second < 5 ? 20U : second < 15 ? 21U : 22U);
             sample.current_target_fps = vote.target_fps;
