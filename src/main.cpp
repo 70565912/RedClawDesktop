@@ -97,6 +97,8 @@ using redclaw::runtime::StreamAdaptiveControlState;
 constexpr std::uint64_t kDesktopStreamFrameIntervalMs = 1000ULL / kDesktopStreamTargetFps;
 constexpr std::uint32_t kDesktopStreamCaptureAcquireTimeoutMs = 50;
 constexpr std::uint32_t kDesktopStreamCaptureIdleWaitMs = 50;
+constexpr std::uint32_t kHostDesktopCaptureMaxFps = 30;
+constexpr std::uint64_t kHostCaptureRefreshIntervalMs = 500;
 constexpr std::uint32_t kRuntimeLoopIntervalMs = 20;
 constexpr std::uint32_t kDhtAlertPumpIntervalMs = 250;
 constexpr std::uint32_t kDhtPublishRefreshMs = 30000;
@@ -3028,7 +3030,7 @@ int run_runtime_mode(
     bool remote_input_disconnect_pending = false;
     bool controller_remote_input_supported = false;
     bool controller_remote_input_authorized = false;
-    bool controller_input_congestion_notified = false;
+    bool controller_input_congestion_paused = false;
     std::uint64_t remote_input_capabilities_total = 0;
     std::uint64_t remote_input_status_total = 0;
     const bool remote_diagnostics_allowed =
@@ -3098,6 +3100,9 @@ int run_runtime_mode(
     std::uint64_t stream_pacer_geometry_revision = 0; // Encoder worker owned.
     std::optional<bool> stream_last_published_budget_wait; // Runtime loop owned.
     bool stream_capture_started = false;
+    redclaw::session::FrameCadence stream_capture_cadence; // Capture worker owned.
+    std::uint64_t last_capture_refresh_ms = 0; // Capture worker owned.
+    std::atomic<bool> stream_capture_refresh_requested{false};
     redclaw::capture::CaptureStreamGate stream_capture_gate;
     std::atomic<bool> capture_display_removed{false};
     std::atomic<std::uint32_t> peer_capture_status_version{0};
@@ -3719,6 +3724,15 @@ int run_runtime_mode(
                     std::lock_guard<std::mutex> lock(callback_mutex);
                     stream_host_stage_telemetry_snapshot.total_send_us += event.elapsed_us;
                     ++stream_counters.transmitted_frames;
+                    if (event.rate_revision > stream_counters.transmitted_rate_revision) {
+                        stream_counters.transmitted_rate_revision = event.rate_revision;
+                        stream_counters.transmitted_frames_at_rate_revision = 0;
+                        stream_counters.transmitted_wire_bytes_at_rate_revision = 0;
+                    }
+                    if (event.rate_revision == stream_counters.transmitted_rate_revision) {
+                        ++stream_counters.transmitted_frames_at_rate_revision;
+                        stream_counters.transmitted_wire_bytes_at_rate_revision += event.wire_bytes;
+                    }
                     stream_counters.last_error.clear();
                     (void)stream_sent_frame_metadata.finish(event.frame_id,
                         redclaw::net::SentVideoFrameState::kCompleted, event.sent_fragments);
@@ -4015,7 +4029,7 @@ int run_runtime_mode(
         });
     }
 
-    auto send_input_status = [&]() {
+    auto send_input_status = [&](std::string_view recovery_ack = {}) {
         if (options.role != RuntimeRole::kHost) {
             return;
         }
@@ -4026,6 +4040,11 @@ int run_runtime_mode(
         status.input_state = input_control_state();
         status.input_reason = input_status_reason();
         status.input_sequence = remote_input_session.stats().last_applied_sequence;
+        if (status.input_state == redclaw::protocol::RemoteInputControlStateV1::kActive) {
+            status.request_id = recovery_ack;
+        } else {
+            status.request_id = redclaw::runtime::remote_input_recovery_token(remote_input_session);
+        }
         std::string send_error;
         if (send_control_message(status, &send_error)) {
             ++remote_input_status_total;
@@ -5232,9 +5251,13 @@ int run_runtime_mode(
             }
             if (control.type == redclaw::protocol::StreamControlMessageTypeV1::kKeyframeRequest
                 && options.role == RuntimeRole::kHost) {
-                if (peer_capture_status_version.load() >= 1 && control.capture_status_version == 1
-                    && control.capture_retry_requested) {
+                const bool retry_capture = peer_capture_status_version.load() >= 1
+                    && control.capture_status_version == 1 && control.capture_retry_requested;
+                if (retry_capture) {
                     stream_capture_session.retryCapture();
+                }
+                if (retry_capture || control.payload.starts_with("presentation_resumed_")) {
+                    stream_capture_refresh_requested.store(true);
                     stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kStateChanged);
                 }
                 const auto pacer = stream_media_pacer.telemetry();
@@ -5295,7 +5318,14 @@ int run_runtime_mode(
                     controller_remote_input_supported = control.input_supported;
                     controller_remote_input_authorized = control.input_authorized;
                 }
-                (void)local_control_output.send(control, received_monotonic_us);
+                if (control.type == redclaw::protocol::StreamControlMessageTypeV1::kInputControlStatus
+                    && control.payload == redclaw::runtime::kLocalInputBackpressureNotice) {
+                    auto peer_status = control;
+                    peer_status.payload.clear();
+                    (void)local_control_output.send(peer_status, received_monotonic_us);
+                } else {
+                    (void)local_control_output.send(control, received_monotonic_us);
+                }
                 return;
             }
             return;
@@ -5988,12 +6018,16 @@ int run_runtime_mode(
     enum class HostStreamCaptureTickResult {
         kWaitingForChannel,
         kNoWork,
+        kWaitingForCaptureSlot,
         kCaptureAttempted,
         kFailure,
     };
 
     auto apply_capture_availability = [&](const redclaw::capture::CaptureBackendTelemetry& telemetry,
         redclaw::capture::CaptureStreamUpdate kind = redclaw::capture::CaptureStreamUpdate::kObservation) {
+        if (telemetry.availability != redclaw::capture::CaptureAvailability::kRunning) {
+            stream_capture_cadence.reset();
+        }
         const auto previous = stream_capture_gate.snapshot();
         if (stream_capture_gate.update(telemetry.availability, telemetry.generation, kind)) {
             navigation_thumbnails.invalidate();
@@ -6079,6 +6113,7 @@ int run_runtime_mode(
             channel_open = stream_media_channel_open;
         }
         if (!channel_open) {
+            stream_capture_cadence.reset();
             set_stream_worker_stage(
                 &stream_capture_worker_stage,
                 &stream_capture_worker_stage_since_ms,
@@ -6190,6 +6225,7 @@ int run_runtime_mode(
                 stream_capture_gate.begin_geometry_change(display_changed
                     ? redclaw::capture::CaptureGeometryChange::kDisplay
                     : redclaw::capture::CaptureGeometryChange::kRegion, now_steady_ms());
+                stream_capture_cadence.reset();
                 if (display_changed) {
                     stream_capture_region_rollback_display = stream_selected_display;
                     stream_capture_region_rollback_region = stream_active_capture_region;
@@ -6275,11 +6311,13 @@ int run_runtime_mode(
             }
 
             stream_capture_started = true;
+            stream_capture_cadence.reset();
             const auto capture_telemetry = stream_capture_session.telemetry();
             stream_capture_gate.started_capture(capture_telemetry.generation);
             const std::string capture_backend = capture_backend_to_string(capture_telemetry.active_backend);
             std::cout << "Runtime desktop capture session started role=" << role_name
                       << " backend=" << capture_backend
+                      << " capture_fps_limit=" << kHostDesktopCaptureMaxFps
                       << " fallback_attempts=" << capture_telemetry.fallback_attempt_count
                       << " fallback_reason=" << std::quoted(capture_telemetry.last_fallback_reason)
                       << '\n';
@@ -6293,6 +6331,18 @@ int run_runtime_mode(
             }
         }
 
+        const auto capture_now_ms = now_steady_ms();
+        if (stream_capture_refresh_requested.exchange(false)
+            && (last_capture_refresh_ms == 0
+                || capture_now_ms - last_capture_refresh_ms >= kHostCaptureRefreshIntervalMs)) {
+            // Coalesce peer refreshes so repeated requests cannot defeat the capture limit.
+            last_capture_refresh_ms = capture_now_ms;
+            stream_capture_cadence.reset();
+        }
+        // All capture backends may copy or read back a full texture in captureFrame().
+        if (capture_now_ms < stream_capture_cadence.due_ms()) {
+            return HostStreamCaptureTickResult::kWaitingForCaptureSlot;
+        }
         auto latest_frame = stream_capture_session.acquireFrame();
         if (!latest_frame) {
             std::lock_guard<std::mutex> lock(callback_mutex);
@@ -6387,6 +6437,7 @@ int run_runtime_mode(
             return HostStreamCaptureTickResult::kFailure;
         }
 
+        stream_capture_cadence.advance(now_steady_ms(), kHostDesktopCaptureMaxFps);
         (void)apply_capture_availability(stream_capture_session.telemetry());
 
         const auto capture_us = static_cast<std::uint64_t>(
@@ -7337,6 +7388,14 @@ int run_runtime_mode(
                 if (tick_result == HostStreamCaptureTickResult::kWaitingForChannel) {
                     if (stream_capture_worker_running.load())
                         (void)stream_work_coordinator.wait_for_change(observed, std::chrono::milliseconds::max());
+                } else if (tick_result == HostStreamCaptureTickResult::kWaitingForCaptureSlot) {
+                    const auto now_ms = now_steady_ms();
+                    const auto due_ms = stream_capture_cadence.due_ms();
+                    if (now_ms < due_ms) {
+                        (void)stream_work_coordinator.wait_for_change(
+                            observed,
+                            std::chrono::milliseconds(due_ms - now_ms));
+                    }
                 } else if (stream_capture_gate.snapshot().availability == redclaw::capture::CaptureAvailability::kPaused) {
                     // Reuse the coordinator for explicit retry/stop. The bounded
                     // deadline only probes desktop/display state, never a backend.
@@ -7804,18 +7863,32 @@ int run_runtime_mode(
             bool control_open = false;
             bool input_supported = false;
             bool input_authorized = false;
+            const bool starts_input =
+                command.type == redclaw::protocol::StreamControlMessageTypeV1::kInputControlRequest
+                && command.input_requested_active;
+            const bool resumes_input = starts_input
+                && command.request_id.starts_with(redclaw::runtime::kInputRecoveryRequestPrefix);
             {
                 std::lock_guard<std::mutex> lock(callback_mutex);
+                if (resumes_input
+                    && (command.payload.empty() || command.payload != stream_remote_control_guard.epoch())) {
+                    continue;
+                }
                 control_open = stream_control_channel_open;
                 input_supported = controller_remote_input_supported;
                 input_authorized = controller_remote_input_authorized;
             }
+            if (resumes_input) {
+                command.payload.clear();
+            }
             const bool activates_input =
                 command.type == redclaw::protocol::StreamControlMessageTypeV1::kInputBatch
                 || command.type == redclaw::protocol::StreamControlMessageTypeV1::kInputStateSync
-                || (command.type == redclaw::protocol::StreamControlMessageTypeV1::kInputControlRequest
-                    && command.input_requested_active);
+                || starts_input;
             if (activates_input && transfer_operation_gate.blocks_mutation()) continue;
+            if (activates_input && controller_input_congestion_paused && !starts_input) {
+                continue;
+            }
             redclaw::net::DataChannelTransportStats control_stats;
             std::string stats_error;
             const bool control_congested = activates_input
@@ -7824,27 +7897,26 @@ int run_runtime_mode(
                 && control_stats.buffered_amount
                     >= kRemoteInputControlBufferedAmountHighWatermarkBytes;
             if (control_congested) {
-                if (!controller_input_congestion_notified) {
+                if (!controller_input_congestion_paused) {
                     auto local_status = make_control_message(
                         redclaw::protocol::StreamControlMessageTypeV1::kInputControlStatus);
                     local_status.input_supported = input_supported;
                     local_status.input_authorized = input_authorized;
                     local_status.input_state = redclaw::protocol::RemoteInputControlStateV1::kPaused;
                     local_status.input_reason = redclaw::protocol::RemoteInputStatusReasonV1::kQueueOverflow;
+                    local_status.payload = redclaw::runtime::kLocalInputBackpressureNotice;
                     (void)local_control_output.send(local_status);
-                    auto release = make_control_message(
-                        redclaw::protocol::StreamControlMessageTypeV1::kInputReleaseAll);
-                    std::string release_error;
-                    if (control_open) {
-                        (void)send_control_message(release, &release_error);
-                    }
-                    controller_input_congestion_notified = true;
+                    // The Host expires its lease while input is stalled. A
+                    // Stop would instead discard the user's recoverable intent.
+                    controller_input_congestion_paused = true;
                 }
                 continue;
             }
-            controller_input_congestion_notified = false;
             std::string control_error;
             if (control_open && send_control_message(command, &control_error)) {
+                if (starts_input) {
+                    controller_input_congestion_paused = false;
+                }
                 continue;
             }
             if (input_command) {
@@ -8106,21 +8178,39 @@ int run_runtime_mode(
                 status_changed = true;
             }
 
+            std::string recovery_ack;
             for (const auto& command : remote_input_messages) {
                 input_qa_receipts.command(redclaw::runtime::InputQaStage::kHostConsume, command);
                 std::string input_error;
                 if (command.type == redclaw::protocol::StreamControlMessageTypeV1::kInputControlRequest) {
+                    const bool recovery =
+                        command.request_id.starts_with(redclaw::runtime::kInputRecoveryRequestPrefix);
                     if (!command.input_requested_active) {
+                        recovery_ack.clear();
                         remote_input_session.pause(redclaw::input::RemoteInputPauseReason::kLocalPause, "peer_stop");
-                    } else if (redclaw::input::is_valid_desktop_geometry(current_geometry)) {
-                        (void)remote_input_session.request_active(now_unix_ms(), &input_error);
                     } else {
-                        remote_input_session.pause(redclaw::input::RemoteInputPauseReason::kNoVideo, "start_invalid_geometry");
+                        if (recovery && (!control_open || !capture_available || capture_state.navigation_pending
+                            || command.request_id
+                                != redclaw::runtime::remote_input_recovery_token(remote_input_session))) {
+                            // A later Host pause or a closed boundary retires the request.
+                            status_changed = true;
+                            continue;
+                        }
+                        if (redclaw::input::is_valid_desktop_geometry(current_geometry)) {
+                            if (remote_input_session.request_active(now_unix_ms(), &input_error)) {
+                                recovery_ack = recovery ? command.request_id : std::string{};
+                            }
+                        } else {
+                            remote_input_session.pause(
+                                redclaw::input::RemoteInputPauseReason::kNoVideo,
+                                "start_invalid_geometry");
+                        }
                     }
                     status_changed = true;
                     continue;
                 }
                 if (command.type == redclaw::protocol::StreamControlMessageTypeV1::kInputReleaseAll) {
+                    recovery_ack.clear();
                     remote_input_session.pause(redclaw::input::RemoteInputPauseReason::kLocalPause, "peer_release_all");
                     status_changed = true;
                     continue;
@@ -8196,7 +8286,7 @@ int run_runtime_mode(
                 (void)send_input_capabilities();
             }
             if (control_open && status_changed) {
-                send_input_status();
+                send_input_status(recovery_ack);
             }
         }
 
@@ -8631,6 +8721,7 @@ int run_runtime_mode(
                 pointer_geometry_session_logged = false;
                 log_stored_pointer_geometry_locked("input_session_rebuild");
                 stream_remote_control_guard.reset();
+                controller_input_congestion_paused = false;
                 peer_capture_status_version.store(0);
                 video_codec_negotiator.reset_peer();
                 {
@@ -9263,6 +9354,14 @@ int run_runtime_mode(
                               receiver_stats.reassembly_timeouts,
                               last_stream_receiver_stats_snapshot.reassembly_timeouts)
                         : 0;
+                std::optional<std::uint64_t> transmitted_frames;
+                if (receiver_stats_match_current_revision
+                    && stream_snapshot.transmitted_rate_revision == adaptive_control.rate_revision
+                    && last_stream_adaptation_snapshot.transmitted_rate_revision == adaptive_control.rate_revision) {
+                    transmitted_frames = stream_total_delta(
+                        stream_snapshot.transmitted_frames_at_rate_revision,
+                        last_stream_adaptation_snapshot.transmitted_frames_at_rate_revision);
+                }
                 const redclaw::net::ReceiverAssemblyQuality receiver_assembly_quality =
                     redclaw::net::evaluate_receiver_assembly_quality({
                         .completed_frames = receiver_reassembled_delta,
@@ -9297,6 +9396,8 @@ int run_runtime_mode(
                 congestion_sample.smoothed_rtt_ms = rtt_telemetry.smoothed_rtt_ms;
                 congestion_sample.rtt_queue_delay_ms = rtt_signal.queue_delay_ms;
                 congestion_sample.rtt_sample_id = rtt_telemetry.ping_ack_count;
+                congestion_sample.rtt_ack_steady_ms =
+                    rtt_signal.valid ? rtt_telemetry.last_ack_steady_ms : 0;
                 congestion_sample.rtt_fresh = rtt_sample_fresh;
                 const auto admission_telemetry = stream_media_pacer.telemetry();
                 congestion_sample.local_backpressure = severe_receiver_damage
@@ -9318,8 +9419,6 @@ int run_runtime_mode(
                     && admission_telemetry.rejected_wire_bytes != 0;
                 congestion_sample.media_channel_open = media_transport_stats.open;
                 congestion_sample.buffered_amount = media_transport_stats.buffered_amount;
-                const auto congestion_decision = stream_congestion_controller.update(
-                    congestion_sample);
                 const bool recovery_path_healthy = transport_estimate.feedback_fresh
                     && !recent_playback_starvation
                     && transmit_failures_delta == 0
@@ -9328,10 +9427,41 @@ int run_runtime_mode(
                     && encode_budget_pressure
                         == redclaw::net::AvailableEncodeBudgetPressure::kStable
                     && low_rtt_sample;
+                const bool playback_identity_changed = receiver_stats.playback_feedback_version == 1
+                    && last_stream_receiver_stats_snapshot.playback_feedback_version == 1
+                    && (receiver_stats.playback_session != last_stream_receiver_stats_snapshot.playback_session
+                        || receiver_stats.playback_revision != last_stream_receiver_stats_snapshot.playback_revision);
+                const auto presented_delta = stream_total_delta(receiver_stats.rendered_frames,
+                    last_stream_receiver_stats_snapshot.rendered_frames);
+                congestion_sample.source_revision = adaptation_source_snapshot.revision;
+                congestion_sample.rate_revision = adaptive_control.rate_revision;
+                congestion_sample.width = encoded_width;
+                congestion_sample.height = encoded_height;
+                congestion_sample.codec = static_cast<std::uint32_t>(encoded_codec);
+                congestion_sample.maximum_fps = kDesktopStreamTargetFps;
+                congestion_sample.presentation_advanced = presented_delta != 0;
+                if (transmitted_frames.value_or(0) != 0 && receiver_stats.playback_feedback_version == 1
+                    && transport_estimate.matched_feedback_id != 0 && !playback_identity_changed) {
+                    const auto bytes = stream_total_delta(stream_snapshot.transmitted_wire_bytes_at_rate_revision,
+                        last_stream_adaptation_snapshot.transmitted_wire_bytes_at_rate_revision);
+                    congestion_sample.mean_frame_wire_bytes = static_cast<std::uint32_t>(
+                        std::min<std::uint64_t>(bytes / *transmitted_frames, UINT32_MAX));
+                    const auto delivered = std::min({*transmitted_frames, receiver_decoded_delta, presented_delta});
+                    congestion_sample.delivered_fps = stream_fps_hint_from_rate(
+                        stream_rate_per_second(delivered, adaptation_window_ms));
+                }
+                congestion_sample.cadence_probe_allowed = recovery_path_healthy && !send_pressure
+                    && receiver_stats_match_current_revision && !receiver_stats.playback_paused
+                    && !playback_identity_changed && receiver_stats.playback_feedback_version == 1
+                    && redclaw::protocol::decode_capacity_feedback_is_valid(receiver_stats, last_stream_receiver_stats_snapshot)
+                    && receiver_dropped_delta == 0
+                    && adaptation_source_snapshot.state == redclaw::session::DesktopSourceActivityState::kActive;
+                const auto congestion_decision = stream_congestion_controller.update(congestion_sample);
                 const bool receiver_decode_network_stable = recovery_path_healthy
                     && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable;
                 const bool queue_trial_allowed = recovery_path_healthy && !receiver_decode_network_stable
-                    && transport_estimate.bounded_queue_excess_ms * 1000ULL > congestion_decision.queue_allowance_us
+                    && (congestion_decision.draining_probe_budget
+                        || transport_estimate.bounded_queue_excess_ms * 1000ULL > congestion_decision.queue_allowance_us)
                     && receiver_stats.playback_feedback_version == 1
                     && congestion_sample.media_channel_open && !send_pressure
                     && !congestion_sample.demand.token_limited && !congestion_sample.demand.resource_limited
@@ -9340,6 +9470,9 @@ int run_runtime_mode(
                     && receiver_dropped_delta == 0 && receiver_reassembly_timeout_delta == 0
                     && congestion_decision.recovery_probe.phase != redclaw::net::MediaRecoveryProbePhase::kProbing
                     && rtt_signal.queue_delay_ms * 1000ULL <= congestion_decision.queue_allowance_us;
+                const bool displayable_caught_up = receiver_stats.latest_displayable_frame_id != 0
+                    && (receiver_stats.latest_complete_frame_id <= receiver_stats.latest_displayable_frame_id
+                        || receiver_stats.latest_complete_frame_id - receiver_stats.latest_displayable_frame_id == 1);
                 const auto receiver_decode_capacity =
                     stream_receiver_decode_capacity_controller.update({
                         .playback_sample_valid = redclaw::protocol::decode_capacity_feedback_is_valid(
@@ -9357,18 +9490,22 @@ int run_runtime_mode(
                             || encoder_backpressure_delta > 0,
                         .rate_revision = adaptive_control.rate_revision,
                         .source_revision = adaptation_source_snapshot.revision,
-                        .pending_frames = receiver_stats.latest_complete_frame_id
-                            > receiver_stats.latest_displayable_frame_id
-                            ? receiver_stats.latest_complete_frame_id - receiver_stats.latest_displayable_frame_id : 0,
+                        .displayable_caught_up = displayable_caught_up,
                         .queue_trial_allowed = queue_trial_allowed,
                         .presentation_feedback_available = receiver_stats.playback_feedback_version == 1,
                         .matched_feedback_id = transport_estimate.feedback_fresh ? transport_estimate.matched_feedback_id : 0,
-                        .trial_blocked = receiver_stats.playback_paused || send_pressure || congestion_decision.reduce_fps
+                        .trial_blocked = send_pressure || congestion_decision.reduce_fps
                             || (transport_estimate.feedback_fresh && transport_estimate.loss_per_mille != 0)
-                            || (rtt_sample_fresh && !low_rtt_sample) || recent_playback_starvation,
+                            || recent_playback_starvation,
+                        .rtt_recovery_state = congestion_decision.rtt_recovery.state,
+                        .playback_interrupted = receiver_stats.playback_paused || playback_identity_changed,
+                        .native_send_queue_empty = media_transport_stats.buffered_amount == 0,
                         .presented_frames = stream_total_delta(receiver_stats.rendered_frames,
                             last_stream_receiver_stats_snapshot.rendered_frames),
                         .media_queue_ms = transport_estimate.queue_delay_ms + transport_estimate.bounded_queue_excess_ms,
+                        .transmitted_frames = transmitted_frames,
+                        .wire_bytes_per_frame = congestion_decision.wire_bytes_per_frame,
+                        .probed_target_fps = congestion_decision.budget_probed ? congestion_decision.budget_target_fps : 0,
                     });
                 stream_media_pacer.update_policy(
                     congestion_decision,
@@ -9435,14 +9572,38 @@ int run_runtime_mode(
                 const bool target_changed = desired_fps != adaptive_control.target_fps
                     || (desired_bitrate_kbps != 0 && desired_bitrate_kbps != adaptive_control.target_bitrate_kbps)
                     || (desired_max_bitrate_kbps != 0 && desired_max_bitrate_kbps != adaptive_control.target_max_bitrate_kbps);
-                if (target_changed || congestion_decision.backoff) {
+                if (target_changed || congestion_decision.backoff || congestion_decision.budget_cut
+                    || congestion_decision.probe
+                    || congestion_decision.rtt_recovery.state_changed
+                    || receiver_decode_capacity.trial_confirmed
+                    || receiver_decode_capacity.trial_rollback != redclaw::net::FrameRateTrialRollback::kNone) {
+                    const auto& rtt_recovery = congestion_decision.rtt_recovery;
                     std::cout << "Runtime stream adaptation decision"
                               << " rate_revision=" << adaptive_control.rate_revision
                               << " source_revision=" << adaptation_source_snapshot.revision
+                              << " media_budget_kbps=" << congestion_decision.media_budget_kbps
+                              << " wire_bytes_per_frame=" << congestion_decision.wire_bytes_per_frame
+                              << " budget_fps=" << congestion_decision.budget_target_fps
+                              << " budget_cut=" << congestion_decision.budget_cut
+                              << " probe_generation=" << congestion_decision.recovery_probe.generation
+                              << " budget_probed=" << congestion_decision.budget_probed
+                              << " draining_probe_budget=" << congestion_decision.draining_probe_budget
                               << " fps_before=" << adaptive_control.target_fps << " fps_after=" << desired_fps
                               << " rtt_sample=" << rtt_telemetry.ping_ack_count
                               << " rtt_fresh=" << rtt_sample_fresh << " rtt_new=" << fresh_rtt_sample
                               << " rtt_queue_ms=" << rtt_signal.queue_delay_ms
+                              << " rtt_recovery_state=" << redclaw::net::rtt_recovery_state_name(rtt_recovery.state)
+                              << " rtt_trend_samples=" << rtt_recovery.sample_count
+                              << " rtt_trend_ms_per_s="
+                              << (rtt_recovery.trend_ms_per_second.has_value()
+                                    ? std::to_string(*rtt_recovery.trend_ms_per_second) : "unavailable")
+                              << " trial_rollback=" << redclaw::net::frame_rate_trial_rollback_name(
+                                    receiver_decode_capacity.trial_rollback)
+                              << " trial_confirmed=" << receiver_decode_capacity.trial_confirmed
+                              << " trial_observed_ms=" << receiver_decode_capacity.trial_observed_ms
+                              << " trial_sent_frames=" << receiver_decode_capacity.trial_sent_frames
+                              << " trial_delivered_frames=" << receiver_decode_capacity.trial_delivered_frames
+                              << " trial_baseline_millifps=" << receiver_decode_capacity.trial_baseline_millifps
                               << " media_sample=" << transport_estimate.feedback_sample_id
                               << " media_age_ms=" << transport_estimate.feedback_age_ms
                               << " media_queue_ms=" << transport_estimate.queue_delay_ms
@@ -9454,6 +9615,8 @@ int run_runtime_mode(
                               << " network_pressure=" << static_cast<int>(congestion_decision.pressure)
                               << " capacity_mature=" << receiver_decode_capacity.valid
                               << " capacity_pressure=" << receiver_decode_capacity.pressure
+                              << " capacity_decode_fps=" << receiver_decode_capacity.observed_decode_fps
+                              << " displayable_caught_up=" << displayable_caught_up
                               << " recovery_healthy=" << receiver_decode_network_stable
                               << " queue_trial_feedback=" << (queue_trial_allowed ? transport_estimate.matched_feedback_id : 0)
                               << " pacing_kbps=" << congestion_decision.pacing_bitrate_kbps

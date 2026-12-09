@@ -1,6 +1,8 @@
 # Module Kanban
 
-Updated: 2026-12-02
+Updated: 2026-12-09
+
+M06-T01 is in progress. The R5 fixed-scene trial reached 12 FPS in 7.86 seconds and first confirmed delivery above 24 FPS in approximately 41.7 seconds after cap removal. The 30-second confirmation objective missed after one delivery-based rollback. Input stayed active on the same session and the post-release key was acknowledged without another Start. See [current validation](../../PROGRESS.md#2026-12-09--shared-media-budget-for-cadence-recovery-m06-t01).
 
 This board tracks public project status. Detailed machine-specific evidence stays outside the repository. The v0.1.9 Developer Preview is published from `8c1c1d0`, with Release build, final coverage of 126 automatic suites after targeted test-fixture repairs, verified GitHub assets and passing cloud package smoke. Local Debug is updated and reconnected with a verified rollback bundle. The original source CI stopped before compilation on an AMD AMF archive hash mismatch; the verified dependency overlay below repairs that download while retaining integrity checks. The preceding v0.1.8 checkpoint has verified Release build, all 125 automatic CTest suites and local/GitHub package smoke. v0.1.7 remains the preceding navigation/input repair; v0.1.6 remains the optimization release and v0.1.5 the audio release. v0.1.4 remains the 2026-09-22 package. v0.1.3 remains the 2026-09-20 combined package; the operator selected current main and superseded the separate v0.1.2-first plan on 2026-09-20.
 
@@ -16,7 +18,9 @@ Validation routing follows the [automated-only release matrix](../testing/test-m
 
 ## M01 Capture
 
-Updated: 2026-10-18
+Updated: 2026-12-08
+
+Host full-frame capture runs at up to 30 FPS ahead of texture copy and readback. Local Debug, four focused suites and a matched physical A/B passed. Native texture copies dropped from 55.02 to 30.02 per second with Controller presentation near 29.9 FPS. See [fixed-scene A/B evidence](../../PROGRESS.md#2026-12-08--host-full-frame-capture-budget-m01).
 
 FFmpeg source-CI compatibility (2026-10-18): use the public pixel-format capability query on FFmpeg 8+ and retain the legacy branch for older supported headers, fixing the FFmpeg 9 compile failure. Format preference and fallback remain unchanged. The existing encoder-execution regression and the repair commit's Windows `ci-unit-tests` check are the acceptance gates; see the development log.
 
@@ -53,7 +57,9 @@ Local PR #10 review fixes for M02-T03 cover static-desktop recovery, D3D11 cover
 
 ## M05 Input
 
-Updated: 2026-11-18
+Updated: 2026-12-08
+
+Network pause recovery (2026-12-08, M05-T01) passed local build and focused recovery checks. A controlled pause in Controller lease renewals expired the lease on the upgraded physical pair. The Controller kept Start intent and resumed input forwarding after Host confirmation in the same session. See [validation and live test conditions](../../PROGRESS.md#2026-12-08--remote-input-recovery-after-transport-pauses-m05-t01).
 
 Planned display switch and control readiness (2026-11-18, M05-T01) — preserve control during the first-frame wait and refresh the button after presentation. Both endpoints record the first pause for the separate idle-exit investigation. See [progress](../../PROGRESS.md#2026-11-18--display-switch-and-control-readiness-m05-t01).
 
@@ -93,11 +99,15 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 
 ## M06 Session
 
-Updated: 2026-12-03
+Updated: 2026-12-08
 
 The independent SDK passed its two-site installed-C echo gate. Both desktop roles now use the installed SDK. Mixed-version desktop pairs passed local authentication and frame transfer. Cross-site desktop acceptance is tracked in PROGRESS.md. See [progress](../../PROGRESS.md#2026-12-03--independent-p2p-sdk).
 
 Long-session 1 FPS recovery passed the initial local regression gate. A physical Controller disconnect exposed a separate stale send-queue and reconnect cadence issue. See [progress](../../PROGRESS.md#2026-12-02--long-session-media-queue-and-frame-rate-recovery).
+
+The M06-T01 low-FPS recovery follow-up passed its focused local suites. During that preflight the serving Host had no reversible in-session media fault control, and the observed WAN target stayed at 21–22 FPS. See [the December 8 preflight](../../PROGRESS.md#same-session-recovery-preflight-and-sdk-source-sync).
+
+The M06-T01 RTT recovery follow-up passed the local Debug build, focused replay and a cross-site recovery trial from 1 FPS to the 24 FPS baseline without reconnecting. The candidate with actual delivery confirmation then passed the same recovery milestone in a new dual-machine trial. It confirmed 24 FPS in 7 minutes 3 seconds with one confirmation timeout. An earlier impairment attempt lost its connection and is recorded separately. See [RTT recovery validation](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01).
 
 - `M06-T01` Host/Controller lifecycle, reconnect, and latest-frame semantics — baseline done; 2026-10-16 incident follow-up in-progress. Local automatic reconnect publishes requests successfully but receives only expired authoritative Host records, leaving the new runtime before ICE with no valid remote revision. Initial close cause and missing fresh Host publication remain unresolved; same-session Agent is disconnected and Host-local evidence is required. No runtime/network changes or build in this read-only phase; see the development log.
 - `M06-T02` Long-duration cross-site stability — planned.
@@ -133,7 +143,9 @@ Retained playback layout repair (2026-10-18, M09-T01 / M10-T01): the operator's 
 
 ## M10 UI
 
-Updated: 2026-11-26
+Updated: 2026-12-04
+
+The local 0.3.0 Controller passed cross-site playback and input with the 0.2.1 Host. After the reported Host upgrade, automatic reconnect and frame presentation passed, but Start Control stayed disabled after capture retry. A manual Controller reconnect restored acknowledged input on the same Host capture generation. The first failing capture-status or presentation-feedback message remains unidentified. See the [two-sided reconnect timeline](../../PROGRESS.md#2026-12-04--sdk-030-controller-connected-to-the-remote-host).
 
 Private Debug Controller profile for one-machine playback — the operator observed nonactivating idle and a subsequent occlusion stall. The foreground placement and private hint repairs built locally. Isolated first-show fixtures and focused tests passed. Live painting with the rebuilt presenter is pending. [Progress](../../PROGRESS.md#2026-11-26--isolated-debug-gui-for-one-machine-controller-testing)
 

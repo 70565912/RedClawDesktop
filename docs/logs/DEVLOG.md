@@ -1,5 +1,45 @@
 # Development Log
 
+## 2026-12-09 — Packet-measured cadence budget (M06-T01)
+
+Completed-frame wire bytes now reach the Host congestion controller through the existing periodic snapshot. Congestion drains and bounded tagged probes feed the same FPS calculation. The receiver checks actual delivery after each jump. The R2 replay, modeled recovery times and physical validation status are recorded in [progress](../../PROGRESS.md#2026-12-09--shared-media-budget-for-cadence-recovery-m06-t01).
+
+R4 deployed the scoped candidate to the physical Host and tested its same-session response to an inbound Controller cap. The first cut was 30 to 14 FPS. Controller presentation reached 25.4 FPS within 24 seconds of cap removal and missed the 12 FPS by ten seconds objective. See the [R4 measurements](../../PROGRESS.md#2026-12-09--shared-media-budget-for-cadence-recovery-m06-t01).
+
+R5 allows one bounded train while matched media feedback shows a draining queue and RTT has recovered. The paired R4 replay retained its missing packet identities, and focused tests verified positive and rejection paths. The physical candidate is online. Local Windows elevation held the repeat run before impairment. See [current validation](../../PROGRESS.md#2026-12-09--shared-media-budget-for-cadence-recovery-m06-t01).
+
+The R5 fixed-scene run probed while 488 ms of media queue remained. It passed the ten-second 12 FPS objective, but the first trial's 23.54 FPS delivery caused a rollback. A later trial confirmed at 24.98 FPS approximately 41.7 seconds after cap removal. The same session acknowledged a post-release F24 without another Start. See [the paired results](../../PROGRESS.md#2026-12-09--shared-media-budget-for-cadence-recovery-m06-t01).
+
+## 2026-12-08 — Host full-frame capture budget (M01)
+
+The Host now admits ordinary capture work on a 30 FPS cadence ahead of backend texture copy and readback. Start, accepted display or region changes and recovery can admit a frame immediately. On the physical A/B pair, native texture copies dropped from 55.02 to 30.02 per second and Controller presentation stayed near 29.9 FPS. The [progress entry](../../PROGRESS.md#2026-12-08--host-full-frame-capture-budget-m01) records CPU, GPU and Host-local latency measurements.
+
+## 2026-12-08 — Controller input intent across network pauses (M05-T01)
+
+The Controller keeps the user's Start request across temporary input transport pauses. It uses the existing authenticated Start and input-status messages with an optional recovery token. The Host still enforces its input lease and releases held state on expiration. The candidate passed local validation. See [incident and validation](../../PROGRESS.md#2026-12-08--remote-input-recovery-after-transport-pauses-m05-t01).
+
+The existing RedClaw terminal delivered both fixes to the Host source tree. The rebuilt SDK 0.3.0 Controller restarted with a verified rollback copy and presented real video from the original Host. After the operator switched the Host, a controlled interruption of Controller lease renewals expired the live input lease. The upgraded pair restored control in the same session without a second Start. The [progress entry](../../PROGRESS.md#2026-12-08--remote-input-recovery-after-transport-pauses-m05-t01) records the measured window and test conditions.
+
+## 2026-12-08 — RTT trend in Host frame-rate recovery (M06-T01)
+
+The Host's existing net congestion controller supplies an RTT recovery state to the receiver-capacity policy. The desktop runtime passes the Ping ACK timestamp and logs recovery decisions. The interface is local to the application. The focused Windows rebuild and incident replay passed. See [validation and live follow-up](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01).
+
+The first live observation showed actual send recovering from 2.2 to 23.8 FPS as capture increased while the applied target stayed at 30 FPS. In the later Controller-limited cross-site trial, the encoder reached 1 FPS and returned to its 24 FPS baseline in the same ICE session with Host capture capped at 30 FPS. Repeated confirmation timeouts slowed the upper-rate recovery while RTT and media queues remained low. See the [full timing and feedback results](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01).
+
+The follow-up connects Host full-frame completion counts by rate revision to the receiver-capacity controller. Its decision diagnostics now report the baseline delivery rate, observation time, sent and delivered counts, confirmation and the rollback reason. The interface is local to the Host. Replay covers the field pattern where a 22 FPS trial delivers about 21 FPS and still improves over the previous stable rate, and distinguishes inconclusive trials from observed shortfalls.
+
+The independent, publication-gated upgrade retained the previous Host and preserved the physical Ethernet binding. The rebuilt pair verified the live diagnostics. After an initial impairment caused native ICE failure, a later attempt on a new connection remained connected from 1 FPS through confirmed 24 FPS. There was one confirmation timeout in that interval. The [dual-machine timing and decision evidence](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01) records both attempts and the comparison with the previous build.
+
+## 2026-12-08 — Low frame-rate recovery candidate
+
+The Host receiver-capacity policy now accumulates decode progress across feedback samples and retries failed 1–3 FPS recovery trials with a capped backoff. The transferred patch applies to the current SDK-integrated Desktop tree. [Build, review and cross-site evidence](../../PROGRESS.md#2026-12-08--cross-site-low-fps-recovery-candidate-m06-t01)
+
+The Host verified the synced SDK source and completed the same-session preflight. The active runtime offered no reversible media fault control. The two endpoints recorded a natural 21→22 FPS target transition and continued the original connection. [Source verification and aligned samples](../../PROGRESS.md#same-session-recovery-preflight-and-sdk-source-sync)
+
+## 2026-12-04 — Local Controller role switch
+
+The SDK 0.3.0 Debug Controller resumed the saved cross-site pairing from the normal runtime directory. The old Host exited and its bundle was retained for rollback. The two-sided log review traced the later input failure to the wait for a controllable frame. The Host first logged presentation confirmation for the affected WGC generation after a manual Controller reconnect. See the [live playback, input and reconnect evidence](../../PROGRESS.md#2026-12-04--sdk-030-controller-connected-to-the-remote-host).
+
 ## 2026-12-03 — Host and Controller use the installed SDK
 
 The normal desktop connection path now imports the SDK C ABI for WebRTC,

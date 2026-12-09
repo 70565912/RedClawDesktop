@@ -280,7 +280,19 @@ struct DesktopMediaSendPacer::Impl {
 
         EncodedVideoFragmentPlan plan;
         std::string error;
-        if (!build_encoded_video_fragment_plan(view, 16 * 1024, &plan, &error)) {
+        std::size_t packet_bytes = 16 * 1024;
+        {
+            std::lock_guard lock(mutex);
+            if (recovery_probe.phase == MediaRecoveryProbePhase::kProbing
+                && recovery_probe.cadence_probe_kbps != 0 && telemetry.probe_end_sequence == 0
+                && frame.payload.size() <= recovery_probe.wire_budget_bytes) {
+                // A one-packet desktop delta has no measurable arrival span.
+                // Split just the probe frame; preserve the existing wire format.
+                packet_bytes = std::clamp<std::size_t>(
+                    (frame.payload.size() + 3) / 4 + kFragmentHeaderBytes, kFragmentHeaderBytes + 1, packet_bytes);
+            }
+        }
+        if (!build_encoded_video_fragment_plan(view, packet_bytes, &plan, &error)) {
             trace.outcome = 2;
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -466,7 +478,8 @@ struct DesktopMediaSendPacer::Impl {
                     && telemetry.probe_wire_bytes + wire_bytes <= probe_limit;
                 probe_generation = probe_packet ? recovery_probe.generation : 0;
                 const auto effective_rate_kbps = probe_packet
-                    ? telemetry.pacing_bitrate_kbps
+                    ? (recovery_probe.cadence_probe_kbps != 0
+                        ? recovery_probe.cadence_probe_kbps : telemetry.pacing_bitrate_kbps)
                     : (recovery_probe.phase == MediaRecoveryProbePhase::kProbing
                             && recovery_probe.baseline_rate_kbps != 0
                         ? recovery_probe.baseline_rate_kbps : telemetry.pacing_bitrate_kbps);
