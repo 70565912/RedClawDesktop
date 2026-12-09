@@ -14,6 +14,9 @@ struct DesktopStreamCounters {
     std::uint32_t encoded_frames = 0;
     std::uint32_t encode_failures = 0;
     std::uint32_t transmitted_frames = 0;
+    std::uint64_t transmitted_rate_revision = 0;
+    std::uint64_t transmitted_frames_at_rate_revision = 0;
+    std::uint64_t transmitted_wire_bytes_at_rate_revision = 0;
     std::uint32_t transmit_failures = 0;
     std::uint32_t transmit_backpressure_drops = 0;
     std::uint32_t transmit_local_pacing_drops = 0;
