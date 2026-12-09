@@ -2250,11 +2250,12 @@ public:
             }
             return EncoderRateControlUpdateStatus::kFailed;
         }
-        if ((codec_->capabilities & AV_CODEC_CAP_PARAM_CHANGE) == 0) {
+        if (!diagnostics_.rate_control_hot_update_supported
+            || (codec_->capabilities & AV_CODEC_CAP_PARAM_CHANGE) == 0) {
             ++diagnostics_.rate_control_update_unsupported_count;
             diagnostics_.rate_control_hot_update_supported = false;
             if (error_detail != nullptr) {
-                *error_detail = "active FFmpeg encoder does not advertise AV_CODEC_CAP_PARAM_CHANGE";
+                *error_detail = "active FFmpeg encoder does not support runtime rate-control updates";
             }
             return EncoderRateControlUpdateStatus::kUnsupported;
         }
@@ -2272,6 +2273,7 @@ public:
             (void)av_opt_set_int(context_, "maxrate", previous_max_rate, 0);
             context_->bit_rate = previous_bitrate;
             context_->rc_max_rate = previous_max_rate;
+            diagnostics_.rate_control_hot_update_supported = false;
             ++diagnostics_.rate_control_update_failure_count;
             if (error_detail != nullptr) {
                 *error_detail = "FFmpeg rate-control option update failed target="
@@ -2285,7 +2287,6 @@ public:
         context_->rc_max_rate = max_bitrate;
         profile_.target_bitrate_kbps = target_bitrate_kbps;
         profile_.max_bitrate_kbps = max_bitrate_kbps;
-        diagnostics_.rate_control_hot_update_supported = true;
         diagnostics_.active_target_bitrate_kbps = target_bitrate_kbps;
         diagnostics_.active_max_bitrate_kbps = max_bitrate_kbps;
         ++diagnostics_.rate_control_update_success_count;

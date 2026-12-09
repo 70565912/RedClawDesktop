@@ -6752,6 +6752,7 @@ int run_runtime_mode(
                 resolve_stream_target_max_bitrate_kbps(stream_adaptive_control_snapshot);
             should_attempt_rate_control_update = required_session_active
                 && stream_encoder_started
+                && stream_encoder_session.diagnostics().rate_control_hot_update_supported
                 && stream_adaptive_control_snapshot.encoder_reconfigure_pending
                 && rate_control_target_bitrate_kbps != 0
                 && rate_control_max_bitrate_kbps >= rate_control_target_bitrate_kbps
@@ -6802,7 +6803,16 @@ int run_runtime_mode(
                         + " bitrate_kbps="
                         + std::to_string(rate_control_target_bitrate_kbps));
             } else {
-                if (stream_adaptive_control_snapshot.rate_revision == rate_control_revision) {
+                // Avoid restarting the encoder when hot rate-control is simply
+                // unsupported (the encoder is already at the nominal profile).
+                // Only allow a bounded one-time recovery reopen if a previously
+                // lowered live bitrate failed to raise back up.
+                const bool stuck_below_target =
+                    update_status == redclaw::capture::EncoderRateControlUpdateStatus::kFailed
+                    && stream_adaptive_control_snapshot.applied_bitrate_kbps != 0
+                    && stream_adaptive_control_snapshot.applied_bitrate_kbps < rate_control_target_bitrate_kbps;
+                if (stuck_below_target
+                    && stream_adaptive_control_snapshot.rate_revision == rate_control_revision) {
                     const bool restart_cooldown_elapsed =
                         stream_adaptive_control_snapshot.last_reconfigure_ms == 0
                         || (now_ms >= stream_adaptive_control_snapshot.last_reconfigure_ms
@@ -6812,9 +6822,13 @@ int run_runtime_mode(
                         stream_adaptive_control_snapshot.encoder_reconfigure_pending = true;
                         stream_adaptive_control_snapshot.rate_control_restart_fallback_revision = 0;
                     } else {
+                        stream_adaptive_control_snapshot.encoder_reconfigure_pending = false;
                         stream_adaptive_control_snapshot.rate_control_restart_fallback_revision =
                             rate_control_revision;
                     }
+                } else {
+                    stream_adaptive_control_snapshot.encoder_reconfigure_pending = false;
+                    stream_adaptive_control_snapshot.rate_control_restart_fallback_revision = 0;
                 }
                 append_timeline(
                     update_status
@@ -6829,6 +6843,7 @@ int run_runtime_mode(
         }
 
         bool restart_due_to_adaptive_control = false;
+        bool stuck_low_bitrate_recovery_reopen = false;
         {
             std::lock_guard<std::mutex> lock(callback_mutex);
             const bool required_session_active = stream_media_channel_open
@@ -6854,8 +6869,14 @@ int run_runtime_mode(
                 required_session_active
                 && stream_adaptive_control_snapshot.encoder_reconfigure_pending
                 && stream_encoder_started;
+            stuck_low_bitrate_recovery_reopen = restart_due_to_adaptive_control
+                && !stream_encoder_session.diagnostics().rate_control_hot_update_supported
+                && stream_adaptive_control_snapshot.applied_bitrate_kbps != 0
+                && stream_adaptive_control_snapshot.applied_bitrate_kbps
+                       < stream_adaptive_control_snapshot.target_bitrate_kbps;
         }
-        if (redclaw::capture::should_preserve_encoder_during_live_reconfiguration(
+        if (!stuck_low_bitrate_recovery_reopen
+            && redclaw::capture::should_preserve_encoder_during_live_reconfiguration(
                 encoder_backend_before_reconfigure,
                 stream_encoder_started,
                 false,
@@ -9534,24 +9555,14 @@ int run_runtime_mode(
                     source_fps_hint = clamp_stream_target_fps(adaptive_control.target_fps);
                 }
 
-                std::uint32_t desired_fps = redclaw::net::select_stream_target_fps(
-                    clamp_stream_target_fps(adaptive_control.target_fps),
-                    encoder_backpressure_delta > 0, congestion_decision, receiver_decode_capacity);
-                desired_fps = clamp_stream_target_fps(desired_fps);
-                if (recent_playback_starvation
-                    && adaptive_control.applied_fps != 0) {
-                    desired_fps = std::min(desired_fps, clamp_stream_target_fps(adaptive_control.applied_fps));
-                }
-
-                std::uint32_t desired_bitrate_kbps = adaptive_control.target_bitrate_kbps;
-                std::uint32_t desired_max_bitrate_kbps = adaptive_control.target_max_bitrate_kbps;
+                std::uint32_t profile_ceiling_bitrate_kbps = adaptive_control.target_bitrate_kbps;
                 const std::uint32_t bitrate_width = encoded_width > 0 ? encoded_width : source_width;
                 const std::uint32_t bitrate_height = encoded_height > 0 ? encoded_height : source_height;
                 if (bitrate_width > 0 && bitrate_height > 0) {
                     redclaw::capture::EncoderProfileRequest adaptive_profile_request;
                     adaptive_profile_request.width = bitrate_width;
                     adaptive_profile_request.height = bitrate_height;
-                    adaptive_profile_request.fps = desired_fps;
+                    adaptive_profile_request.fps = clamp_stream_target_fps(adaptive_control.target_fps);
                     adaptive_profile_request.workload = redclaw::capture::EncoderWorkload::kInteractiveDesktop;
                     adaptive_profile_request.preferred_codec = encoded_codec;
 
@@ -9561,13 +9572,50 @@ int run_runtime_mode(
                             adaptive_profile_request,
                             &adaptive_profile,
                             &adaptive_profile_error)) {
-                        // Use the same geometry-based codec budget as startup
-                        // and resize. Capacity pressure changes submission FPS;
-                        // transport congestion still governs the media pacer.
-                        desired_bitrate_kbps = adaptive_profile.target_bitrate_kbps;
-                        desired_max_bitrate_kbps = adaptive_profile.max_bitrate_kbps;
+                        profile_ceiling_bitrate_kbps = adaptive_profile.target_bitrate_kbps;
                     }
                 }
+
+                const bool hot_rc_supported = encoder_diagnostics.rate_control_hot_update_supported;
+                const bool bitrate_relief_ready =
+                    ping_timeout_delta == 0
+                    && transmit_failures_delta == 0
+                    && transmit_backpressure_delta == 0
+                    && receiver_dropped_delta == 0
+                    && receiver_reassembly_timeout_delta == 0
+                    && !recent_playback_starvation
+                    && encode_budget_pressure
+                        == redclaw::net::AvailableEncodeBudgetPressure::kStable
+                    && encoder_backpressure_delta == 0
+                    && low_rtt_sample
+                    && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable
+                    && !receiver_decode_capacity.trial_active
+                    && congestion_decision.recovery_probe.phase
+                        != redclaw::net::MediaRecoveryProbePhase::kProbing
+                    && (adaptive_control.target_fps >= kDesktopStreamTargetFps
+                        || (receiver_decode_capacity.valid && receiver_decode_capacity.stable))
+                    && (adaptive_control.relief_window_count
+                            >= kDesktopStreamAdaptiveReliefWindowThreshold
+                        || (congestion_decision.media_budget_kbps == 0
+                            && receiver_decode_capacity.stable));
+                const auto adaptive_targets = redclaw::net::resolve_adaptive_stream_targets({
+                    .current_fps = clamp_stream_target_fps(adaptive_control.target_fps),
+                    .current_bitrate_kbps = adaptive_control.target_bitrate_kbps,
+                    .profile_ceiling_bitrate_kbps = profile_ceiling_bitrate_kbps,
+                    .bitrate_floor_kbps = kDesktopStreamAdaptiveBitrateFloorKbps,
+                    .hot_rate_control_supported = hot_rc_supported,
+                    .encoder_pressure = encoder_backpressure_delta > 0,
+                    .relief_window = bitrate_relief_ready,
+                    .network = congestion_decision,
+                    .capacity = receiver_decode_capacity,
+                });
+                std::uint32_t desired_fps = clamp_stream_target_fps(adaptive_targets.target_fps);
+                if (recent_playback_starvation
+                    && adaptive_control.applied_fps != 0) {
+                    desired_fps = std::min(desired_fps, clamp_stream_target_fps(adaptive_control.applied_fps));
+                }
+                const std::uint32_t desired_bitrate_kbps = adaptive_targets.target_bitrate_kbps;
+                const std::uint32_t desired_max_bitrate_kbps = adaptive_targets.target_max_bitrate_kbps;
 
                 const bool target_changed = desired_fps != adaptive_control.target_fps
                     || (desired_bitrate_kbps != 0 && desired_bitrate_kbps != adaptive_control.target_bitrate_kbps)
@@ -9589,6 +9637,10 @@ int run_runtime_mode(
                               << " budget_probed=" << congestion_decision.budget_probed
                               << " draining_probe_budget=" << congestion_decision.draining_probe_budget
                               << " fps_before=" << adaptive_control.target_fps << " fps_after=" << desired_fps
+                              << " bitrate_before=" << adaptive_control.target_bitrate_kbps
+                              << " bitrate_after=" << desired_bitrate_kbps
+                              << " hot_rc=" << hot_rc_supported
+                              << " bitrate_first=" << adaptive_targets.bitrate_first_active
                               << " rtt_sample=" << rtt_telemetry.ping_ack_count
                               << " rtt_fresh=" << rtt_sample_fresh << " rtt_new=" << fresh_rtt_sample
                               << " rtt_queue_ms=" << rtt_signal.queue_delay_ms
@@ -9600,6 +9652,8 @@ int run_runtime_mode(
                               << " trial_rollback=" << redclaw::net::frame_rate_trial_rollback_name(
                                     receiver_decode_capacity.trial_rollback)
                               << " trial_confirmed=" << receiver_decode_capacity.trial_confirmed
+                              << " trial_landed=" << receiver_decode_capacity.trial_landed
+                              << " congestion_ceiling_fps=" << receiver_decode_capacity.congestion_ceiling_fps
                               << " trial_observed_ms=" << receiver_decode_capacity.trial_observed_ms
                               << " trial_sent_frames=" << receiver_decode_capacity.trial_sent_frames
                               << " trial_delivered_frames=" << receiver_decode_capacity.trial_delivered_frames
@@ -9631,8 +9685,9 @@ int run_runtime_mode(
                     desired_bitrate_kbps > applied_bitrate_kbps
                         ? (desired_bitrate_kbps - applied_bitrate_kbps)
                         : (applied_bitrate_kbps - desired_bitrate_kbps);
-                std::uint32_t bitrate_reconfigure_threshold_kbps =
-                    std::max<std::uint32_t>(1000, applied_bitrate_kbps / 6);
+                std::uint32_t bitrate_reconfigure_threshold_kbps = hot_rc_supported
+                    ? std::max<std::uint32_t>(200, applied_bitrate_kbps / 10)
+                    : std::max<std::uint32_t>(1000, applied_bitrate_kbps / 6);
                 if (receiver_assembly_quality.pressure
                     == redclaw::net::ReceiverAssemblyPressure::kSevere) {
                     bitrate_reconfigure_threshold_kbps =
@@ -9700,8 +9755,21 @@ int run_runtime_mode(
                     || congestion_decision.pressure
                         == redclaw::net::MediaNetworkPressure::kSevere
                     || encoder_backpressure_delta >= kDesktopStreamAdaptiveBackpressureReconfigureThreshold;
+                const bool hot_bitrate_cut_needed = hot_rc_supported
+                    && desired_bitrate_kbps < applied_bitrate_kbps
+                    && (congestion_decision.budget_cut || congestion_decision.backoff
+                        || congestion_decision.reduce_fps || pressure_window);
+                const bool hot_bitrate_recovery_needed = hot_rc_supported
+                    && desired_bitrate_kbps > applied_bitrate_kbps
+                    && (relief_window || congestion_decision.budget_probed
+                        || receiver_decode_capacity.trial_confirmed);
+                const bool stuck_low_bitrate_recovery_needed = !hot_rc_supported
+                    && desired_bitrate_kbps > applied_bitrate_kbps
+                    && relief_window;
                 const bool encoder_reconfigure_needed = bitrate_reconfigure_needed
-                    && (direct_encoder_reconfigure_pressure
+                    && (hot_bitrate_cut_needed || hot_bitrate_recovery_needed
+                        || stuck_low_bitrate_recovery_needed
+                        || direct_encoder_reconfigure_pressure
                         || (!adaptive_control.playback_starvation_pacing_active
                             && sustained_network_or_encoder_pressure));
 
@@ -9753,7 +9821,7 @@ int run_runtime_mode(
                         stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kRateChange);
                     }
 
-                    if (target_changed
+                    if ((target_changed || hot_rc_supported || stuck_low_bitrate_recovery_needed)
                         && encoder_reconfigure_needed
                         && (stream_adaptive_control_snapshot.last_reconfigure_ms == 0
                             || adaptation_sample_ms - stream_adaptive_control_snapshot.last_reconfigure_ms

@@ -201,10 +201,13 @@ struct ReceiverDecodeCapacityDecision {
 
     // Delivery evidence is populated on the update that resolves a frame-rate trial.
     bool trial_confirmed = false;
+    bool trial_landed = false;
     std::uint64_t trial_observed_ms = 0;
     std::uint64_t trial_sent_frames = 0;
     std::uint64_t trial_delivered_frames = 0;
     std::uint64_t trial_baseline_millifps = 0;
+    bool trial_active = false;
+    std::uint32_t congestion_ceiling_fps = 0;
 };
 
 // Host-side frame-rate controller. Supply consecutive counter deltas from the
@@ -228,6 +231,22 @@ private:
         [[nodiscard]] bool tracks_sender() const noexcept;
     };
 
+    struct SlidingDeliveryWindow {
+        static constexpr std::size_t kCapacity = 16;
+        struct Slice {
+            std::uint64_t window_ms = 0;
+            std::uint64_t sent = 0;
+            std::uint64_t decoded = 0;
+            std::uint64_t presented = 0;
+        };
+        std::array<Slice, kCapacity> slices{};
+        std::size_t head = 0;
+        std::size_t count = 0;
+
+        void observe(const ReceiverDecodeCapacitySample& sample) noexcept;
+        [[nodiscard]] DeliveryWindow tail_window(std::uint64_t min_window_ms) const noexcept;
+    };
+
     struct FrameRateTrial {
         std::uint32_t baseline_fps = 0;
         std::uint32_t candidate_fps = 0;
@@ -238,12 +257,16 @@ private:
         std::uint64_t elapsed_ms = 0;
         std::uint64_t observed_rate_revision = 0;
         DeliveryWindow delivery;
+        SlidingDeliveryWindow sliding;
     };
 
     std::mutex mutex_;
     FrameRateTrial trial_;
     std::uint32_t retry_delivery_fps_ = 0;
     std::uint64_t retry_source_revision_ = 0;
+    std::uint32_t congestion_ceiling_fps_ = 0;
+    std::uint64_t congestion_ceiling_source_revision_ = 0;
+    std::uint32_t restore_guard_samples_ = 0;
     std::uint64_t trial_cooldown_ms_ = 0;
     std::uint64_t last_trial_feedback_id_ = 0;
     std::size_t low_fps_retry_step_ = 0;
@@ -649,6 +672,37 @@ private:
     std::uint32_t current_fps, bool encoder_pressure,
     const MediaCongestionDecision& network,
     const ReceiverDecodeCapacityDecision& capacity);
+
+constexpr std::uint32_t kAdaptiveStreamBitrateFloorKbps = 400;
+constexpr std::uint32_t kBitrateFirstMinFps = 8;
+
+struct AdaptiveStreamTargetInput {
+    std::uint32_t current_fps = 1;
+    std::uint32_t current_bitrate_kbps = 0;
+    std::uint32_t profile_ceiling_bitrate_kbps = 0;
+    std::uint32_t bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps;
+    bool hot_rate_control_supported = false;
+    bool encoder_pressure = false;
+    bool relief_window = false;
+    MediaCongestionDecision network;
+    ReceiverDecodeCapacityDecision capacity;
+};
+
+struct AdaptiveStreamTargetDecision {
+    std::uint32_t target_fps = 1;
+    std::uint32_t target_bitrate_kbps = 0;
+    std::uint32_t target_max_bitrate_kbps = 0;
+    bool bitrate_first_active = false;
+    bool bitrate_changed = false;
+};
+
+// Coordinates bitrate-first adaptation with cadence selection. When live
+// encoder rate-control updates are supported, mild/moderate network cuts lower
+// encoder bitrate toward the measured media budget while holding a responsive
+// FPS floor; once bitrate reaches its floor, or on decode/encoder pressure,
+// cadence drops normally (down to 1 FPS under severe limits).
+[[nodiscard]] AdaptiveStreamTargetDecision resolve_adaptive_stream_targets(
+    const AdaptiveStreamTargetInput& input);
 
 struct PacedEncodedVideoFrame {
     MediaFrameTrace trace;

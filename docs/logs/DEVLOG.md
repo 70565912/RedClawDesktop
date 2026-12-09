@@ -10,6 +10,8 @@ R5 allows one bounded train while matched media feedback shows a draining queue 
 
 The R5 fixed-scene run probed while 488 ms of media queue remained. It passed the ten-second 12 FPS objective, but the first trial's 23.54 FPS delivery caused a rollback. A later trial confirmed at 24.98 FPS approximately 41.7 seconds after cap removal. The same session acknowledged a post-release F24 without another Start. See [the paired results](../../PROGRESS.md#2026-12-09--shared-media-budget-for-cadence-recovery-m06-t01).
 
+The R6 follow-up adds a 5-second sliding steady-state trial window, healthy-path throughput landing, a 0.75x post-congestion recurrence ceiling, and `resolve_adaptive_stream_targets` bitrate-first coordination gated on encoder hot rate-control support. Linux unit/regression suites passed; Windows build and physical dual-machine R6 verification are pending. See [current validation](../../PROGRESS.md#2026-12-09--shared-media-budget-for-cadence-recovery-m06-t01).
+
 ## 2026-12-08 — Host full-frame capture budget (M01)
 
 The Host now admits ordinary capture work on a 30 FPS cadence ahead of backend texture copy and readback. Start, accepted display or region changes and recovery can admit a frame immediately. On the physical A/B pair, native texture copies dropped from 55.02 to 30.02 per second and Controller presentation stayed near 29.9 FPS. The [progress entry](../../PROGRESS.md#2026-12-08--host-full-frame-capture-budget-m01) records CPU, GPU and Host-local latency measurements.

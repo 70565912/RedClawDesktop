@@ -1650,6 +1650,397 @@ TEST(MediaTransportTiming, PeriodicLogIsNumericSingleLineAndFitsRemoteSnapshotCh
     EXPECT_NE(format_media_transport_timing_sample(sample, 1, 0).find("relative_us=-0.125"),
         std::string::npos);
 }
+
+TEST(StreamAdaptationRegression, R5FixedSlidingWindowConfirmsSteady25FpsWithoutOneFpsRollback) {
+    ReceiverDecodeCapacityController receiver;
+    ReceiverDecodeCapacitySample s;
+    s.revision_consistent = s.source_active = s.network_stable = true;
+    s.displayable_caught_up = s.presentation_feedback_available = true;
+    s.source_revision = 1;
+    s.rate_revision = 82;
+    s.current_target_fps = 1;
+    s.maximum_target_fps = 30;
+    s.probed_target_fps = 27;
+    s.wire_bytes_per_frame = 13197;
+    s.window_ms = 1000;
+    auto tick = [&](unsigned sent, unsigned presented) {
+        ++s.matched_feedback_id;
+        s.transmitted_frames = s.reassembled_frames = sent;
+        s.decoded_frames = s.presented_frames = presented;
+        return receiver.update(s);
+    };
+    ASSERT_EQ(tick(1, 1).target_fps, 27U);
+    s.current_target_fps = 27;
+    ++s.rate_revision;
+    // Two transition seconds during rate switch and residual queue drain.
+    EXPECT_FALSE(tick(14, 14).trial_confirmed);
+    EXPECT_FALSE(tick(16, 16).trial_confirmed);
+    // Five steady seconds matching R5-fixed +12.86 s playback (25 FPS) confirm
+    // in the recent 5 s tail window without rolling back to 1 FPS.
+    ReceiverDecodeCapacityDecision result;
+    for (unsigned i = 0; i < 5; ++i) {
+        result = tick(25, 25);
+        EXPECT_EQ(result.trial_rollback, FrameRateTrialRollback::kNone);
+    }
+    EXPECT_TRUE(result.trial_confirmed);
+    EXPECT_FALSE(result.trial_landed);
+    EXPECT_EQ(result.target_fps, 27U);
+    EXPECT_GE(result.trial_delivered_frames * 1000 / result.trial_observed_ms, 24U);
+}
+
+TEST(StreamAdaptationRegression, HealthyBudgetTrialLandsAtMeasuredThroughputWithoutOneFpsCliff) {
+    ReceiverDecodeCapacityController receiver;
+    ReceiverDecodeCapacitySample s;
+    s.revision_consistent = s.source_active = s.network_stable = true;
+    s.displayable_caught_up = s.presentation_feedback_available = true;
+    s.source_revision = 1;
+    s.rate_revision = 82;
+    s.current_target_fps = 1;
+    s.maximum_target_fps = 30;
+    s.probed_target_fps = 27;
+    s.wire_bytes_per_frame = 13197;
+    s.media_queue_ms = 5;
+    s.window_ms = 1000;
+    auto tick = [&](unsigned sent, unsigned presented) {
+        ++s.matched_feedback_id;
+        s.transmitted_frames = s.reassembled_frames = sent;
+        s.decoded_frames = s.presented_frames = presented;
+        return receiver.update(s);
+    };
+    ASSERT_EQ(tick(1, 1).target_fps, 27U);
+    s.current_target_fps = 27;
+    ++s.rate_revision;
+    // Healthy path tracks sender at 23 FPS (below 24.0 FPS full target).
+    // Lands directly at 23 FPS without a 1 FPS cliff rollback or 5 s cooldown.
+    ReceiverDecodeCapacityDecision result;
+    for (unsigned i = 0; i < 8; ++i) {
+        result = tick(23, 23);
+        EXPECT_EQ(result.trial_rollback, FrameRateTrialRollback::kNone);
+    }
+    ASSERT_TRUE(result.trial_confirmed);
+    ASSERT_TRUE(result.trial_landed);
+    EXPECT_EQ(result.target_fps, 23U);
+
+    // Immediately eligible on next tick to probe 26 FPS and confirm >= 24 FPS.
+    s.current_target_fps = 23;
+    ++s.rate_revision;
+    s.probed_target_fps = 26;
+    const auto next_trial = tick(23, 23);
+    ASSERT_EQ(next_trial.target_fps, 26U);
+    s.current_target_fps = 26;
+    ++s.rate_revision;
+    for (unsigned i = 0; i < 5; ++i) {
+        result = tick(25, 25);
+    }
+    EXPECT_TRUE(result.trial_confirmed);
+    EXPECT_FALSE(result.trial_landed);
+    EXPECT_EQ(result.target_fps, 26U);
+}
+
+TEST(StreamAdaptationRegression, CongestionCeilingReducesByThreeQuartersOnQuickRecurrence) {
+    ReceiverDecodeCapacityController receiver;
+    ReceiverDecodeCapacitySample s;
+    s.revision_consistent = s.source_active = s.network_stable = true;
+    s.displayable_caught_up = s.presentation_feedback_available = true;
+    s.source_revision = 1;
+    s.rate_revision = 10;
+    s.current_target_fps = 1;
+    s.maximum_target_fps = 30;
+    s.probed_target_fps = 28;
+    s.wire_bytes_per_frame = 12000;
+    s.media_queue_ms = 5;
+    s.window_ms = 1000;
+    auto tick = [&](unsigned sent, unsigned presented) {
+        ++s.matched_feedback_id;
+        s.transmitted_frames = s.reassembled_frames = sent;
+        s.decoded_frames = s.presented_frames = presented;
+        return receiver.update(s);
+    };
+    ASSERT_EQ(tick(1, 1).target_fps, 28U);
+    s.current_target_fps = 28;
+    ++s.rate_revision;
+    // Queue grows immediately on the fast 28 FPS jump -> rolls back and caps
+    // next recovery ceiling to 28 * 3 / 4 = 21 FPS.
+    s.media_queue_ms = 120;
+    const auto rolled = tick(28, 28);
+    EXPECT_EQ(rolled.trial_rollback, FrameRateTrialRollback::kQueueGrowth);
+    EXPECT_EQ(rolled.target_fps, 1U);
+    EXPECT_EQ(rolled.congestion_ceiling_fps, 21U);
+
+    // After the 5 s low-FPS cooldown with a clear queue, probing 28 FPS is
+    // bounded to the 21 FPS ceiling instead of oscillating back to 28.
+    s.current_target_fps = 1;
+    ++s.rate_revision;
+    s.media_queue_ms = 5;
+    ReceiverDecodeCapacityDecision retried;
+    for (unsigned i = 0; i < 5; ++i) {
+        retried = tick(1, 1);
+    }
+    EXPECT_EQ(retried.target_fps, 21U);
+}
+
+TEST(StreamAdaptationRegression, BitrateFirstHoldsFpsFloorAboveInteractiveMinimumAndDropsToOneFpsOnSevereCap) {
+    MediaCongestionDecision mild_cut;
+    mild_cut.budget_cut = true;
+    mild_cut.reduce_fps = true;
+    mild_cut.pressure = MediaNetworkPressure::kMild;
+    mild_cut.media_budget_kbps = 1200;
+    mild_cut.wire_bytes_per_frame = 12000;
+    mild_cut.budget_target_fps = 12;
+
+    // Hot rate-control supported + moderate budget cut: reduce bitrate first
+    // toward 1200 kbps and keep FPS at or above kBitrateFirstMinFps (8).
+    const auto mild = resolve_adaptive_stream_targets({
+        .current_fps = 24,
+        .current_bitrate_kbps = 4000,
+        .profile_ceiling_bitrate_kbps = 4000,
+        .bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .hot_rate_control_supported = true,
+        .encoder_pressure = false,
+        .network = mild_cut,
+        .capacity = {},
+    });
+    EXPECT_TRUE(mild.bitrate_first_active);
+    EXPECT_EQ(mild.target_bitrate_kbps, 1200U);
+    EXPECT_GE(mild.target_fps, kBitrateFirstMinFps);
+
+    // Severe cap below the 400 kbps floor (e.g. 32 KiB/s ≈ 256 kbps): bitrate
+    // clamps at 400 kbps and FPS floor releases all the way to 1 FPS.
+    MediaCongestionDecision severe_cut;
+    severe_cut.budget_cut = true;
+    severe_cut.reduce_fps = true;
+    severe_cut.backoff = true;
+    severe_cut.pressure = MediaNetworkPressure::kSevere;
+    severe_cut.media_budget_kbps = 256;
+    severe_cut.wire_bytes_per_frame = 32000;
+    severe_cut.budget_target_fps = 1;
+    const auto severe = resolve_adaptive_stream_targets({
+        .current_fps = 12,
+        .current_bitrate_kbps = 1200,
+        .profile_ceiling_bitrate_kbps = 4000,
+        .bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .hot_rate_control_supported = true,
+        .encoder_pressure = false,
+        .network = severe_cut,
+        .capacity = {},
+    });
+    EXPECT_FALSE(severe.bitrate_first_active);
+    EXPECT_EQ(severe.target_bitrate_kbps, kAdaptiveStreamBitrateFloorKbps);
+    EXPECT_EQ(severe.target_fps, 1U);
+
+    // Recovery after limit removal raises bitrate alongside confirmed cadence,
+    // including during an R5 draining probe while residual queue pressure is
+    // still mild.
+    MediaCongestionDecision recovered;
+    recovered.pressure = MediaNetworkPressure::kMild;
+    recovered.budget_probed = true;
+    recovered.draining_probe_budget = true;
+    recovered.media_budget_kbps = 3200;
+    recovered.budget_target_fps = 26;
+    ReceiverDecodeCapacityDecision cap_up;
+    cap_up.target_changed = true;
+    cap_up.target_fps = 26;
+    const auto up = resolve_adaptive_stream_targets({
+        .current_fps = 1,
+        .current_bitrate_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .profile_ceiling_bitrate_kbps = 4000,
+        .bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .hot_rate_control_supported = true,
+        .encoder_pressure = false,
+        .network = recovered,
+        .capacity = cap_up,
+    });
+    EXPECT_EQ(up.target_bitrate_kbps, 3200U);
+    EXPECT_EQ(up.target_fps, 26U);
+
+    // Pacing floor headroom (1.25x demand_floor_restored) must NOT compound
+    // target_bitrate_kbps without a fresh probe or trial confirmation.
+    MediaCongestionDecision steady_headroom;
+    steady_headroom.pressure = MediaNetworkPressure::kStable;
+    steady_headroom.pacing_bitrate_kbps = 4000;
+    steady_headroom.cap_reason = "demand_floor_restored";
+    steady_headroom.media_budget_kbps = 3200;
+    const auto no_ratchet = resolve_adaptive_stream_targets({
+        .current_fps = 26,
+        .current_bitrate_kbps = 3200,
+        .profile_ceiling_bitrate_kbps = 8000,
+        .bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .hot_rate_control_supported = true,
+        .encoder_pressure = false,
+        .network = steady_headroom,
+        .capacity = {},
+    });
+    EXPECT_EQ(no_ratchet.target_bitrate_kbps, 3200U);
+    EXPECT_FALSE(no_ratchet.bitrate_changed);
+
+    // Unconfirmed headroom probe ("measured_headroom_probe" / kProbing) must
+    // NOT prematurely raise bitrate (D16), while a confirmed media probe
+    // ("media_probe_confirmed" / kConfirmed) or sustained relief window outside
+    // active trials/probes recovers bitrate toward profile_ceiling_bitrate_kbps.
+    MediaCongestionDecision unconfirmed_probe;
+    unconfirmed_probe.pressure = MediaNetworkPressure::kStable;
+    unconfirmed_probe.pacing_bitrate_kbps = 2400;
+    unconfirmed_probe.cap_reason = "measured_headroom_probe";
+    unconfirmed_probe.recovery_probe.phase = MediaRecoveryProbePhase::kProbing;
+    const auto not_yet_confirmed = resolve_adaptive_stream_targets({
+        .current_fps = 30,
+        .current_bitrate_kbps = 1200,
+        .profile_ceiling_bitrate_kbps = 4000,
+        .bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .hot_rate_control_supported = true,
+        .encoder_pressure = false,
+        .relief_window = true,
+        .network = unconfirmed_probe,
+        .capacity = {},
+    });
+    EXPECT_EQ(not_yet_confirmed.target_bitrate_kbps, 1200U);
+    EXPECT_FALSE(not_yet_confirmed.bitrate_changed);
+
+    MediaCongestionDecision confirmed_probe;
+    confirmed_probe.pressure = MediaNetworkPressure::kStable;
+    confirmed_probe.pacing_bitrate_kbps = 2400;
+    confirmed_probe.cap_reason = "media_probe_confirmed";
+    confirmed_probe.recovery_probe.phase = MediaRecoveryProbePhase::kConfirmed;
+    const auto probed_at_30 = resolve_adaptive_stream_targets({
+        .current_fps = 30,
+        .current_bitrate_kbps = 1200,
+        .profile_ceiling_bitrate_kbps = 4000,
+        .bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .hot_rate_control_supported = true,
+        .encoder_pressure = false,
+        .relief_window = false,
+        .network = confirmed_probe,
+        .capacity = {},
+    });
+    EXPECT_EQ(probed_at_30.target_bitrate_kbps, 2400U);
+    EXPECT_TRUE(probed_at_30.bitrate_changed);
+
+    // An active cadence trial must suppress relief_window bitrate stepping so
+    // rate_revision is not bumped mid-trial.
+    MediaCongestionDecision legacy_relief;
+    legacy_relief.pressure = MediaNetworkPressure::kStable;
+    legacy_relief.media_budget_kbps = 0;
+    ReceiverDecodeCapacityDecision active_trial;
+    active_trial.trial_active = true;
+    const auto suppressed_in_trial = resolve_adaptive_stream_targets({
+        .current_fps = 26,
+        .current_bitrate_kbps = 1200,
+        .profile_ceiling_bitrate_kbps = 4000,
+        .bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .hot_rate_control_supported = true,
+        .encoder_pressure = false,
+        .relief_window = true,
+        .network = legacy_relief,
+        .capacity = active_trial,
+    });
+    EXPECT_EQ(suppressed_in_trial.target_bitrate_kbps, 1200U);
+    EXPECT_FALSE(suppressed_in_trial.bitrate_changed);
+
+    const auto relief_step = resolve_adaptive_stream_targets({
+        .current_fps = 30,
+        .current_bitrate_kbps = 1200,
+        .profile_ceiling_bitrate_kbps = 4000,
+        .bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .hot_rate_control_supported = true,
+        .encoder_pressure = false,
+        .relief_window = true,
+        .network = legacy_relief,
+        .capacity = {},
+    });
+    EXPECT_GT(relief_step.target_bitrate_kbps, 1200U);
+    EXPECT_LE(relief_step.target_bitrate_kbps, 4000U);
+    EXPECT_TRUE(relief_step.bitrate_changed);
+
+    // When hot rate-control is unsupported, stay on profile ceiling bitrate
+    // and let cadence handle cuts without bitrate_first_active.
+    const auto unsupported = resolve_adaptive_stream_targets({
+        .current_fps = 24,
+        .current_bitrate_kbps = 4000,
+        .profile_ceiling_bitrate_kbps = 4000,
+        .bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps,
+        .hot_rate_control_supported = false,
+        .encoder_pressure = false,
+        .network = mild_cut,
+        .capacity = {},
+    });
+    EXPECT_FALSE(unsupported.bitrate_first_active);
+    EXPECT_EQ(unsupported.target_bitrate_kbps, 4000U);
+    EXPECT_EQ(unsupported.target_fps, 12U);
+}
+
+TEST(StreamAdaptationRegression, StalledTickCannotTriggerHealthyThroughputLanding) {
+    ReceiverDecodeCapacityController receiver;
+    ReceiverDecodeCapacitySample s;
+    s.revision_consistent = s.source_active = s.network_stable = true;
+    s.displayable_caught_up = s.presentation_feedback_available = true;
+    s.source_revision = 1;
+    s.rate_revision = 82;
+    s.current_target_fps = 1;
+    s.maximum_target_fps = 30;
+    s.probed_target_fps = 26;
+    s.wire_bytes_per_frame = 12000;
+    s.media_queue_ms = 5;
+    s.window_ms = 1000;
+    auto tick = [&](unsigned sent, unsigned presented) {
+        ++s.matched_feedback_id;
+        s.transmitted_frames = s.reassembled_frames = sent;
+        s.decoded_frames = s.presented_frames = presented;
+        return receiver.update(s);
+    };
+    ASSERT_EQ(tick(1, 1).target_fps, 26U);
+    s.current_target_fps = 26;
+    ++s.rate_revision;
+    for (unsigned i = 0; i < 6; ++i) {
+        EXPECT_FALSE(tick(23, 23).trial_confirmed);
+    }
+    // Two stalled seconds (zero sent/presented) must NOT land via stale tail.
+    EXPECT_FALSE(tick(0, 0).trial_confirmed);
+    const auto stalled = tick(0, 0);
+    EXPECT_FALSE(stalled.trial_confirmed);
+    EXPECT_FALSE(stalled.trial_landed);
+}
+
+TEST(StreamAdaptationRegression, RestoreGuardRttPressureCeilingSurvivesMatureDecodeWindow) {
+    ReceiverDecodeCapacityController receiver;
+    ReceiverDecodeCapacitySample s;
+    s.revision_consistent = s.source_active = s.network_stable = true;
+    s.displayable_caught_up = s.presentation_feedback_available = true;
+    s.source_revision = 1;
+    s.rate_revision = 90;
+    s.current_target_fps = 1;
+    s.maximum_target_fps = 30;
+    s.probed_target_fps = 24;
+    s.wire_bytes_per_frame = 12000;
+    s.media_queue_ms = 5;
+    s.window_ms = 1000;
+    auto tick = [&](unsigned sent, unsigned presented, RttRecoveryState rtt = RttRecoveryState::kClear) {
+        ++s.matched_feedback_id;
+        s.transmitted_frames = s.reassembled_frames = sent;
+        s.decoded_frames = s.presented_frames = presented;
+        s.rtt_recovery_state = rtt;
+        return receiver.update(s);
+    };
+    ASSERT_EQ(tick(1, 1).target_fps, 24U);
+    s.current_target_fps = 24;
+    ++s.rate_revision;
+    bool confirmed = false;
+    for (unsigned i = 0; i < 6; ++i) {
+        if (tick(24, 24).trial_confirmed) {
+            confirmed = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(confirmed);
+    // Four healthy post-confirmation ticks build decode_window_ to 4s while
+    // restore_guard_samples_ decrements from 5 -> 1.
+    for (unsigned i = 0; i < 4; ++i) {
+        (void)tick(24, 24, RttRecoveryState::kClear);
+    }
+    // On the 5th tick, decode_window_ matures (5s) AND rtt_pressure triggers:
+    // the 0.75x ceiling (18 FPS) must NOT be wiped back to 0 on the same tick.
+    const auto guarded = tick(24, 24, RttRecoveryState::kPressure);
+    EXPECT_EQ(guarded.congestion_ceiling_fps, 18U);
+}
 } // namespace redclaw::net
 
 TEST(PlaybackCapacityFeedback, PauseIntervalsAndFirstResumeIntervalCannotReduceFps) {
