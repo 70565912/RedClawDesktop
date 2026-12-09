@@ -236,6 +236,31 @@ TEST(RemoteInputSessionTests, StateSyncAndLeasePreventStuckKeys) {
     EXPECT_EQ(session.pause_reason(), redclaw::input::RemoteInputPauseReason::kLeaseExpired);
 }
 
+TEST(RemoteInputSessionTests, LateBatchCannotRenewExpiredLeaseOrReplayAfterStart) {
+    using namespace redclaw::input;
+    InputPolicyGate gate;
+    InMemoryInputInjectorBackend backend;
+    RemoteInputSession session(gate, backend);
+    session.set_authorized(true);
+    ASSERT_TRUE(session.request_active(1000));
+    ASSERT_TRUE(session.enqueue_batch(1, {key_event(InputEventType::kKeyDown, 0x1D)}, 1100));
+    ASSERT_TRUE(session.drain(1100));
+
+    // The delayed batch reaches Host before its periodic lease check.
+    EXPECT_FALSE(session.enqueue_batch(2, {key_event(InputEventType::kKeyDown, 0x1E)}, 4100));
+    EXPECT_EQ(session.pause_reason(), RemoteInputPauseReason::kLeaseExpired);
+    EXPECT_EQ(session.queued_event_count(), 0U);
+    ASSERT_EQ(backend.injected_events().size(), 2U);
+    EXPECT_EQ(backend.injected_events().back().type, InputEventType::kKeyUp);
+
+    ASSERT_TRUE(session.request_active(4200));
+    EXPECT_FALSE(session.enqueue_batch(2, {key_event(InputEventType::kKeyDown, 0x1E)}, 4201));
+    ASSERT_TRUE(session.enqueue_batch(3, {key_event(InputEventType::kKeyDown, 0x20)}, 4202));
+    ASSERT_TRUE(session.drain(4202));
+    ASSERT_EQ(backend.injected_events().size(), 3U);
+    EXPECT_EQ(backend.injected_events().back().scan_code, 0x20U);
+}
+
 TEST(RemoteInputSessionTests, ReleaseAllPreservesActiveControlIntent) {
     redclaw::input::InputPolicyGate gate;
     redclaw::input::InMemoryInputInjectorBackend backend;

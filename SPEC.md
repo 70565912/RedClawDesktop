@@ -70,10 +70,14 @@ Accepted limits of the D3D11 coverage poll: shaped windows with holes can overco
 
 This list points at existing gates. It does not create new ones.
 
+- Host desktop capture is capped at 30 FPS across backends. The submission target can fall independently under pressure. With usable packet feedback, frame-cost estimates and a measured media budget govern cadence cuts and recovery attempts. A recovered target requires advancing decoded and presented frames.
+- When RTT has cleared and fresh matched feedback shows the media queue draining, the Host may measure capacity with one bounded probe before the queue fully drains. A rising queue, loss or local send pressure must still block unsafe recovery. Playback must confirm any cadence gain.
 - Desktop media adaptation must distinguish a long-session clock offset from a real forward queue. On an active source with healthy playback, a sender previously running at 30 FPS must be able to recover from 1 FPS. An unconfirmed frame-rate increase must be reversible when the additional frames fail to reach playback.
-- On an active source running at 1–3 FPS, an unsuccessful recovery trial starts with a five-second cooldown. Consecutive failures back off to a 30-second maximum. Visible playback progress and an empty native send queue gate the next low-rate trial. Delayed decode reports must not cause a cadence cut by themselves.
-
+- The December 8 candidate retries failed recovery trials at 1–3 FPS after 5, 10, 20 and at most 30 seconds. A retry requires current playback progress and an empty native send queue. Isolated delayed decode reports must not lower the frame rate.
+- A single mild RTT increase defers confirmation of a frame-rate trial. Confirmed RTT pressure, severe latency and existing transport pressure can still end the trial. The trial keeps its 15-second deadline and requires current media delivery and playback progress for confirmation.
+- The Host compares delivered playback during a trial against the observed baseline. Confirmation requires at least five seconds of same-revision delivery evidence, with at least a 0.5 FPS gain and decode and presentation tracking the Host's send count.
 - A replacement Controller session starts at the normal submission cadence. A send queue left full during a disconnect must not carry the old frame-rate limit into that session.
+- During a transient input transport pause, a Controller can retain the user's Start request for the current authenticated session. Automatic input recovery requires the peer to confirm the current recoverable pause. Expired leases still halt injection and release held input. Explicit Stop, authorization loss, capture rearm and a replacement session clear the request. Peers without the confirmation exchange retain the manual Start workflow.
 
 - QSV HEVC GPU input is confirmed by encoded output from a native desktop texture and D3D11 video-processor activity. Track full-frame CPU readbacks separately from optional navigation thumbnails.
 - Desktop UI is the acceptance surface: machine codes, wait/connect, and visible Controller playback. Users are not asked to type an IP. Root [AGENTS.md](AGENTS.md) priority list (2026-05-10) and [P0 desktop-stream runbook](docs/testing/p0-dual-machine-desktop-stream-runbook.md).

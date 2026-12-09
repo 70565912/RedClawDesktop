@@ -1,8 +1,46 @@
 # Development Log
 
+## 2026-12-09 — Early cadence probe while the media queue drains (M06-T01)
+
+R5 adds a draining-queue budget flag to the Host congestion decision. The runtime can use the flag to authorize a reversible cadence trial while the media queue drains. Matched timing and RTT observations gate the early probe, and the existing playback policy confirms delivered cadence. The sparse R4 replay retains unknown matched feedback and cannot arm the early probe by itself. See [validation](../../PROGRESS.md#2026-12-09--early-cadence-probe-while-the-media-queue-drains-m06-t01).
+
+## 2026-12-09 — Shared media budget and 30 FPS capture (M06-T01)
+
+The Host connects completed frame wire cost from the send pacer to its cadence policy. Matched packet feedback supplies the budget used for both cuts and recovery trials. Frame-rate changes still require the existing playback feedback and retain the existing wire schema. Host capture uses the local 30 FPS cadence while desktop submissions follow the adaptive target.
+
+Independent review identified a token-bucket burst that could distort the probe measurement and a missing fallback for a bounded queue-estimate contradiction. The candidate spaces probe fragments at the requested test rate and preserves the one-FPS fallback when the independent conditions for that trial hold.
+
+## 2026-12-08 — Confirm frame-rate trials with observed delivery (M06-T01)
+
+The Host supplies completed-frame counts at the current rate revision to the receiver-capacity policy. Trial outcomes now report the baseline, send count, delivered count and observation time. [Build and validation](../../PROGRESS.md#2026-12-08--observed-delivery-confirmation-for-frame-rate-trials-m06-t01).
+
+The second physical incoming-limit test exercised the new policy. The Host confirmed every one-FPS trial from 1 through 18 FPS after limit removal. Controller playback recovered to its pre-limit average on the connected session. [Test windows and Host results](../../PROGRESS.md#second-incoming-limit-test).
+
+## 2026-12-08 — Controller input intent across network pauses (M05-T01)
+
+The Controller keeps the user's Start request across temporary input transport pauses. It uses the existing authenticated Start and input-status messages with an optional recovery token. The Host still enforces its input lease and releases held state on expiration. The candidate passed local validation. See [incident and validation](../../PROGRESS.md#2026-12-08--remote-input-recovery-after-transport-pauses-m05-t01).
+
 ## 2026-12-08 — Low frame-rate recovery and SDK 0.3.0
 
 The Host evaluates receiver decode pressure over mature feedback windows and uses the bounded low-FPS retry schedule in [D16](../../DECISIONS.md#d16--bound-media-queue-estimates-with-matched-packet-feedback). The desktop release pins the published RedClawP2P 0.3.0 development package. See [Progress](../../PROGRESS.md) for physical playback and remaining recovery coverage.
+
+## 2026-12-08 — RTT trend in Host frame-rate recovery (M06-T01)
+
+The Host's existing net congestion controller supplies an RTT recovery state to the receiver-capacity policy. The desktop runtime passes the Ping ACK timestamp and logs recovery decisions. The interface is local to the application. The focused Windows rebuild and incident replay passed. See [validation and live follow-up](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01).
+
+The local Host upgrade completed with a verified rollback directory. The existing Controller reconnected and sent media acknowledgments while playback was paused. [Build, deployment and transport evidence](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01).
+
+A later, targeted incoming bandwidth limit on the local Controller reproduced approximately 1 FPS. The limit was removed and the same live session recovered. [Weak-network samples and scope](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01).
+
+## 2026-12-08 — Low frame-rate recovery candidate
+
+The Host receiver-capacity policy now accumulates decode progress across feedback samples and retries failed 1–3 FPS recovery trials with a capped backoff. The transferred patch applies to the current SDK-integrated Desktop tree. [Build, review and cross-site evidence](../../PROGRESS.md#2026-12-08--cross-site-low-fps-recovery-candidate-m06-t01)
+
+The Host verified the synced SDK source and completed the same-session preflight. The active runtime offered no reversible media fault control. The two endpoints recorded a natural 21→22 FPS target transition and continued the original connection. [Source verification and aligned samples](../../PROGRESS.md#same-session-recovery-preflight-and-sdk-source-sync)
+
+## 2026-12-04 — Local Controller role switch
+
+The SDK 0.3.0 Debug Controller resumed the saved cross-site pairing from the normal runtime directory. The old Host exited and its bundle was retained for rollback. The two-sided log review traced the later input failure to the wait for a controllable frame. The Host first logged presentation confirmation for the affected WGC generation after a manual Controller reconnect. See the [live playback, input and reconnect evidence](../../PROGRESS.md#2026-12-04--sdk-030-controller-connected-to-the-remote-host).
 
 ## 2026-12-03 — Host and Controller use the installed SDK
 
