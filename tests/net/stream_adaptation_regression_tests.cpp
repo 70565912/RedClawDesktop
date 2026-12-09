@@ -1379,6 +1379,7 @@ TEST(StreamAdaptationRegression, TrialRollsBackOnNewGrowingQueueEvenWhenItsCalib
     sample.maximum_target_fps = 30;
     sample.rate_revision = sample.source_revision = 1;
     sample.revision_consistent = sample.source_active = sample.queue_trial_allowed = true;
+    sample.presentation_feedback_available = true;
     sample.reassembled_frames = sample.decoded_frames = sample.presented_frames = 1;
     sample.transmitted_frames = 1;
     sample.media_queue_ms = 215;

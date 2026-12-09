@@ -1,6 +1,6 @@
 # Windows x64 Debug + Release development archive used by the desktop acceptance run.
-set(REDCLAW_P2P_VERSION "0.2.1")
-set(REDCLAW_P2P_ARCHIVE_SHA256 "7242348f6d959e18baffd33227bc75606e3d11152c43c58e7cce1a242e53a324")
+set(REDCLAW_P2P_VERSION "0.3.0")
+set(REDCLAW_P2P_ARCHIVE_SHA256 "cdcc22ab0044954e4389cb19db64dfe784415f4fa300adf3e9b41c6d1acf3ef8")
 set(REDCLAW_P2P_ARCHIVE "" CACHE FILEPATH "Optional RedClawP2P Windows x64 development ZIP")
 option(REDCLAW_P2P_DOWNLOAD "Download the pinned Windows x64 SDK development ZIP" OFF)
 if(REDCLAW_P2P_DOWNLOAD AND NOT REDCLAW_P2P_ARCHIVE)

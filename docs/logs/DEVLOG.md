@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-09 — Handoff: M06-T01 peer merge in progress
+
+The local merge of the peer frame-rate snapshot is committed locally as with subject `Merge peer frame-rate WIP into M06-T01 branch` and has not been pushed. Eleven conflicts were resolved using the policy in [merge handoff](../../PROGRESS.md#2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff). The merged code compiles under a temporary local SDK 0.2.1 pin, and four focused suites pass. The locked SDK 0.3.0 archive hash does not match the local file, so configure with the committed lock still fails. The owner must choose the SDK source before push or PR. Peer frame-rate ideas remain unadopted until reviewed.
+
 ## 2026-12-09 — Packet-measured cadence budget (M06-T01)
 
 Completed-frame wire bytes now reach the Host congestion controller through the existing periodic snapshot. Congestion drains and bounded tagged probes feed the same FPS calculation. The receiver checks actual delivery after each jump. The R2 replay, modeled recovery times and physical validation status are recorded in [progress](../../PROGRESS.md#2026-12-09--shared-media-budget-for-cadence-recovery-m06-t01).
@@ -15,12 +19,30 @@ The R6 follow-up adds a 5-second sliding steady-state trial window, healthy-path
 ## 2026-12-08 — Host full-frame capture budget (M01)
 
 The Host now admits ordinary capture work on a 30 FPS cadence ahead of backend texture copy and readback. Start, accepted display or region changes and recovery can admit a frame immediately. On the physical A/B pair, native texture copies dropped from 55.02 to 30.02 per second and Controller presentation stayed near 29.9 FPS. The [progress entry](../../PROGRESS.md#2026-12-08--host-full-frame-capture-budget-m01) records CPU, GPU and Host-local latency measurements.
+## 2026-12-09 — Early cadence probe while the media queue drains (M06-T01)
+
+R5 adds a draining-queue budget flag to the Host congestion decision. The runtime can use the flag to authorize a reversible cadence trial while the media queue drains. Matched timing and RTT observations gate the early probe, and the existing playback policy confirms delivered cadence. The sparse R4 replay retains unknown matched feedback and cannot arm the early probe by itself. See [validation](../../PROGRESS.md#2026-12-09--early-cadence-probe-while-the-media-queue-drains-m06-t01).
+
+## 2026-12-09 — Shared media budget and 30 FPS capture (M06-T01)
+
+The Host connects completed frame wire cost from the send pacer to its cadence policy. Matched packet feedback supplies the budget used for both cuts and recovery trials. Frame-rate changes still require the existing playback feedback and retain the existing wire schema. Host capture uses the local 30 FPS cadence while desktop submissions follow the adaptive target.
+
+Independent review identified a token-bucket burst that could distort the probe measurement and a missing fallback for a bounded queue-estimate contradiction. The candidate spaces probe fragments at the requested test rate and preserves the one-FPS fallback when the independent conditions for that trial hold.
+
+## 2026-12-08 — Confirm frame-rate trials with observed delivery (M06-T01)
+
+The Host supplies completed-frame counts at the current rate revision to the receiver-capacity policy. Trial outcomes now report the baseline, send count, delivered count and observation time. [Build and validation](../../PROGRESS.md#2026-12-08--observed-delivery-confirmation-for-frame-rate-trials-m06-t01).
+
+The second physical incoming-limit test exercised the new policy. The Host confirmed every one-FPS trial from 1 through 18 FPS after limit removal. Controller playback recovered to its pre-limit average on the connected session. [Test windows and Host results](../../PROGRESS.md#second-incoming-limit-test).
 
 ## 2026-12-08 — Controller input intent across network pauses (M05-T01)
 
 The Controller keeps the user's Start request across temporary input transport pauses. It uses the existing authenticated Start and input-status messages with an optional recovery token. The Host still enforces its input lease and releases held state on expiration. The candidate passed local validation. See [incident and validation](../../PROGRESS.md#2026-12-08--remote-input-recovery-after-transport-pauses-m05-t01).
 
 The existing RedClaw terminal delivered both fixes to the Host source tree. The rebuilt SDK 0.3.0 Controller restarted with a verified rollback copy and presented real video from the original Host. After the operator switched the Host, a controlled interruption of Controller lease renewals expired the live input lease. The upgraded pair restored control in the same session without a second Start. The [progress entry](../../PROGRESS.md#2026-12-08--remote-input-recovery-after-transport-pauses-m05-t01) records the measured window and test conditions.
+## 2026-12-08 — Low frame-rate recovery and SDK 0.3.0
+
+The Host evaluates receiver decode pressure over mature feedback windows and uses the bounded low-FPS retry schedule in [D16](../../DECISIONS.md#d16--bound-media-queue-estimates-with-matched-packet-feedback). The desktop release pins the published RedClawP2P 0.3.0 development package. See [Progress](../../PROGRESS.md) for physical playback and remaining recovery coverage.
 
 ## 2026-12-08 — RTT trend in Host frame-rate recovery (M06-T01)
 
@@ -31,6 +53,9 @@ The first live observation showed actual send recovering from 2.2 to 23.8 FPS as
 The follow-up connects Host full-frame completion counts by rate revision to the receiver-capacity controller. Its decision diagnostics now report the baseline delivery rate, observation time, sent and delivered counts, confirmation and the rollback reason. The interface is local to the Host. Replay covers the field pattern where a 22 FPS trial delivers about 21 FPS and still improves over the previous stable rate, and distinguishes inconclusive trials from observed shortfalls.
 
 The independent, publication-gated upgrade retained the previous Host and preserved the physical Ethernet binding. The rebuilt pair verified the live diagnostics. After an initial impairment caused native ICE failure, a later attempt on a new connection remained connected from 1 FPS through confirmed 24 FPS. There was one confirmation timeout in that interval. The [dual-machine timing and decision evidence](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01) records both attempts and the comparison with the previous build.
+The local Host upgrade completed with a verified rollback directory. The existing Controller reconnected and sent media acknowledgments while playback was paused. [Build, deployment and transport evidence](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01).
+
+A later, targeted incoming bandwidth limit on the local Controller reproduced approximately 1 FPS. The limit was removed and the same live session recovered. [Weak-network samples and scope](../../PROGRESS.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01).
 
 ## 2026-12-08 — Low frame-rate recovery candidate
 

@@ -72,6 +72,8 @@ Accepted limits of the D3D11 coverage poll: shaped windows with holes can overco
 
 This list points at existing gates. It does not create new ones.
 
+- Host desktop capture is capped at 30 FPS across backends. The submission target can fall independently under pressure. With usable packet feedback, frame-cost estimates and a measured media budget govern cadence cuts and recovery attempts. A recovered target requires advancing decoded and presented frames.
+- When RTT has cleared and fresh matched feedback shows the media queue draining, the Host may measure capacity with one bounded probe before the queue fully drains. A rising queue, loss or local send pressure must still block unsafe recovery. Playback must confirm any cadence gain.
 - Desktop media adaptation must distinguish a long-session clock offset from a real forward queue. On an active source with healthy playback, a sender previously running at 30 FPS must be able to recover from 1 FPS. An unconfirmed frame-rate increase must be reversible when the additional frames fail to reach playback.
 - The December 8 candidate retries failed recovery trials at 1–3 FPS after 5, 10, 20 and at most 30 seconds. A retry requires current playback progress and an empty native send queue. Isolated delayed decode reports must not lower the frame rate.
 - A single mild RTT increase defers confirmation of a frame-rate trial. Confirmed RTT pressure, severe latency and existing transport pressure can still end the trial. The trial keeps its 15-second deadline and requires current media delivery and playback progress for confirmation.

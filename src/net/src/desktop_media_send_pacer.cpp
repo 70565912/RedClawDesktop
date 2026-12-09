@@ -381,6 +381,8 @@ struct DesktopMediaSendPacer::Impl {
         std::vector<std::uint8_t> packet;
         packet.reserve(16 * 1024);
         std::uint16_t sent_fragments = 0;
+        std::uint64_t paced_probe_generation = 0;
+        std::uint64_t next_probe_packet_us = 0;
         std::string deadline_reason = "pacer_token_deadline";
         for (std::uint16_t fragment_index = 0;
              fragment_index < plan.fragment_count;
@@ -391,6 +393,7 @@ struct DesktopMediaSendPacer::Impl {
                 frame.payload.size() - payload_offset,
                 plan.max_fragment_payload_bytes);
             std::uint64_t transport_sequence = 0;
+            std::uint32_t cadence_probe_kbps = 0;
             std::optional<std::uint64_t> refreshed_writable_revision;
             std::uint64_t next_expiry_refresh_us = 0;
             while (true) {
@@ -477,6 +480,7 @@ struct DesktopMediaSendPacer::Impl {
                     && telemetry.probe_end_sequence == 0
                     && telemetry.probe_wire_bytes + wire_bytes <= probe_limit;
                 probe_generation = probe_packet ? recovery_probe.generation : 0;
+                cadence_probe_kbps = probe_packet ? recovery_probe.cadence_probe_kbps : 0;
                 const auto effective_rate_kbps = probe_packet
                     ? (recovery_probe.cadence_probe_kbps != 0
                         ? recovery_probe.cadence_probe_kbps : telemetry.pacing_bitrate_kbps)
@@ -484,9 +488,13 @@ struct DesktopMediaSendPacer::Impl {
                             && recovery_probe.baseline_rate_kbps != 0
                         ? recovery_probe.baseline_rate_kbps : telemetry.pacing_bitrate_kbps);
                 budget.update_rate(effective_rate_kbps, now_us);
-                const std::uint64_t delay_us = budget.delay_until_available_us(
-                    wire_bytes,
-                    now_us);
+                const auto token_delay_us = budget.delay_until_available_us(wire_bytes, now_us);
+                // A full token bucket still permits bursts. Space cadence probe
+                // packets from the last transport handoff to measure the test rate.
+                const auto probe_delay_us = cadence_probe_kbps != 0
+                    && probe_generation == paced_probe_generation && next_probe_packet_us > now_us
+                    ? next_probe_packet_us - now_us : 0;
+                const auto delay_us = std::max(token_delay_us, probe_delay_us);
                 const bool in_flight_available = telemetry.in_flight_bytes + wire_bytes
                     <= telemetry.in_flight_limit_bytes;
                 const bool buffered_available = transport_state.open
@@ -563,10 +571,12 @@ struct DesktopMediaSendPacer::Impl {
                 const auto wake_us = steady_now_us();
                 const auto elapsed = wake_us - wait_begin_us;
                 if (transport_state.open && in_flight_available && buffered_available) {
-                    budget.observe_wait(wait_us, elapsed);
-                    telemetry.frame_token_limited = true;
-                    telemetry.token_wait_total_us += elapsed;
-                    telemetry.timer_lateness_us = budget.lateness_us();
+                    if (token_delay_us != 0) {
+                        budget.observe_wait(wait_us, elapsed);
+                        telemetry.frame_token_limited = true;
+                        telemetry.token_wait_total_us += elapsed;
+                        telemetry.timer_lateness_us = budget.lateness_us();
+                    }
                 } else {
                     budget.suspend(wake_us);
                 }
@@ -626,6 +636,11 @@ struct DesktopMediaSendPacer::Impl {
                 }
             }
             const auto send_begin_us = steady_now_us();
+            if (cadence_probe_kbps != 0) {
+                paced_probe_generation = probe_generation;
+                next_probe_packet_us = send_begin_us
+                    + (wire_bytes * 8000ULL + cadence_probe_kbps - 1) / cadence_probe_kbps;
+            }
             if (tracing && trace.first_send_us == 0) trace.first_send_us = send_begin_us;
             if (send_callback) {
                 send_result = send_callback(packet);
