@@ -1336,7 +1336,7 @@ bool build_low_latency_encoder_profile(
     profile->target_bitrate_kbps = target_bitrate_kbps;
     profile->max_bitrate_kbps = target_bitrate_kbps + (target_bitrate_kbps / 5);
     profile->gop_length_frames = std::max(2U,
-        (request.workload == EncoderWorkload::kFastAction) ? request.fps : request.fps * 2);
+        (request.workload == EncoderWorkload::kFastAction) ? request.fps : request.fps * 30);
     profile->b_frames = 0;
     profile->lookahead_enabled = false;
     profile->repeat_headers = true;

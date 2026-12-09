@@ -289,7 +289,7 @@ bool test_desktop_clock_survives_low_cadence_resize_and_restart() {
         diagnostics = session.diagnostics();
         if (!expect_true(diagnostics.configured_fps == 30
                 && diagnostics.configured_time_base_num == 1 && diagnostics.configured_time_base_den == 30
-                && diagnostics.configured_gop_frames == 60,
+                && diagnostics.configured_gop_frames == 900,
                 "resize/reconnect must retain nominal 30 FPS, time base 1/30 and GOP 60")
             || !expect_true(diagnostics.last_submitted_pts > previous
                 && diagnostics.last_output_pts == diagnostics.last_submitted_pts,

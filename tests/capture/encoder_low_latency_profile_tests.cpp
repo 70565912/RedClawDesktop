@@ -41,7 +41,7 @@ bool test_low_latency_profile_interactive_defaults() {
 
     return expect_true(ok, std::string("profile build should succeed: ") + error)
         && expect_true(profile.rate_control == redclaw::capture::EncoderRateControl::kCbr, "rate control should be CBR")
-        && expect_true(profile.gop_length_frames == 120, "interactive profile should use 2-second GOP")
+        && expect_true(profile.gop_length_frames == 1800, "interactive profile should use 30-second GOP")
         && expect_true(profile.b_frames == 0, "low-latency profile should disable B-frames")
         && expect_true(!profile.lookahead_enabled, "low-latency profile should disable lookahead")
         && expect_true(profile.zero_latency_tuning, "zero-latency tuning should be enabled");
@@ -121,7 +121,7 @@ bool test_low_latency_profile_uses_all_intra_at_one_fps() {
     const bool ok = redclaw::capture::build_low_latency_encoder_profile(request, &profile, &error);
     return expect_true(ok, std::string("one-fps low-latency profile should succeed: ") + error)
         && expect_true(profile.fps == 1, "one-fps target should remain one fps")
-        && expect_true(profile.gop_length_frames == 2, "one-fps desktop should retain predictive frames")
+        && expect_true(profile.gop_length_frames == 30, "one-fps desktop should retain 30-second GOP")
         && expect_true(profile.target_bitrate_kbps == 1669,
             "one-fps all-intra desktop should retain a text-quality bitrate floor")
         && expect_true(profile.b_frames == 0, "one-fps mode must not introduce B-frames")
@@ -144,7 +144,7 @@ bool test_desktop_codec_budget_is_independent_of_submission_cadence() {
         redclaw::capture::EncoderConfigProfile desktop;
         if (!expect_true(redclaw::capture::build_desktop_encoder_profile(request, &desktop, &error),
                 "desktop profile should build: " + error)
-            || !expect_true(desktop.fps == 30 && desktop.gop_length_frames == 60,
+            || !expect_true(desktop.fps == 30 && desktop.gop_length_frames == 900,
                 "1-to-30-to-1 cadence must retain the nominal clock and frame-count GOP")
             || !expect_true(desktop.target_bitrate_kbps == kbps
                 && desktop.max_bitrate_kbps == kbps + kbps / 5,
