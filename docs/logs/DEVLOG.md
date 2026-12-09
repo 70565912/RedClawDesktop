@@ -1,8 +1,12 @@
 # Development Log
 
+## 2026-12-09 — Host replaced with peer-merged candidate (M06-T01)
+
+The local Debug Host was replaced through the independent runtime-directory upgrade, with the previous directory kept for rollback. The new runtime resumed streaming on the same Host configuration, and the operator confirmed the Controller reconnected with normal video and control. The candidate includes the reviewed `receiver_stream_policy` budget-mode trial condition and the probe-estimator test. Its launcher label still reads `dc2fbf1` because the change set is uncommitted at that point. See [progress](../../PROGRESS.md#2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff).
+
 ## 2026-12-09 — Handoff: M06-T01 peer merge in progress
 
-The local merge of the peer frame-rate snapshot is committed locally as with subject `Merge peer frame-rate WIP into M06-T01 branch` and has not been pushed. Eleven conflicts were resolved using the policy in [merge handoff](../../PROGRESS.md#2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff). The merged code compiles under a temporary local SDK 0.2.1 pin, and four focused suites pass. The locked SDK 0.3.0 archive hash does not match the local file, so configure with the committed lock still fails. The owner must choose the SDK source before push or PR. Peer frame-rate ideas remain unadopted until reviewed.
+The local merge of the peer frame-rate snapshot is committed locally with subject `Merge peer frame-rate WIP into M06-T01 branch` (`dc2fbf1`) and has not been pushed. Eleven conflicts were resolved using the policy in [merge handoff](../../PROGRESS.md#2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff). Follow-up verified that `cmake/RedClawP2P.lock.cmake` (`cdcc22ab…`) matches the official `v0.3.0` (`1db0bb9`) GitHub Release archive, replaced the stale 2026-12-03 local `F:\RedClawP2P\dist\RedClawP2P-0.3.0-win-x64-devel.zip`, adopted `(!budget_mode || trial_eligible)` (with `congestion_ceiling_fps_` cap) and the `MediaTransportEstimator` probe test, and passed Windows Debug `.\build.ps1 -Target redclaw_desktop` plus 4/4 focused CTest suites on SDK 0.3.0. Push/PR and physical dual-machine R6 acceptance await owner approval.
 
 ## 2026-12-09 — Packet-measured cadence budget (M06-T01)
 

@@ -181,13 +181,13 @@ TEST(AdaptivePacing, ProbeBoundaryDoesNotPauseOrdinaryMedia) {
 
 TEST(AdaptivePacing, SmallCadenceProbeReassemblesOneRealFrameWithABoundedTrain) {
     using namespace std::chrono_literals;
-    DesktopMediaSendPacer pacer;
     EncodedVideoFrameReassembler reassembler;
     std::vector<std::uint8_t> assembled;
     std::vector<SentMediaTransportPacket> sent;
     std::mutex mutex;
     std::condition_variable ready;
     bool complete = false;
+    DesktopMediaSendPacer pacer;
     ASSERT_TRUE(pacer.start(
         [&](std::span<const std::uint8_t> bytes) {
             EncodedVideoFragmentView fragment;
@@ -241,6 +241,23 @@ TEST(AdaptivePacing, SmallCadenceProbeReassemblesOneRealFrameWithABoundedTrain) 
     for (const auto& packet : sent) {
         EXPECT_EQ(packet.probe_generation, policy.recovery_probe.generation);
     }
+    MediaTransportEstimator estimator;
+    MediaTransportFeedbackBatch feedback{1, 1, {}};
+    for (std::size_t i = 0; i < sent.size(); ++i) {
+        if (i != 0) {
+            const auto gap_us = (sent[i - 1].wire_bytes * 8000ULL
+                + policy.recovery_probe.cadence_probe_kbps - 1) / policy.recovery_probe.cadence_probe_kbps;
+            EXPECT_GE(sent[i].send_begin_us, sent[i - 1].send_begin_us + gap_us);
+        }
+        ASSERT_TRUE(estimator.record_sent(sent[i]));
+        feedback.arrivals.push_back({sent[i].transport_sequence, sent[i].send_begin_us + 8000000});
+    }
+    const auto feedback_us = sent.back().steady_send_us + 10000;
+    ASSERT_TRUE(estimator.apply_feedback(feedback, feedback_us, 1));
+    const auto estimate = estimator.snapshot(feedback_us, 10);
+    EXPECT_TRUE(estimate.probe_rate_valid);
+    EXPECT_EQ(estimate.probe_generation, policy.recovery_probe.generation);
+    EXPECT_LE(estimate.probe_delivery_bitrate_kbps, policy.recovery_probe.cadence_probe_kbps * 2);
     EXPECT_EQ(telemetry.probe_end_sequence, sent.back().transport_sequence);
     EXPECT_LE(telemetry.probe_wire_bytes, policy.recovery_probe.wire_budget_bytes);
 }

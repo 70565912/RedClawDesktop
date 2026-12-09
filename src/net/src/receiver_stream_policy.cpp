@@ -434,11 +434,15 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 pressure_windows_ = 0;
             }
         }
-    } else if (decision.stable && may_increase && !budget_mode) {
+    } else if (decision.stable && may_increase && (!budget_mode || trial_eligible)) {
         stable_windows_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(5, healthy_ms_ / 1000));
-        const std::uint32_t maximum_target_fps = std::max<std::uint32_t>(
+        std::uint32_t maximum_target_fps = std::max<std::uint32_t>(
             1,
             sample.maximum_target_fps);
+        if (congestion_ceiling_fps_ != 0
+            && congestion_ceiling_source_revision_ == sample.source_revision) {
+            maximum_target_fps = std::min(maximum_target_fps, congestion_ceiling_fps_);
+        }
         if (stable_windows_ >= 5 && decision.target_fps < maximum_target_fps) {
             if (sample.presentation_feedback_available || !sample.network_stable) {
                 const auto& delivery = window.delivery;
