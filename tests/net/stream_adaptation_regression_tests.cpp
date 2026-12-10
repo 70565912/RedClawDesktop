@@ -2044,6 +2044,40 @@ TEST(StreamAdaptationRegression, RestoreGuardRttPressureCeilingSurvivesMatureDec
 }
 } // namespace redclaw::net
 
+TEST(StreamAdaptationRegression, SettledDesktopRefreshesStillQualityWithoutRaisingCadence) {
+    redclaw::net::StaticStillRefreshInput refresh;
+    refresh.source_static = true;
+    refresh.path_clear = true;
+    refresh.held_bitrate_kbps = 400;
+    refresh.still_bitrate_kbps = 4267;
+    refresh.source_revision = 4;
+    EXPECT_TRUE(redclaw::net::static_still_refresh_due(refresh));
+    refresh.requested_revision = 5;
+    refresh.source_revision = 5;
+    EXPECT_FALSE(redclaw::net::static_still_refresh_due(refresh));
+    refresh.path_clear = false;
+    refresh.source_revision = 6;
+    refresh.requested_revision = 5;
+    EXPECT_FALSE(redclaw::net::static_still_refresh_due(refresh));
+    refresh.path_clear = true;
+    refresh.held_bitrate_kbps = 4267;
+    EXPECT_FALSE(redclaw::net::static_still_refresh_due(refresh));
+
+    redclaw::net::ReceiverDecodeCapacityController controller;
+    redclaw::net::ReceiverDecodeCapacitySample sample;
+    sample.current_target_fps = 1;
+    sample.maximum_target_fps = 30;
+    sample.window_ms = 1000;
+    sample.playback_sample_valid = true;
+    sample.revision_consistent = true;
+    sample.source_active = false;
+    sample.rtt_recovery_state = redclaw::net::RttRecoveryState::kClear;
+    sample.rate_revision = sample.source_revision = 1;
+    const auto decision = controller.update(sample);
+    EXPECT_FALSE(decision.target_changed);
+    EXPECT_EQ(decision.target_fps, 1U);
+}
+
 TEST(PlaybackCapacityFeedback, PauseIntervalsAndFirstResumeIntervalCannotReduceFps) {
     using namespace redclaw::net;
     ReceiverDecodeCapacityController controller;

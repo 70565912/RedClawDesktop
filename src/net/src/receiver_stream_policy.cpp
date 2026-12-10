@@ -652,6 +652,14 @@ AdaptiveStreamTargetDecision resolve_adaptive_stream_targets(
     return result;
 }
 
+bool static_still_refresh_due(const StaticStillRefreshInput& input) noexcept {
+    return input.source_static
+        && input.path_clear
+        && input.still_bitrate_kbps > 0
+        && input.held_bitrate_kbps < input.still_bitrate_kbps
+        && input.source_revision != input.requested_revision;
+}
+
 std::uint32_t saturating_reduce_stream_target_fps(
     std::uint32_t current_fps,
     std::uint32_t decrement) {

@@ -2,6 +2,12 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-10 — Static picture keeps nominal quality without restoring 30 FPS
+
+A settled desktop replaces a soft held picture with one nominal-bitrate IDR and leaves the reduced submission cadence in place.
+
+[记录](docs/progress/2026-12-10--static-still-quality-without-cadence-restore.md)
+
 ## 2026-12-10 — Continue on the cloud-agent branch
 
 Local work now follows `cursor/cloud-agent-1796806557052-06f09` at `8991d47`, which contains the peer frame-rate WIP and the 30-second GOP change. Desktop finds RedClawP2P 0.3.0 installed from `F:\RedClawP2P`.

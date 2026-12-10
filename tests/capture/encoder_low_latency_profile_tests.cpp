@@ -150,6 +150,9 @@ bool test_desktop_codec_budget_is_independent_of_submission_cadence() {
                 && desktop.max_bitrate_kbps == kbps + kbps / 5,
                 "resize/reconnect at low cadence must retain the nominal quality budget; actual="
                     + std::to_string(desktop.target_bitrate_kbps) + " expected=" + std::to_string(kbps))
+            || !expect_true(redclaw::capture::desktop_still_bitrate_kbps(
+                    width, height, request.preferred_codec) == kbps,
+                "a held desktop picture keeps the nominal bitrate at any submission cadence")
             || !expect_true(desktop.width == request.width && desktop.height == request.height,
                 "desktop policy must preserve pixel geometry")) {
             return false;

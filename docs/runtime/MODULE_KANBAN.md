@@ -99,7 +99,9 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 
 ## M06 Session
 
-Updated: 2026-12-08
+Updated: 2026-12-10
+
+A settled desktop keeps the reduced submission cadence and replaces a soft held picture with one nominal-bitrate IDR when the path is clear. See [static still quality](../progress/2026-12-10--static-still-quality-without-cadence-restore.md).
 
 The independent SDK passed its two-site installed-C echo gate. Both desktop roles now use the installed SDK. Mixed-version desktop pairs passed local authentication and frame transfer. Cross-site desktop acceptance is tracked in PROGRESS.md. See [progress](../progress/2026-12-03--independent-p2p-sdk.md#2026-12-03--independent-p2p-sdk).
 

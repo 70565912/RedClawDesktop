@@ -328,10 +328,13 @@ struct DesktopMediaSendPacer::Impl {
                 probe_generation = recovery_probe.generation;
             }
         }
+        const bool still_reference = frame.keyframe_refresh_generation != 0;
         const auto frame_budget = resolve_media_pacer_frame_budget(
             plan.wire_bytes,
             pacing_bitrate_kbps,
-            rtt_ms, frame.recovery_frame);
+            rtt_ms,
+            frame.recovery_frame,
+            still_reference);
         if (tracing) {
             trace.wire_bytes = plan.wire_bytes;
             trace.fragment_count = plan.fragment_count;
@@ -365,8 +368,11 @@ struct DesktopMediaSendPacer::Impl {
             require_keyframe(frame, "pacer_frame_budget_infeasible", frame_generation, false);
             return;
         }
-        const auto maximum_ms = frame.recovery_frame
-            ? kMediaPacerRecoveryFrameDeadlineMs : kMediaPacerMaximumFrameDeadlineMs;
+        const auto maximum_ms = still_reference
+            ? kMediaPacerStillFrameDeadlineMs
+            : (frame.recovery_frame
+                ? kMediaPacerRecoveryFrameDeadlineMs
+                : kMediaPacerMaximumFrameDeadlineMs);
         const auto hard_deadline_us = started_us + maximum_ms * 1000ULL;
         std::uint64_t deadline_ms = std::min<std::uint64_t>(maximum_ms, frame_budget.deadline_ms
             + (initial_in_flight_bytes > 0 ? resolve_transport_in_flight_expiry_us(rtt_ms) / 1000ULL : 0));
@@ -408,7 +414,7 @@ struct DesktopMediaSendPacer::Impl {
                         rtt_ms = telemetry.smoothed_rtt_ms;
                         const auto remaining = resolve_media_pacer_frame_budget(
                             plan.wire_bytes - sent_wire_bytes, pacing_bitrate_kbps, rtt_ms,
-                            frame.recovery_frame);
+                            frame.recovery_frame, still_reference);
                         const auto token_delay = budget.delay_until_available_us(plan.wire_bytes - sent_wire_bytes, now_us);
                         const auto in_flight_delay = telemetry.in_flight_bytes + wire_bytes > telemetry.in_flight_limit_bytes
                             ? resolve_transport_in_flight_expiry_us(rtt_ms) : 0ULL;

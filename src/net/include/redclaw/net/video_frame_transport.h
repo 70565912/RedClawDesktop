@@ -814,6 +814,8 @@ struct MediaPacerTelemetry {
 
 inline constexpr std::uint64_t kMediaPacerMaximumFrameDeadlineMs = 5000;
 inline constexpr std::uint64_t kMediaPacerRecoveryFrameDeadlineMs = 10000;
+// One settled-desktop IDR may cross a slow path. Later frames keep the shorter deadlines.
+inline constexpr std::uint64_t kMediaPacerStillFrameDeadlineMs = 30000;
 inline constexpr std::uint64_t kEncodedVideoReassemblyTimeoutMs =
     kMediaPacerMaximumFrameDeadlineMs + 500;
 inline constexpr std::uint64_t kEncodedKeyframeReassemblyTimeoutMs =
@@ -841,7 +843,21 @@ struct MediaPacerFrameBudget {
     std::size_t wire_bytes,
     std::uint32_t pacing_bitrate_kbps,
     std::uint32_t smoothed_rtt_ms,
-    bool recovery_frame = false);
+    bool recovery_frame = false,
+    bool still_reference = false);
+
+// A settled desktop may replace a soft held picture with one nominal-bitrate
+// IDR. The check does not change the submission cadence.
+struct StaticStillRefreshInput {
+    bool source_static = false;
+    bool path_clear = false;
+    std::uint32_t held_bitrate_kbps = 0;
+    std::uint32_t still_bitrate_kbps = 0;
+    std::uint64_t source_revision = 0;
+    std::uint64_t requested_revision = 0;
+};
+
+[[nodiscard]] bool static_still_refresh_due(const StaticStillRefreshInput& input) noexcept;
 
 constexpr std::size_t kMaxNavigationThumbnailJpegBytes = 512U * 1024U;
 

@@ -1365,6 +1365,23 @@ bool build_desktop_encoder_profile(
     return build_low_latency_encoder_profile(desktop_request, profile, error_detail);
 }
 
+std::uint32_t desktop_still_bitrate_kbps(
+    std::uint32_t width,
+    std::uint32_t height,
+    EncoderCodec codec) {
+    EncoderProfileRequest request;
+    request.width = width;
+    request.height = height;
+    request.fps = 30;
+    request.workload = EncoderWorkload::kInteractiveDesktop;
+    request.preferred_codec = codec;
+    EncoderConfigProfile profile;
+    if (!build_desktop_encoder_profile(request, &profile, nullptr)) {
+        return 0;
+    }
+    return profile.target_bitrate_kbps;
+}
+
 bool resolve_viewport_encode_dimensions(
     std::uint32_t source_width,
     std::uint32_t source_height,

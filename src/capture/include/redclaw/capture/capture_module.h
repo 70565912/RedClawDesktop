@@ -327,6 +327,13 @@ bool build_desktop_encoder_profile(
 	EncoderConfigProfile* profile,
 	std::string* error_detail = nullptr);
 
+// Bitrate for one held desktop picture. This is the nominal interactive budget
+// at the profile clock, independent of a reduced submission cadence.
+[[nodiscard]] std::uint32_t desktop_still_bitrate_kbps(
+	std::uint32_t width,
+	std::uint32_t height,
+	EncoderCodec codec = EncoderCodec::kH264);
+
 [[nodiscard]] std::uint32_t resolve_interactive_desktop_bitrate_floor_kbps(
 	std::uint32_t width,
 	std::uint32_t height,

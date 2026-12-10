@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-10 — Static still quality without a cadence restore (M06-T01)
+
+A settled desktop now requests one IDR at the nominal interactive bitrate when the held picture is below that budget and the path is clear. The submission target is left at the reduced cadence. That single frame may pace for up to 30 seconds; live frames keep their existing deadlines. See [progress](../progress/2026-12-10--static-still-quality-without-cadence-restore.md).
+
 ## 2026-12-10 — Continue from the cloud-agent branch
 
 Local development moved to `cursor/cloud-agent-1796806557052-06f09` at `8991d47`. The local `merge/peer-frame-rate-wip` branch was removed. `peer-frame-rate-wip` was not pushed or recreated. [Record](../progress/2026-12-10--continue-on-the-cloud-agent-branch.md).
