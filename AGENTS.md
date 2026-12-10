@@ -8,9 +8,9 @@
 - [PROGRESS.md](PROGRESS.md) — 当前进度与下一步
 - [DECISIONS.md](DECISIONS.md) — 已做决定
 
-没读完这三份，不得改代码，也不得改流程。事实变了就回写这三份。不要另写平行的状态文档。`README.md` 仍是唯一入门入口。下文是既有工程约束；与这三份冲突时，以这三份为准。下文工程约束对所有阅读者生效。协作方式不写在本文件：Codex 与 Cursor 只读 `AGENTS.codex.md`；Grok Bot 只读 `AGENTS.grok.md`。只读与你对应的那一份。
+没读完这三份，不得改代码，也不得改流程。事实变了就回写这三份。`PROGRESS.md` 只保留日期和摘要，正文在它链接的 `docs/progress/` 记录里。不要另写平行的状态文档。`README.md` 仍是唯一入门入口。下文是既有工程约束；与这三份冲突时，以这三份为准。下文工程约束对所有阅读者生效。
 
-1. **单一主力。** 同一时间只有一个主力；谁来当，见与你对应的那份协作文件。
+1. **单一主力。** 同一时间只有一个主力，就是当前被指定完成本次任务的会话。该会话自己读三份事实文件、自己修改、自己验收、自己回写。不要把任务转交给其他助手名字，也不要等待另一个 Agent 接手。
 2. **评审按需。** 需要评审时交给独立的只读子任务。评审子任务只找问题、不修改代码，依据 diff、上述三份文件和验收标准评审。主导开发的会话核实评审意见。
 3. **三份根文件是事实来源。** 更新 `SPEC.md`、`PROGRESS.md`、`DECISIONS.md`。不要另起状态文档。
 4. **验收尽量可脚本化、可复现。** 能写成命令或测试的就写成。没跑过的检查不算通过。
@@ -95,11 +95,13 @@ RedClawDesktop 是面向开发者远程接入自己开发机的 Windows-first �
 4. 工作选择以这三份文件为准。`PROJECT_STATE.md` 里的优先队列只在与它们不冲突时使用。只有当用户明确给出 `module: Mxx`，才按模块任务选择。
 5. 不要回滚用户已有改动。开始编辑前检查工作区状态，编辑范围必须和任务相关。
 
-## Remote Agent Result Contract
+## 远程终端和远程 Agent
 
-涉及跨机器 Agent 协作，尤其涉及远端权限、进程、解压验包、部署或运行诊断时，必须先完整读取并使用 [remote-agent-result-contract](.agents/skills/remote-agent-result-contract/SKILL.md)。若技能未出现在选择器中，直接读取此仓库文件，不以未自动加载为由跳过。
+这是两条通道。远程终端不是远程 Agent，不要把远程 Agent 的回执约束套到远程终端上。
 
-控制端只约定目标、已授权范围和验收结果，不获取远端权限/进程等原始信息、不指定远端命令或接管执行。远端 Agent 自行选择方法，在本机判断权限、落实必要安全检查并执行，仅返回脱敏结果；缺少授权时在本机请求合法批准，不通过委托绕过限制。一个阶段受阻不得阻塞其他已授权且无依赖的阶段。
+**远程终端**是已经连上的桌面会话里的对端 PowerShell，界面标题是「对端 PowerShell」。它用来在对端直接执行操作。本机 Agent 通过当前用户的命名管道 `RedClawDesktop.WorkspaceControl.v1` 调用已连接 Controller 的 `terminal.exec` 等操作，由这条终端在对端执行。按当次用户授权直接给出要执行的操作。不要改写成只问结果、不指定方法，也不要套用下面的远程 Agent 回执。接口和示例见 [本地工作台调用](docs/architecture/workspace-control-v1.md)。
+
+**远程 Agent** 是对端机器上单独运行的 Agent。只有把任务交给那个 Agent 时，才读取并遵守 [remote-agent-result-contract](.agents/skills/remote-agent-result-contract/SKILL.md)。若技能未出现在选择器中，直接读取此仓库文件。控制端只约定目标、已授权范围和验收结果，不获取远端权限或进程等原始信息，不指定远端命令，也不接管执行。远端 Agent 自己选择方法，在本机判断权限并执行，只返回脱敏结果。缺少授权时在本机请求合法批准，不通过委托绕过限制。一个阶段受阻不得阻塞其他已授权且无依赖的阶段。远程终端处于连接状态，并不表示对端 Agent 正在执行这项任务。
 
 替换正在提供会话的 Host 时，先完成新程序构建，并准备好不依赖该会话、失败时能拉起替换前程序的恢复任务。确认对端已经重新发布会话后，才结束旧进程。远程终端和工作台通道随该 Host 一起消失；只重启 Controller 不会让 Host 上线。`connected=false` 且 `remote_revision=0`、`fetch_hits=0` 表示 Host 没有发布会话。详见技能中的「替换正在提供会话的 Host」。
 
@@ -125,6 +127,18 @@ RedClawDesktop 是面向开发者远程接入自己开发机的 Windows-first �
 - Scripts: PowerShell with PSScriptAnalyzer settings in `PSScriptAnalyzerSettings.psd1`.
 - Installer: WiX v4 scaffold under `installer/`.
 - Portable client: Android-first, recommended Flutter. mac/web mini access are planning-only unless explicitly re-scoped.
+
+## P2P SDK 路径
+
+两台开发机使用同一布局。SDK 源码仓库是 `F:\RedClawP2P`。桌面工程不把源码树当作 CMake 包，只消费从该仓库安装出来的前缀。
+
+- 安装前缀：`F:\RedClawP2P\out\install`。Debug 运行库在 `bin\Debug`，Release 运行库在 `bin`。
+- 未跟踪的 `CMakeUserPresets.json` 里，`RedClawP2P_DIR` 指向 `F:/RedClawP2P/out/install/lib/cmake/RedClawP2P`。
+- `REDCLAW_P2P_DOWNLOAD` 保持 `OFF`。版本锁仍是 [cmake/RedClawP2P.lock.cmake](cmake/RedClawP2P.lock.cmake) 里的 0.3.0。
+- vcpkg 使用 `E:\SDK\vcpkg`。
+- SDK 源码变化后，在 `F:\RedClawP2P` 把 Debug 和 Release 安装到同一个 `out\install`，再配置桌面工程。不要把 `RedClawDesktop\local` 下的旧 SDK 快照当作当前依赖。
+
+安装命令和本机预设见 [本机配置](docs/setup/local-machine-config.md)。
 
 ## Build and Test Guardrails
 

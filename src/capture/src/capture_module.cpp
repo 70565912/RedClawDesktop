@@ -1427,17 +1427,16 @@ bool detect_encoder_backend_capabilities(
 #endif
 
 #if defined(_WIN32) && REDCLAW_CAPTURE_HAS_LIBAVCODEC
-    HMODULE avcodec = LoadLibraryA("avcodec-61.dll");
-    if (avcodec == nullptr) {
-        avcodec = LoadLibraryA("avcodec-60.dll");
-    }
-    if (avcodec == nullptr) {
-        avcodec = LoadLibraryA("avcodec-59.dll");
-    }
-
-    if (avcodec != nullptr) {
+    // Use the avcodec already loaded with this process. Loading an older
+    // soname such as avcodec-60.dll binds it to the current libx265.dll and
+    // Windows shows a missing x265_api entry-point dialog.
+    HMODULE linked_avcodec = nullptr;
+    if (GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(reinterpret_cast<const void*>(&avcodec_version)),
+            &linked_avcodec)
+        && linked_avcodec != nullptr) {
         capabilities->ffmpeg_runtime_available = true;
-        FreeLibrary(avcodec);
     }
 #endif
 

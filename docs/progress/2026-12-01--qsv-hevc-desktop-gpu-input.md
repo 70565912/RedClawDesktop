@@ -1,0 +1,11 @@
+[返回进度索引](../../PROGRESS.md)
+
+## 2026-12-01 — QSV HEVC desktop GPU input
+
+
+The HD 530 probe previously rejected BGRA. The local candidate opens QSV HEVC with NV12 and can use the Intel device for the WGC frame pool on a hybrid laptop. The selected monitor stays on its original output. Windows Debug built; four focused CTest suites passed. Three final hardware runs encoded five GPU-only submissions from a retained 1680x1050 desktop texture, decoded the requested recovery frame and recorded zero main-frame CPU readbacks. An earlier test emitted a mutex warning at process exit; the three final iterations passed within one process that exited cleanly. The isolated DHT GUI pair negotiated HEVC and confirmed hevc_qsv with D3D11 video-processor input, zero GPU input fallbacks, and Controller playback. The serving H.264 Host stayed connected during testing. After deployment, the physical Controller reconnected and negotiated HEVC at the 80% budget. The Host confirmed QSV GPU input with zero input fallbacks, encoding failures and transmission failures at verification. Ryan confirmed the picture looked normal on the Controller. A matched-scene H.264 versus HEVC comparison was not recorded.
+
+The merge review added a planned capture restart when the encoder changes devices, restored Desktop Duplication as the first fallback after a preferred Intel WGC session fails, and made WGC shutdown drain in-flight frame callbacks. The revised Debug build passed all four focused suites, including regression cases for the restart and fallback. Three separate hardware test processes each encoded the retained desktop texture and exited cleanly. An isolated DHT GUI pair using the revised Host and the deployed Controller binary confirmed HEVC QSV GPU input, zero input fallbacks, and visible playback. The physical two-machine visual check above used the preceding build.
+
+During a Host-initiated encoder device change, source-activity messages omit the optional v1 capture status until the Controller acknowledges presentation. The Host fences input throughout the restart. A real capture failure or the existing five-second presentation deadline publishes unavailability and requires control to be re-armed. This preserves compatibility with Controllers that only anticipate display switches requested by the user.
+

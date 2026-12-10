@@ -43,6 +43,7 @@ For this operator and this agent:
 - [SPEC.md](SPEC.md), [PROGRESS.md](PROGRESS.md), and [DECISIONS.md](DECISIONS.md) are the charter and the dated snapshot. Chat history is not project state.
 - [PROJECT_STATE.md](docs/runtime/PROJECT_STATE.md) and [MODULE_KANBAN.md](docs/runtime/MODULE_KANBAN.md) stay the long-form stage log and the module task ledger. Cite them. Do not copy them into the root files. On the items covered in [PROGRESS.md](PROGRESS.md), the root files win until Ryan edits them.
 - Updated 2026-11-24 by Ryan: implementation may take place in the current working branch, including `main`. A separate branch and pull request are optional, and no separate per-push or merge approval from Ryan is required. Publication to `main` remains gated by D11 and authorized task scope; destructive Git operations and platform permissions remain unchanged.
+- Updated 2026-12-10 by Ryan: [PROGRESS.md](PROGRESS.md) keeps the date and a short summary. The entry body lives in the linked file under [docs/progress](docs/progress/). The index remains the dated status snapshot.
 - Acceptance that can be scripted should be scripted. Existing gates are [test-matrix.md](docs/testing/test-matrix.md), the P0 runbook, and `scripts/security/check_debug_credentials.py`. An unrun manual case is not a pass.
 - Reviewers are invited when needed. They are not assumed to share a previous development session. A review should be possible from the diff, these three files, and the docs they link.
 
@@ -96,6 +97,7 @@ Every reader:
 - Only one lead at a time.
 - Updated 2026-11-17 at Ryan's request: milestone, pull-request and post-acceptance reviews go to an independent read-only subtask. The reviewer only finds issues and must not change code. The lead supplies the diff, the three root fact files and acceptance criteria, verifies the findings, and retains ownership of development and scriptable acceptance.
 - Updated 2026-11-26 by Ryan: those reviews are not required to use Codex CLI or to reach OpenAI/ChatGPT. This confirms the 2026-11-17 change. The earlier working convention that independent reviews must go to Codex CLI remains withdrawn.
+- Updated 2026-12-10 by Ryan: `AGENTS.codex.md` and `AGENTS.grok.md` are removed. Every reader follows root [AGENTS.md](AGENTS.md). The current lead is the session assigned to the task. On-demand read-only review subtasks are unchanged.
 
 ## D9 — Show connection status and write runtime logs to files
 
@@ -223,6 +225,12 @@ policy and generation-bound senders. The Host and Controller use the same
 adapter. Upgrades deploy the executable with its matching SDK runtime directory
 and restart the relevant processes. Isolated acceptance instances can run
 alongside the live pair when signaling topics, local ports and control pipes differ.
+
+Updated 2026-12-10 by Ryan: local development tracks the SDK source at
+`F:\RedClawP2P`. Desktop finds the package installed from that tree into
+`F:\RedClawP2P\out\install`. A frozen copy under `RedClawDesktop\local` is not
+the current dependency. The path layout is recorded in
+[AGENTS.md](AGENTS.md) and [local machine configuration](docs/setup/local-machine-config.md).
 
 ## Not decided in this file
 

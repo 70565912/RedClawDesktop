@@ -1,0 +1,19 @@
+[返回进度索引](../../PROGRESS.md)
+
+## 2026-12-03 — Independent P2P SDK
+
+
+The Desktop baseline at `73385caf` passed the three connection authentication and ICE mapping suites. The existing Controller received 366 frames from the designated remote Host and presented 73, with zero reported decode or presentation failures. A separate local hidden-window run captured 1,485 frames and received 541, but its two GUI playback checks failed.
+
+RedClawP2P now builds and installs independently. A separate C-only consumer linked the installation, exchanged binary messages over an authenticated direct connection and rejected an incorrect password. These SDK tests ran on one machine. Version 0.1.1 also passed the installed-DLL Python ABI lifetime check.
+
+Across sites, the Host Agent verified 0.1.0 and compiled the C server. The first startup reported `RCP2P_INTERNAL`. With an explicitly selected IPv4 interface and an isolated directory the server reached READY, but the overlapping client timed out at 180 seconds and the server reported a failed echo. The 0.1.1 client reached UDP listener readiness and confirmed its DHT publication (progress 0x03). It observed no remote snapshot. The remote Agent verified the 0.1.1 archive but reported that its current execution environment restricts public DHT access and stopped before starting the server on the final attempt. No SDK WAN route or echo was verified.
+
+The operator subsequently authorized the native Host terminal to run the standalone C server. The 0.1.1 server reached UDP readiness but did not observe the client's request. SDK 0.1.2 restored the Desktop standby offer and compact initial candidate publication. With automatic binding on the Host and the working Desktop IPv4 interface on the Controller, both installed C peers applied the remote SDP and ICE candidates, then closed before opening the data channel. Local mixed 0.1.1/0.1.2 consumers exchanged binary messages in both version directions. One same-version local attempt failed and its clean retry succeeded.
+
+SDK **0.1.3 passed the two-site installed-C gate**. It restores the Desktop three-server STUN preset and 120-second initial ICE check window. The remote C server and local C client both reported a direct selected path, progress `0x1ff`, exact binary echo with application ACK, and exit code zero. The client finished in 40 seconds. The runs changed the STUN preset, ICE window and application deadline together, so they do not isolate the effect of each change. No TURN or UPnP option was enabled for this run. The SDK repository holds both endpoint receipts in `tests/baselines/sdk-013-wan-native-terminal-20261203.json`.
+
+The Desktop build now has an opt-in installed-SDK credential compatibility target. A Debug Desktop process linked to the Release SDK failed with Windows heap corruption; nine same-named dependencies in the Debug test directory differed from their Release counterparts. The 0.1.3 development ZIP separates Debug runtime dependencies under `bin/Debug` and Release under `bin`. A fresh extraction passed the Desktop credential integration target in both Debug and Release. It verified that an SDK-generated verifier authenticates the Desktop wire exchange and that the SDK listener accepts a Desktop verifier and rejects malformed input. The packaged Release SDK DLL matches the one used for WAN acceptance.
+
+Configure with `-DREDCLAW_TEST_INSTALLED_P2P_SDK=ON` and point `RedClawP2P_DIR` at the development package's `lib/cmake/RedClawP2P` directory. Build and run `redclaw_installed_p2p_integration_tests` in the intended configuration. The production Host/Controller still use the existing transport. Desktop channel registration, media policy, reconnect and supported mixed-version GUI sessions remain production migration work. The SDK currently supports one peer and one reliable binary application channel per endpoint.
+

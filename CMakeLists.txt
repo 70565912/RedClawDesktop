@@ -36,6 +36,9 @@ if(MSVC)
   # Avoid shared compile-time PDB writes in Ninja/MSVC builds; this prevents
   # mspdbsrv/PDB handle stalls from wedging focused target builds.
   set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "$<$<CONFIG:Debug,RelWithDebInfo>:Embedded>")
+  # Compile translation units inside one vcxproj together. cmake --build
+  # --parallel still schedules separate projects. /FS keeps a shared PDB writable.
+  add_compile_options(/MP /FS)
 endif()
 
 include(CTest)
