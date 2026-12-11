@@ -125,12 +125,23 @@ enum class EncoderExecutionFailureCategory {
 	kEncodeFailed,
 	kOutputResourceLimit,
 	kForcedIdrUnavailable,
+    kSubmissionTrackingLimit,
 };
 
 [[nodiscard]] constexpr bool encoder_execution_requires_restart(
-	EncoderExecutionFailureCategory failure, bool running) noexcept {
-	return !running || failure == EncoderExecutionFailureCategory::kEncoderInitFailed
-		|| failure == EncoderExecutionFailureCategory::kForcedIdrUnavailable;
+    EncoderExecutionFailureCategory failure,
+    bool running) noexcept {
+    return !running || failure == EncoderExecutionFailureCategory::kEncoderInitFailed
+        || failure == EncoderExecutionFailureCategory::kForcedIdrUnavailable
+        || failure == EncoderExecutionFailureCategory::kSubmissionTrackingLimit;
+}
+
+// A full submission ledger requires a fresh context with the same codec.
+[[nodiscard]] constexpr bool encoder_execution_requires_codec_fallback(
+    EncoderExecutionFailureCategory failure,
+    bool running) noexcept {
+    return failure != EncoderExecutionFailureCategory::kSubmissionTrackingLimit
+        && encoder_execution_requires_restart(failure, running);
 }
 
 enum class EncoderRateControlUpdateStatus {
@@ -211,6 +222,30 @@ enum class CapturedFrameNativeHandleType {
 	kD3D11Texture2D,
 };
 
+enum class EncoderRefreshReason : std::uint8_t {
+    kNone = 0,
+    kRecovery = 1,
+    kQualityStill = 2,
+};
+
+struct EncoderRefreshTicket {
+    std::uint64_t generation = 0;
+    EncoderRefreshReason reason = EncoderRefreshReason::kNone;
+};
+
+// Local metadata for the input that produced a packet. An encode call can
+// return a packet from an earlier input. No texture or buffer is retained here.
+struct EncoderFrameSubmission {
+    EncoderRefreshTicket refresh;
+    std::uint64_t capture_sequence = 0;
+    std::uint64_t capture_generation = 0;
+    std::uint64_t geometry_revision = 0;
+    CaptureRegion source_region{};
+    std::uint64_t rate_revision = 0;
+    std::uint32_t target_fps = 0;
+    std::uint32_t target_bitrate_kbps = 0;
+};
+
 struct EncodedFramePacket {
 	EncoderCodec codec = EncoderCodec::kH264;
 	bool keyframe = false;
@@ -218,6 +253,10 @@ struct EncodedFramePacket {
 	std::vector<std::uint8_t> payload;
 	// Local sender reservation, zero for callers without a bounded output pool.
 	std::size_t payload_limit_bytes = 0;
+    EncoderFrameSubmission submission{};
+    // For an unassociated packet, the latest recovery input still awaiting
+    // output for this capture and geometry. Zero means none is known.
+    std::uint64_t pending_recovery_generation = 0;
 };
 
 // Cumulative CPU wall time, not GPU execution time. Local diagnostic schema v1.
@@ -265,6 +304,9 @@ struct EncoderExecutionDiagnostics {
 	bool rate_control_hot_update_supported = false;
 	std::uint32_t active_target_bitrate_kbps = 0;
 	std::uint32_t active_max_bitrate_kbps = 0;
+	// True only when this packet was encoded with the one-second still budget.
+	// A live rate-field write that the backend ignores does not set it.
+	bool still_budget_applied = false;
 	std::uint32_t dropped_frame_count = 0;
 	std::uint32_t backpressure_event_count = 0;
 	std::uint64_t total_input_prepare_us = 0;
@@ -296,9 +338,14 @@ public:
 		const CapturedFrame& frame,
 		std::uint64_t timestamp_ms,
 		EncodedFramePacket* packet,
-		std::string* error_detail = nullptr);
+		std::string* error_detail = nullptr,
+        const EncoderFrameSubmission& submission = {});
 
 	void request_keyframe();
+
+	// The next forced IDR is a settled-desktop reference. Its bit budget is one
+	// nominal second, then the live rate is restored for later frames.
+	void request_still_reference();
 
 	EncoderRateControlUpdateStatus update_rate_control(
 		std::uint32_t target_bitrate_kbps,
@@ -333,6 +380,278 @@ bool build_desktop_encoder_profile(
 	std::uint32_t width,
 	std::uint32_t height,
 	EncoderCodec codec = EncoderCodec::kH264);
+
+// One settled-desktop IDR has to carry the whole picture. The encoder clock
+// stays at the nominal cadence, so a normal frame only receives one slice of
+// that per-second budget. QuickSync applies the nominal bitrate to a one-frame
+// clock. Other encoders keep the clock and raise the one-frame target so the
+// same number of bits lands in the IDR. The buffer is at least one nominal
+// second, which bounds that frame.
+struct StillReferenceEncodeBudget {
+	std::int64_t bit_rate = 0;
+	std::int64_t max_rate = 0;
+	int buffer_size = 0;
+	int framerate_num = 0;
+	int framerate_den = 1;
+	bool single_frame_clock = false;
+};
+
+[[nodiscard]] StillReferenceEncodeBudget make_still_reference_encode_budget(
+	std::int64_t bit_rate,
+	std::int64_t max_rate,
+	int buffer_size,
+	int framerate_num,
+	int framerate_den,
+	std::uint32_t configured_fps,
+	bool quicksync);
+
+// Fields copied out of an encoder context so a one-frame override can be undone
+// while that context is still alive.
+struct EncoderRateFields {
+	std::int64_t bit_rate = 0;
+	std::int64_t max_rate = 0;
+	int buffer_size = 0;
+	int framerate_num = 0;
+	int framerate_den = 1;
+};
+
+struct EncoderRateOverride {
+	EncoderRateFields saved{};
+	bool active = false;
+};
+
+// Writes the saved fields back into the live context, then clears the override.
+// A second call does not write. Callers free the context only after this returns.
+void release_encoder_rate_override(
+	EncoderRateOverride* rate_override,
+	EncoderRateFields* live_fields);
+
+// A settled refresh is either a recovery IDR, one still-budget IDR, or an
+// optional quality repeat that can wait. Recovery is never turned into a P frame.
+enum class SettledRefreshAction {
+	kForceRecoveryKeyframe,
+	kEncodeStillReference,
+	// Optional quality on a backend whose one-frame clock is not verified.
+	// The packet is a normal IDR, and a later recovery frame may displace it.
+	kEncodeOptionalQualityIdr,
+	kSkipOptionalQuality,
+};
+
+struct SettledRefreshRequest {
+	bool pacer_keyframe_required = false;
+	bool settled = false;
+	bool optional_quality = false;
+	bool sharp_still_accepted_recently = false;
+	// Extra one-second budget is off until that encoder path is verified.
+	// Recovery and the first settled reference stay normal IDRs either way.
+	bool still_budget_enabled = false;
+};
+
+// What to do with a QuickSync one-frame clock that has not returned its packet.
+// One flush is the bound. After that, or when a recovery IDR is waiting, the
+// temporary clock is abandoned and the nominal encoder is restored.
+enum class StillClockPoll {
+	kPacketReady,
+	kNeedInput,
+	kFailed,
+};
+
+enum class StillClockStep {
+	kReturnPacketThenRestoreNominal,
+	kFlushOnce,
+	kAbandonAndRestoreNominal,
+};
+
+[[nodiscard]] StillClockStep next_still_clock_step(
+	StillClockPoll poll,
+	int flushes_already,
+	bool recovery_requested);
+
+[[nodiscard]] SettledRefreshAction resolve_settled_refresh_action(
+	const SettledRefreshRequest& request);
+
+inline constexpr std::uint64_t kEncoderRefreshGenerationMask = 0x00ffffffffffffffULL;
+
+[[nodiscard]] inline std::uint64_t pack_encoder_refresh_ticket(EncoderRefreshTicket ticket) noexcept {
+	return (ticket.generation & kEncoderRefreshGenerationMask)
+		| (static_cast<std::uint64_t>(ticket.reason) << 56);
+}
+
+[[nodiscard]] inline EncoderRefreshTicket unpack_encoder_refresh_ticket(std::uint64_t packed) noexcept {
+	return EncoderRefreshTicket{
+		packed & kEncoderRefreshGenerationMask,
+		static_cast<EncoderRefreshReason>((packed >> 56) & 0xff),
+	};
+}
+
+// Reuse a recovery ticket for an unidentified output only when the encoder
+// still holds that exact submission for the current picture.
+[[nodiscard]] inline EncoderRefreshTicket publish_encoder_refresh_ticket(
+    EncoderRefreshTicket current,
+    std::uint64_t completed_generation,
+    EncoderRefreshReason requested,
+    std::uint64_t pending_recovery_generation = 0) noexcept {
+    if (current.reason == EncoderRefreshReason::kRecovery
+        && current.generation > completed_generation
+        && (requested == EncoderRefreshReason::kQualityStill
+            || (requested == EncoderRefreshReason::kRecovery
+                && current.generation == pending_recovery_generation))) {
+        return current;
+    }
+    return {current.generation + 1, requested};
+}
+
+[[nodiscard]] inline bool frame_uses_still_send_deadline(bool quality_still_refresh) noexcept {
+	return quality_still_refresh;
+}
+
+// The submit tag follows this encode, not a ticket that may still say quality
+// after the pacer has already forced a recovery IDR.
+[[nodiscard]] inline bool refresh_submission_is_optional_quality(
+	SettledRefreshAction action) noexcept {
+	return action == SettledRefreshAction::kEncodeStillReference
+		|| action == SettledRefreshAction::kEncodeOptionalQualityIdr;
+}
+
+[[nodiscard]] inline bool recovery_needs_encode_capacity(
+	bool pacer_keyframe_required,
+	EncoderRefreshTicket ticket,
+	std::uint64_t completed_generation) noexcept {
+	return pacer_keyframe_required
+		|| (ticket.reason == EncoderRefreshReason::kRecovery
+			&& ticket.generation > completed_generation);
+}
+
+[[nodiscard]] inline bool optional_quality_refresh_changes_source_state(
+	bool refresh_due,
+	bool hold_active) noexcept {
+	return refresh_due && !hold_active;
+}
+
+// Zero means nothing is pending. Callers schedule from this value, not from a
+// second copy of the generation that an older publisher could write backwards.
+[[nodiscard]] inline std::uint64_t scheduled_refresh_generation(
+	EncoderRefreshTicket ticket,
+	std::uint64_t completed_generation) noexcept {
+	if (ticket.reason == EncoderRefreshReason::kNone || ticket.generation <= completed_generation) {
+		return 0;
+	}
+	return ticket.generation;
+}
+
+// The presented keyframe has to be the candidate itself, in the same playback
+// session and capture generation. A later keyframe does not confirm it.
+[[nodiscard]] inline bool quality_candidate_was_presented(
+	std::uint64_t candidate_frame_id,
+	std::uint64_t presented_keyframe_id,
+	std::uint64_t candidate_playback_session,
+	std::uint64_t feedback_playback_session,
+	std::uint64_t candidate_playback_revision,
+	std::uint64_t feedback_playback_revision,
+	std::uint64_t candidate_capture_generation,
+	std::uint64_t feedback_capture_generation) noexcept {
+	return candidate_frame_id != 0
+		&& candidate_capture_generation != 0
+		&& presented_keyframe_id == candidate_frame_id
+		&& feedback_playback_session == candidate_playback_session
+		&& feedback_playback_revision == candidate_playback_revision
+		&& feedback_capture_generation == candidate_capture_generation;
+}
+
+// One record. Callers copy it under the same lock they use to replace it.
+struct QualityCandidateRecord {
+	std::uint64_t frame_id = 0;
+	std::uint64_t playback_session = 0;
+	std::uint64_t playback_revision = 0;
+	std::uint64_t capture_generation = 0;
+	std::uint32_t bitrate_kbps = 0;
+    std::uint64_t geometry_revision = 0;
+};
+
+enum class QualityCandidateUpdate {
+	kNone,
+	kConfirm,
+	kInvalidate,
+};
+
+struct QualityCandidateDecision {
+	QualityCandidateUpdate update = QualityCandidateUpdate::kNone;
+	std::uint32_t held_bitrate_kbps = 0;
+};
+
+// Confirmation uses the generation stored with this frame and the Host's
+// current capture generation. A feedback field from another notice cannot
+// confirm a picture the Host has already left.
+[[nodiscard]] inline QualityCandidateDecision decide_quality_candidate(
+	const QualityCandidateRecord& candidate,
+	std::uint64_t presented_keyframe_id,
+	std::uint64_t feedback_playback_session,
+	std::uint64_t feedback_playback_revision,
+	std::uint32_t playback_feedback_version,
+	std::uint64_t host_capture_generation) noexcept {
+	QualityCandidateDecision decision;
+	if (candidate.frame_id == 0) {
+		return decision;
+	}
+    const bool playback_changed = playback_feedback_version == 1
+        && (feedback_playback_session != candidate.playback_session
+            || feedback_playback_revision != candidate.playback_revision);
+	const bool capture_changed = host_capture_generation != 0
+		&& host_capture_generation != candidate.capture_generation;
+	if (playback_changed || capture_changed) {
+		decision.update = QualityCandidateUpdate::kInvalidate;
+		return decision;
+	}
+	if (playback_feedback_version == 1
+		&& host_capture_generation != 0
+		&& quality_candidate_was_presented(
+			candidate.frame_id,
+			presented_keyframe_id,
+			candidate.playback_session,
+			feedback_playback_session,
+			candidate.playback_revision,
+			feedback_playback_revision,
+			candidate.capture_generation,
+			host_capture_generation)) {
+		decision.update = QualityCandidateUpdate::kConfirm;
+		decision.held_bitrate_kbps = candidate.bitrate_kbps;
+	}
+	return decision;
+}
+
+[[nodiscard]] inline bool quality_candidate_snapshot_unchanged(
+	const QualityCandidateRecord& observed,
+	const QualityCandidateRecord& current) noexcept {
+	return observed.frame_id == current.frame_id
+		&& observed.playback_session == current.playback_session
+		&& observed.playback_revision == current.playback_revision
+		&& observed.capture_generation == current.capture_generation
+        && observed.geometry_revision == current.geometry_revision
+		&& observed.bitrate_kbps == current.bitrate_kbps;
+}
+
+inline void invalidate_quality_candidate_if_current(
+    const QualityCandidateRecord& observed,
+    QualityCandidateRecord& current) noexcept {
+    if (quality_candidate_snapshot_unchanged(observed, current)) {
+        current = {};
+    }
+}
+
+[[nodiscard]] bool sharp_still_hold_is_active(
+	std::uint64_t accepted_ms,
+	std::uint64_t now_ms,
+	std::uint64_t hold_ms);
+
+// A payload the sender refuses must be followed by an IDR. A rejected still
+// keeps its one-second budget so the retry is not a normal soft keyframe.
+struct RejectedPayloadRearm {
+	bool force_keyframe = false;
+	bool still_reference = false;
+};
+
+[[nodiscard]] RejectedPayloadRearm rearm_after_rejected_payload(
+	bool submitted_still_reference);
 
 [[nodiscard]] std::uint32_t resolve_interactive_desktop_bitrate_floor_kbps(
 	std::uint32_t width,

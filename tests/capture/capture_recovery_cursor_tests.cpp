@@ -12,6 +12,23 @@
 #endif
 using namespace redclaw::capture;
 
+TEST(CaptureStreamGate, RegionChangeRejectsLatePictureConfirmationWithinSameCaptureGeneration) {
+    CaptureStreamGate gate;
+    gate.update(CaptureAvailability::kRunning, 4);
+    const auto old_picture = gate.snapshot();
+    gate.begin_geometry_change(CaptureGeometryChange::kRegion, 100);
+    const auto current_picture = gate.snapshot();
+    ASSERT_EQ(current_picture.generation, old_picture.generation);
+    EXPECT_FALSE(gate.accepts(old_picture.generation, old_picture.input_reset_revision));
+    bool committed = false;
+    EXPECT_FALSE(gate.with_picture(old_picture.generation, old_picture.input_reset_revision,
+        [&] { committed = true; }));
+    EXPECT_FALSE(committed);
+    EXPECT_TRUE(gate.with_picture(current_picture.generation, current_picture.input_reset_revision,
+        [&] { committed = true; }));
+    EXPECT_TRUE(committed);
+}
+
 TEST(CaptureRegionSelection, FullDesktopUsesActualFrameAcrossInitialSizeAndRecovery) {
     CaptureRegionSelection selection;
     // Catalog dimensions may precede a display mode/DPI change or first frame.

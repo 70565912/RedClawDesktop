@@ -56,6 +56,8 @@ struct DesktopMediaSendPacer::Impl {
     MediaPacerInFlightRefreshCallback in_flight_refresh_callback;
     bool recovery_notified = false;
     bool active_recovery_frame = false;
+    bool active_optional_quality_frame = false;
+    bool cancel_active_optional_quality = false;
     std::uint64_t acknowledged_packets = 0;
     MediaRecoveryProbe recovery_probe;
     MediaPacingBudget budget;
@@ -161,6 +163,42 @@ struct DesktopMediaSendPacer::Impl {
         for (auto& frame : pending) recycle(std::move(frame.payload));
         pending.clear();
         refresh_queue();
+    }
+    // Caller holds mutex. Optional quality frames, including a normal IDR that
+    // only fell back from a quality ticket, yield to recovery. Non-keyframes
+    // that follow one of those frames go with it.
+    std::vector<MediaPacerFrameEvent> take_optional_quality_pending_locked(
+        bool drop_dependents = false) {
+        std::vector<MediaPacerFrameEvent> dropped;
+        for (auto queued = pending.begin(); queued != pending.end();) {
+            const bool optional = queued->optional_quality_refresh;
+            const bool dependent = drop_dependents && !queued->keyframe;
+            if (!optional && !dependent) {
+                if (queued->keyframe) {
+                    drop_dependents = false;
+                }
+                ++queued;
+                continue;
+            }
+            if (optional && queued->keyframe) {
+                drop_dependents = true;
+            }
+            MediaPacerFrameEvent event;
+            event.type = MediaPacerFrameEventType::kDropped;
+            event.frame_id = queued->frame_id;
+            event.rate_revision = queued->rate_revision;
+            event.target_fps = queued->target_fps;
+            event.target_bitrate_kbps = queued->target_bitrate_kbps;
+            event.keyframe_refresh_generation = queued->keyframe_refresh_generation;
+            event.keyframe = queued->keyframe;
+            event.reason = "optional_quality_yielded_to_recovery";
+            dropped.push_back(std::move(event));
+            recycle(std::move(queued->payload));
+            queued = pending.erase(queued);
+            ++telemetry.dependency_pending_drops;
+        }
+        refresh_queue();
+        return dropped;
     }
     MediaAdmissionResult admission_locked(std::uint64_t now_ms) const {
         MediaAdmissionResult result;
@@ -328,7 +366,7 @@ struct DesktopMediaSendPacer::Impl {
                 probe_generation = recovery_probe.generation;
             }
         }
-        const bool still_reference = frame.keyframe_refresh_generation != 0;
+        const bool still_reference = frame.quality_still_refresh;
         const auto frame_budget = resolve_media_pacer_frame_budget(
             plan.wire_bytes,
             pacing_bitrate_kbps,
@@ -405,8 +443,30 @@ struct DesktopMediaSendPacer::Impl {
             while (true) {
                 std::uint64_t now_us = steady_now_us();
                 {
-                    std::lock_guard lock(mutex);
+                    std::unique_lock lock(mutex);
                     if (!running || generation != frame_generation) return;
+                    if (cancel_active_optional_quality) {
+                        ++telemetry.dependency_pending_drops;
+                        next_frame_us = 0;
+                        frame_cadence_remainder = 0;
+                        lock.unlock();
+                        trace.outcome = 2;
+                        publish_event({
+                            .type = MediaPacerFrameEventType::kDropped,
+                            .frame_id = frame.frame_id,
+                            .rate_revision = frame.rate_revision,
+                            .target_fps = frame.target_fps,
+                            .target_bitrate_kbps = frame.target_bitrate_kbps,
+                            .keyframe_refresh_generation = frame.keyframe_refresh_generation,
+                            .keyframe = frame.keyframe,
+                            .sent_fragments = sent_fragments,
+                            .fragment_count = plan.fragment_count,
+                            .wire_bytes = plan.wire_bytes,
+                            .elapsed_us = now_us - started_us,
+                            .reason = "optional_quality_yielded_to_recovery",
+                        });
+                        return;
+                    }
                     if (budget_revision != telemetry.budget_revision) {
                         budget_revision = telemetry.budget_revision;
                         pacing_bitrate_kbps = telemetry.pacing_bitrate_kbps;
@@ -477,6 +537,9 @@ struct DesktopMediaSendPacer::Impl {
                 std::unique_lock<std::mutex> lock(mutex);
                 if (!running || generation != frame_generation) {
                     return;
+                }
+                if (cancel_active_optional_quality) {
+                    continue;
                 }
                 now_us = steady_now_us();
                 if (now_us >= deadline_us) continue;
@@ -572,6 +635,7 @@ struct DesktopMediaSendPacer::Impl {
                     std::chrono::microseconds(wait_us),
                     [&]() {
                         return !running || generation != frame_generation
+                            || cancel_active_optional_quality
                             || writable_revision != observed_writable_revision;
                     });
                 const auto wake_us = steady_now_us();
@@ -801,6 +865,7 @@ struct DesktopMediaSendPacer::Impl {
                 telemetry.active_bytes = frame.payload.size();
                 frames_sent_before = telemetry.frames_sent;
                 active_recovery_frame = frame.recovery_frame;
+                active_optional_quality_frame = frame.optional_quality_refresh;
                 frame_generation = generation;
                 // Advance a cumulative frame clock. A late wake keeps its
                 // fractional remainder, while a long send permits at most one
@@ -833,6 +898,8 @@ struct DesktopMediaSendPacer::Impl {
                 telemetry.active_depth = 0;
                 telemetry.active_bytes = 0;
                 active_capacity = 0;
+                active_optional_quality_frame = false;
+                cancel_active_optional_quality = false;
                 if (generation == frame_generation && !telemetry.congested
                     && telemetry.frames_sent > frames_sent_before) {
                     const auto service_us = static_cast<double>(steady_now_us() - started_us);
@@ -1030,6 +1097,36 @@ void DesktopMediaSendPacer::notify_writable() {
     impl_->notify_waiters();
 }
 
+MediaAdmissionResult DesktopMediaSendPacer::admit_encode(bool recovery_preferred) {
+    std::vector<redclaw::net::MediaPacerFrameEvent> dropped;
+    MediaAdmissionResult result;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (recovery_preferred) {
+            dropped = impl_->take_optional_quality_pending_locked();
+        }
+        result = impl_->admission_locked(steady_now_us() / 1000);
+    }
+    for (auto& event : dropped) {
+        impl_->publish_event(std::move(event));
+    }
+    if (!dropped.empty()) {
+        impl_->notify_capacity();
+    }
+    return result;
+}
+
+void DesktopMediaSendPacer::discard_optional_quality_pending() {
+    std::vector<redclaw::net::MediaPacerFrameEvent> dropped;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        dropped = impl_->take_optional_quality_pending_locked();
+    }
+    for (auto& event : dropped) {
+        impl_->publish_event(std::move(event));
+    }
+}
+
 bool DesktopMediaSendPacer::can_accept_frame() const {
     return admission().ready();
 }
@@ -1082,8 +1179,22 @@ MediaAdmissionResult DesktopMediaSendPacer::submit_reserved(PacedEncodedVideoFra
         return result;
     }
     frame.recovery_generation = impl_->telemetry.recovery_generation;
-    frame.recovery_frame = frame.keyframe && (frame.recovery_frame
-        || frame.keyframe_refresh_generation != 0 || impl_->telemetry.keyframe_required);
+    // A quality ticket that fell back to a normal IDR still yields. It must
+    // not occupy the recovery slot or block the next real recovery frame.
+    frame.recovery_frame = frame.keyframe
+        && !frame.optional_quality_refresh
+        && !frame.quality_still_refresh
+        && (frame.recovery_frame
+            || frame.keyframe_refresh_generation != 0
+            || impl_->telemetry.keyframe_required);
+    std::vector<redclaw::net::MediaPacerFrameEvent> yielded;
+    if (frame.recovery_frame) {
+        // Only a recovery IDR that was admitted can replace an active optional
+        // IDR. The send loop stops before handing off its next fragment.
+        impl_->cancel_active_optional_quality = impl_->active_optional_quality_frame;
+        yielded = impl_->take_optional_quality_pending_locked(
+            impl_->cancel_active_optional_quality);
+    }
     frame.enqueued_us = steady_now_us();
     if (frame.trace.enabled) frame.trace.enqueued_us = frame.enqueued_us;
     impl_->telemetry.target_fps = frame.target_fps;
@@ -1091,6 +1202,9 @@ MediaAdmissionResult DesktopMediaSendPacer::submit_reserved(PacedEncodedVideoFra
     impl_->refresh_queue();
     result.state = MediaAdmissionState::kReady;
     lock.unlock();
+    for (auto& event : yielded) {
+        impl_->publish_event(std::move(event));
+    }
     impl_->notify_waiters();
     return result;
 }

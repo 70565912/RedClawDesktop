@@ -716,6 +716,12 @@ struct PacedEncodedVideoFrame {
     std::uint32_t target_fps = 0;
     std::uint32_t target_bitrate_kbps = 0;
     std::uint64_t keyframe_refresh_generation = 0;
+    // Optional settled-picture refresh, including one that fell back to a
+    // normal IDR. Recovery frames displace these before taking encoder capacity.
+    bool optional_quality_refresh = false;
+    // Uses the long still-frame send deadline. Set only when the extra budget
+    // was actually applied.
+    bool quality_still_refresh = false;
     // Local-only dependency lease, assigned by the pacer on admission.
     std::uint64_t recovery_generation = 0;
     bool recovery_frame = false;
@@ -976,8 +982,15 @@ public:
     void notify_writable();
 
     [[nodiscard]] MediaAdmissionResult admission() const;
+    // When recovery is preferred, drop queued optional-quality frames under
+    // the same lock that then reads admission. A frame already being sent is
+    // left to finish.
+    [[nodiscard]] MediaAdmissionResult admit_encode(bool recovery_preferred);
     [[nodiscard]] MediaAdmissionResult submit_frame(PacedEncodedVideoFrame frame);
     [[nodiscard]] bool can_accept_frame() const;
+    // Drops queued optional-quality frames, and P-frames that follow one,
+    // before a recovery IDR asks for encoder capacity.
+    void discard_optional_quality_pending();
     bool submit(PacedEncodedVideoFrame frame, std::string* error_detail = nullptr);
     [[nodiscard]] MediaPacerTelemetry telemetry() const;
 

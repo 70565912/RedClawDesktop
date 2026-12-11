@@ -1,8 +1,12 @@
 # Development Log
 
+## 2026-12-11 — Encoder tracking recovery (M06-T01)
+
+A full PTS submission ledger now causes a same-codec restart. Encoder packets without coded video preserve pending inputs, and legacy feedback preserves candidates for the current capture generation. The Debug desktop and seven focused suites passed. See [the review follow-up](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#第八轮审核复核及整改2026-12-11).
+
 ## 2026-12-10 — Static still quality without a cadence restore (M06-T01)
 
-A settled desktop now requests one IDR at the nominal interactive bitrate when the held picture is below that budget and the path is clear. The submission target is left at the reduced cadence. That single frame may pace for up to 30 seconds; live frames keep their existing deadlines. See [progress](../progress/2026-12-10--static-still-quality-without-cadence-restore.md).
+The seventh-round review follow-up preserves pending inputs and the matching recovery ticket across unidentified encoder output. It also applies candidate invalidation under the existing lock. The Debug desktop and six focused suites passed. See [the review follow-up](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#第七轮审核复核及整改2026-12-10).
 
 ## 2026-12-10 — Continue from the cloud-agent branch
 

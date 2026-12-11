@@ -2,9 +2,15 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-11 — Encoder tracking recovery retains the negotiated codec
+
+The Debug desktop and seven focused suites passed after separating the tracking-limit reset from codec fallback and validating encoder output and playback feedback before consuming state.
+
+[记录](docs/progress/2026-12-10--static-still-quality-without-cadence-restore.md#第八轮审核复核及整改2026-12-11)
+
 ## 2026-12-10 — Static picture keeps nominal quality without restoring 30 FPS
 
-A settled desktop replaces a soft held picture with one nominal-bitrate IDR and leaves the reduced submission cadence in place.
+The Debug desktop and six focused suites passed after preserving pending recovery across unidentified encoder output and invalidating only the matching quality candidate.
 
 [记录](docs/progress/2026-12-10--static-still-quality-without-cadence-restore.md)
 

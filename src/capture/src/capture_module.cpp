@@ -9,6 +9,7 @@
 #include "capture_backend.h"
 #include "redclaw/capture/captured_frame_pool.h"
 #include "capture_failure_evidence.h"
+#include "submitted_encoder_frame.h"
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -665,12 +666,15 @@ std::vector<std::string> resolve_encoder_candidates(EncoderCodec codec, EncoderB
 }
 
 bool has_any_encoder_named(const std::vector<std::string>& encoder_names) {
+#if REDCLAW_CAPTURE_HAS_LIBAVCODEC
     for (const std::string& encoder_name : encoder_names) {
         if (avcodec_find_encoder_by_name(encoder_name.c_str()) != nullptr) {
             return true;
         }
     }
-
+#else
+    (void)encoder_names;
+#endif
     return false;
 }
 
@@ -1382,6 +1386,108 @@ std::uint32_t desktop_still_bitrate_kbps(
     return profile.target_bitrate_kbps;
 }
 
+StillReferenceEncodeBudget make_still_reference_encode_budget(
+    std::int64_t bit_rate,
+    std::int64_t max_rate,
+    int buffer_size,
+    int framerate_num,
+    int framerate_den,
+    std::uint32_t configured_fps,
+    bool quicksync) {
+    StillReferenceEncodeBudget budget;
+    budget.bit_rate = bit_rate;
+    budget.max_rate = max_rate;
+    budget.buffer_size = buffer_size;
+    budget.framerate_num = framerate_num > 0
+        ? framerate_num
+        : static_cast<int>(std::max(configured_fps, 1U));
+    budget.framerate_den = framerate_den > 0 ? framerate_den : 1;
+    if (bit_rate <= 0) {
+        return budget;
+    }
+
+    const std::uint32_t fps = std::max(configured_fps, 1U);
+    const std::int64_t one_second_bits = bit_rate;
+    if (quicksync) {
+        // A live QuickSync reset does not spend the second on one CBR frame.
+        // The still path reopens the encoder at 1 FPS so Init sees that clock.
+        // This budget remains for encoders that do honor a live rate change.
+        budget.single_frame_clock = true;
+        budget.framerate_num = 1;
+        budget.framerate_den = 1;
+    } else {
+        const std::int64_t inflated = bit_rate * static_cast<std::int64_t>(fps);
+        budget.bit_rate = inflated;
+        budget.max_rate = inflated + (inflated / 5);
+    }
+    if (one_second_bits <= static_cast<std::int64_t>(std::numeric_limits<int>::max())
+        && budget.buffer_size < static_cast<int>(one_second_bits)) {
+        budget.buffer_size = static_cast<int>(one_second_bits);
+    }
+    return budget;
+}
+
+void release_encoder_rate_override(
+    EncoderRateOverride* rate_override,
+    EncoderRateFields* live_fields) {
+    if (rate_override == nullptr) {
+        return;
+    }
+    if (rate_override->active && live_fields != nullptr) {
+        *live_fields = rate_override->saved;
+    }
+    rate_override->active = false;
+}
+
+SettledRefreshAction resolve_settled_refresh_action(const SettledRefreshRequest& request) {
+    // Recovery, motion, and the first settled reference are ordinary IDRs.
+    // Only an optional quality repeat may take the extra still budget, and
+    // only on a backend whose one-frame clock has been verified.
+    if (request.pacer_keyframe_required || !request.settled || !request.optional_quality) {
+        return SettledRefreshAction::kForceRecoveryKeyframe;
+    }
+    if (request.sharp_still_accepted_recently) {
+        return SettledRefreshAction::kSkipOptionalQuality;
+    }
+    if (!request.still_budget_enabled) {
+        return SettledRefreshAction::kEncodeOptionalQualityIdr;
+    }
+    return SettledRefreshAction::kEncodeStillReference;
+}
+
+StillClockStep next_still_clock_step(
+    StillClockPoll poll,
+    int flushes_already,
+    bool recovery_requested) {
+    if (recovery_requested || poll == StillClockPoll::kFailed) {
+        return StillClockStep::kAbandonAndRestoreNominal;
+    }
+    if (poll == StillClockPoll::kPacketReady) {
+        return StillClockStep::kReturnPacketThenRestoreNominal;
+    }
+    if (flushes_already > 0) {
+        return StillClockStep::kAbandonAndRestoreNominal;
+    }
+    return StillClockStep::kFlushOnce;
+}
+
+bool sharp_still_hold_is_active(
+    std::uint64_t accepted_ms,
+    std::uint64_t now_ms,
+    std::uint64_t hold_ms) {
+    return accepted_ms != 0
+        && hold_ms != 0
+        && now_ms >= accepted_ms
+        && now_ms - accepted_ms < hold_ms;
+}
+
+RejectedPayloadRearm rearm_after_rejected_payload(bool submitted_still_reference) {
+    return RejectedPayloadRearm{
+        .force_keyframe = true,
+        .still_reference = submitted_still_reference,
+    };
+}
+
 bool resolve_viewport_encode_dimensions(
     std::uint32_t source_width,
     std::uint32_t source_height,
@@ -1796,11 +1902,64 @@ public:
 #endif
     }
 
+#if REDCLAW_CAPTURE_HAS_LIBAVCODEC
+    enum class ReceivePacketResult {
+        kPacketReady,
+        kNeedInput,
+        kFailed,
+    };
+
+    ReceivePacketResult pull_open_still_clock(
+        EncodedFramePacket* packet,
+        std::uint64_t timestamp_ms,
+        std::string* error_detail,
+        bool recovery_requested) {
+        if (recovery_requested || context_ == nullptr) {
+            return ReceivePacketResult::kFailed;
+        }
+        const auto as_poll = [](ReceivePacketResult result) {
+            if (result == ReceivePacketResult::kPacketReady) {
+                return StillClockPoll::kPacketReady;
+            }
+            if (result == ReceivePacketResult::kNeedInput) {
+                return StillClockPoll::kNeedInput;
+            }
+            return StillClockPoll::kFailed;
+        };
+        ReceivePacketResult result = try_receive_encoded_packet(packet, timestamp_ms, error_detail);
+        if (next_still_clock_step(as_poll(result), 0, false) != StillClockStep::kFlushOnce) {
+            return result;
+        }
+        const int flush_result = avcodec_send_frame(context_, nullptr);
+        if (flush_result == AVERROR(EAGAIN) || (flush_result < 0 && flush_result != AVERROR_EOF)) {
+            return ReceivePacketResult::kNeedInput;
+        }
+        return try_receive_encoded_packet(packet, timestamp_ms, error_detail);
+    }
+
+    bool leave_still_clock(std::string* error_detail, EncodedFramePacket* salvage) {
+        std::string restore_error;
+        const bool restored = reopen_quicksync_clock(false, &restore_error, salvage);
+        still_reference_requested_.store(false);
+        if (!restored && context_ == nullptr) {
+            return fail(
+                EncoderExecutionFailureCategory::kEncoderInitFailed,
+                restore_error.empty()
+                    ? "QuickSync nominal clock restore failed"
+                    : restore_error,
+                error_detail);
+        }
+        keyframe_requested_.store(true);
+        return true;
+    }
+#endif
+
     bool encode_bgra_frame(
         const CapturedFrame& frame,
         std::uint64_t timestamp_ms,
         EncodedFramePacket* packet,
-        std::string* error_detail) {
+        std::string* error_detail,
+        const EncoderFrameSubmission& submission) {
         if (packet == nullptr) {
             return fail(
                 EncoderExecutionFailureCategory::kInvalidConfig,
@@ -1808,12 +1967,39 @@ public:
                 error_detail);
         }
 
+        packet->payload.clear();
+        packet->submission = {};
 #if REDCLAW_CAPTURE_HAS_LIBAVCODEC
         if (!is_running()) {
             return fail(
                 EncoderExecutionFailureCategory::kInvalidConfig,
                 "encoder execution session is not running",
                 error_detail);
+        }
+        const auto tracking_failure = detail::encoder_submission_tracking_failure(submitted_frames_.size());
+        if (tracking_failure != EncoderExecutionFailureCategory::kNone) {
+            // Retiring one entry would make later output ambiguous. Retire
+            // the codec instance so the normal recovery path starts a new IDR.
+            stop_runtime_context_only();
+            return fail(tracking_failure, "encoder submission tracking limit exceeded", error_detail);
+        }
+        diagnostics_.still_budget_applied = false;
+        if (quicksync_one_frame_clock_) {
+            // A recovery IDR waiting on the flags must not sit behind another
+            // receive of the temporary clock. One receive and one flush are
+            // the whole wait; then the nominal encoder is restored.
+            const bool recovery_requested = keyframe_requested_.load()
+                && !still_reference_requested_.load();
+            const ReceivePacketResult pending_result = pull_open_still_clock(
+                packet, timestamp_ms, error_detail, recovery_requested);
+            if (!leave_still_clock(error_detail, recovery_requested ? nullptr : packet)) {
+                return false;
+            }
+            if ((pending_result == ReceivePacketResult::kPacketReady || !packet->payload.empty())
+                && !recovery_requested) {
+                diagnostics_.still_budget_applied = packet->keyframe;
+                return true;
+            }
         }
 
         if (!frame.bgra) {
@@ -2033,7 +2219,32 @@ public:
                 failure_detail,
                 error_detail);
         }
-        const bool force_keyframe = keyframe_requested_.exchange(false);
+        bool force_keyframe = keyframe_requested_.exchange(false);
+        bool still_reference = force_keyframe && still_reference_requested_.exchange(false);
+        bool opened_still_clock = false;
+        const bool quicksync_encoder = selected_encoder_name_ == "h264_qsv"
+            || selected_encoder_name_ == "hevc_qsv"
+            || selected_encoder_name_ == "av1_qsv";
+        if (still_reference && quicksync_encoder && !hardware_frame_input_active_) {
+            // Recovery IDRs are not marked still_reference, so this reopen is
+            // only the optional settled picture. A failed open rebuilds 30 FPS
+            // inside the session and leaves this frame as a normal keyframe.
+            std::string reopen_error;
+            opened_still_clock = reopen_quicksync_clock(true, &reopen_error);
+            if (!opened_still_clock) {
+                // The nominal session is back, or there is no session. Do not
+                // write the one-frame budget onto the restored 30 FPS context.
+                still_reference = false;
+                if (context_ == nullptr) {
+                    return fail(
+                        EncoderExecutionFailureCategory::kEncoderInitFailed,
+                        reopen_error.empty()
+                            ? "QuickSync still-clock open failed"
+                            : reopen_error,
+                        error_detail);
+                }
+            }
+        }
         frame_->pict_type = force_keyframe ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
 #if defined(AV_FRAME_FLAG_KEY)
         if (force_keyframe) {
@@ -2052,6 +2263,78 @@ public:
             av_rescale_q(elapsed_us, AVRational{1, 1000000}, context_->time_base));
         next_pts_ = static_cast<std::uint64_t>(frame_->pts + 1);
         diagnostics_.last_submitted_pts = frame_->pts;
+
+        auto restore_nominal_clock = [&]() {
+            if (!opened_still_clock || !quicksync_one_frame_clock_) {
+                return;
+            }
+            // Never return to the caller while the one-frame clock is still
+            // open. A packet that was not copied out is abandoned here, and
+            // the next frame is a normal IDR.
+            if (!leave_still_clock(nullptr, nullptr) && context_ != nullptr) {
+                avcodec_free_context(&context_);
+            }
+        };
+        struct ClockRestore {
+            decltype(restore_nominal_clock)* function = nullptr;
+
+            ~ClockRestore() {
+                if (function != nullptr) {
+                    (*function)();
+                }
+            }
+        } clock_restore{&restore_nominal_clock};
+
+        auto release_rate_on_exit = [&]() {
+            bool still_output_pending = false;
+            for (const auto& submitted : submitted_frames_) {
+                if (submitted.still_reference) {
+                    still_output_pending = true;
+                    break;
+                }
+            }
+            // The 1 FPS context is still the one that must encode this packet.
+            // Restoring the nominal fields now would undo that budget; the next
+            // reopen releases them before the context is freed.
+            if (quicksync_one_frame_clock_ && still_output_pending) {
+                return;
+            }
+            release_rate_override();
+        };
+        struct RateOverrideScope {
+            decltype(release_rate_on_exit)* function = nullptr;
+
+            ~RateOverrideScope() {
+                if (function != nullptr) {
+                    (*function)();
+                }
+            }
+        } rate_override_scope{&release_rate_on_exit};
+        if (still_reference && context_ != nullptr && context_->bit_rate > 0) {
+            const bool quicksync = selected_encoder_name_ == "h264_qsv"
+                || selected_encoder_name_ == "hevc_qsv"
+                || selected_encoder_name_ == "av1_qsv";
+            const auto budget = make_still_reference_encode_budget(
+                context_->bit_rate,
+                context_->rc_max_rate,
+                context_->rc_buffer_size,
+                context_->framerate.num,
+                context_->framerate.den,
+                profile_.fps,
+                quicksync);
+            rate_override_.saved = EncoderRateFields{
+                context_->bit_rate,
+                context_->rc_max_rate,
+                context_->rc_buffer_size,
+                context_->framerate.num,
+                context_->framerate.den,
+            };
+            rate_override_.active = true;
+            context_->bit_rate = budget.bit_rate;
+            context_->rc_max_rate = budget.max_rate;
+            context_->rc_buffer_size = budget.buffer_size;
+            context_->framerate = AVRational{budget.framerate_num, budget.framerate_den};
+        }
 
         const auto send_start = std::chrono::steady_clock::now();
         const int send_result = avcodec_send_frame(context_, frame_);
@@ -2076,9 +2359,10 @@ public:
                         std::chrono::steady_clock::now() - retry_send_start)
                         .count());
                 if (retry_send_result >= 0) {
-                    submitted_frames_.push_back({frame_->pts, timestamp_ms, force_keyframe});
+                    submitted_frames_.push_back({
+                        frame_->pts, timestamp_ms, force_keyframe, still_reference, submission});
                 } else {
-                    if (force_keyframe) keyframe_requested_.store(true);
+                    rearm_unsent_keyframe(force_keyframe, still_reference);
                     ++diagnostics_.dropped_frame_count;
                     if (hardware_frame_input_active_) {
                         const std::string failure_detail = "avcodec_send_frame retry failed: "
@@ -2092,7 +2376,7 @@ public:
                 }
                 return true;
             }
-            if (force_keyframe) keyframe_requested_.store(true);
+            rearm_unsent_keyframe(force_keyframe, still_reference);
             if (blocked_receive_result == ReceivePacketResult::kNeedInput) {
                 if (hardware_frame_input_active_) {
                     av_frame_unref(frame_);
@@ -2108,7 +2392,7 @@ public:
             return false;
         }
         if (send_result < 0) {
-            if (force_keyframe) keyframe_requested_.store(true);
+            rearm_unsent_keyframe(force_keyframe, still_reference);
             diagnostics_.total_encode_us += static_cast<std::uint64_t>(
                 std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - encode_start)
@@ -2128,19 +2412,44 @@ public:
                 failure_detail,
                 error_detail);
         }
-        submitted_frames_.push_back({frame_->pts, timestamp_ms, force_keyframe});
+        submitted_frames_.push_back({
+            frame_->pts, timestamp_ms, force_keyframe, still_reference, submission});
         if (hardware_frame_input_active_) {
             av_frame_unref(frame_);
         }
 
-        const ReceivePacketResult receive_result = try_receive_encoded_packet(
+        ReceivePacketResult receive_result = try_receive_encoded_packet(
             packet,
             timestamp_ms,
             error_detail);
+        if (opened_still_clock && receive_result == ReceivePacketResult::kNeedInput) {
+            const auto step = next_still_clock_step(StillClockPoll::kNeedInput, 0, false);
+            if (step == StillClockStep::kFlushOnce && context_ != nullptr) {
+                const int flush_result = avcodec_send_frame(context_, nullptr);
+                if (flush_result >= 0 || flush_result == AVERROR_EOF) {
+                    receive_result = try_receive_encoded_packet(packet, timestamp_ms, error_detail);
+                }
+            }
+        }
         diagnostics_.total_encode_us += static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - encode_start)
                 .count());
+        if (opened_still_clock) {
+            if (!leave_still_clock(error_detail, packet)) {
+                return false;
+            }
+            opened_still_clock = false;
+            if (!packet->payload.empty()) {
+                diagnostics_.still_budget_applied = packet->keyframe;
+                return true;
+            }
+            rearm_unsent_keyframe(true, false);
+            return fail(
+                EncoderExecutionFailureCategory::kEncodeFailed,
+                "QuickSync still clock ended without a packet",
+                error_detail);
+        }
         if (receive_result == ReceivePacketResult::kPacketReady) {
             return true;
         }
@@ -2151,6 +2460,7 @@ public:
 #else
         (void)frame;
         (void)timestamp_ms;
+        (void)submission;
         return fail(
             EncoderExecutionFailureCategory::kLibavcodecUnavailable,
             "libavcodec headers are unavailable at build time; encode path is disabled",
@@ -2163,6 +2473,8 @@ public:
         d3d11_scaler_.reset();
 #endif
 #if REDCLAW_CAPTURE_HAS_LIBAVCODEC
+        release_rate_override();
+        quicksync_one_frame_clock_ = false;
         if (packet_ != nullptr) {
             av_packet_free(&packet_);
             packet_ = nullptr;
@@ -2219,6 +2531,7 @@ public:
         // The timestamp timeline belongs to the session object, not the codec
         // context. Stopping/reopening must not restart a live desktop at PTS 0.
         keyframe_requested_.store(false);
+        still_reference_requested_.store(false);
         diagnostics_.initialized = false;
     }
 
@@ -2242,8 +2555,42 @@ public:
     }
 
     void request_keyframe() {
+        still_reference_requested_.store(false);
+        refresh_reason_.store(static_cast<std::uint8_t>(EncoderRefreshReason::kRecovery));
         keyframe_requested_.store(true);
         ++keyframe_request_count_;
+    }
+
+    [[nodiscard]] std::uint64_t pending_recovery_generation(
+        const EncoderFrameSubmission& submission) const {
+#if REDCLAW_CAPTURE_HAS_LIBAVCODEC
+        return detail::latest_pending_recovery_generation(
+            submitted_frames_, submission.capture_generation, submission.geometry_revision);
+#else
+        (void)submission;
+        return 0;
+#endif
+    }
+
+    void request_still_reference() {
+        refresh_reason_.store(static_cast<std::uint8_t>(EncoderRefreshReason::kQualityStill));
+        still_reference_requested_.store(true);
+        keyframe_requested_.store(true);
+        ++keyframe_request_count_;
+    }
+
+    void rearm_unsent_keyframe(bool force_keyframe, bool still_reference) {
+        if (!force_keyframe) {
+            return;
+        }
+        const auto reason = static_cast<EncoderRefreshReason>(refresh_reason_.load());
+        const bool keep_still = still_reference
+            && reason == EncoderRefreshReason::kQualityStill;
+        still_reference_requested_.store(keep_still);
+        if (!keep_still) {
+            refresh_reason_.store(static_cast<std::uint8_t>(EncoderRefreshReason::kRecovery));
+        }
+        keyframe_requested_.store(true);
     }
 
     EncoderRateControlUpdateStatus update_rate_control(
@@ -2321,12 +2668,6 @@ public:
     }
 
 private:
-    enum class ReceivePacketResult {
-        kPacketReady,
-        kNeedInput,
-        kFailed,
-    };
-
     bool fail(EncoderExecutionFailureCategory category, std::string detail, std::string* error_detail) {
         diagnostics_.last_failure = category;
         diagnostics_.last_error_detail = detail;
@@ -2337,32 +2678,6 @@ private:
     }
 
 #if REDCLAW_CAPTURE_HAS_LIBAVCODEC
-    struct SubmittedFrame {
-        std::int64_t pts;
-        std::uint64_t timestamp_ms;
-        bool force_keyframe;
-    };
-
-    SubmittedFrame consume_submitted_frame(std::int64_t packet_pts, std::uint64_t fallback_timestamp_ms) {
-        if (submitted_frames_.empty()) return {packet_pts, fallback_timestamp_ms, false};
-        if (packet_pts != AV_NOPTS_VALUE) {
-            bool force_keyframe = false;
-            for (auto iter = submitted_frames_.begin(); iter != submitted_frames_.end(); ++iter) {
-                force_keyframe |= iter->force_keyframe;
-                if (iter->pts == packet_pts) {
-                    auto frame = *iter;
-                    // A skipped forced submission must not hide a missing IDR.
-                    frame.force_keyframe = force_keyframe;
-                    submitted_frames_.erase(submitted_frames_.begin(), ++iter);
-                    return frame;
-                }
-            }
-        }
-        const auto frame = submitted_frames_.front();
-        submitted_frames_.pop_front();
-        return frame;
-    }
-
     ReceivePacketResult try_receive_encoded_packet(
         EncodedFramePacket* packet,
         std::uint64_t fallback_timestamp_ms,
@@ -2416,7 +2731,23 @@ private:
             return ReceivePacketResult::kFailed;
         }
 
-        const auto submitted = consume_submitted_frame(packet_->pts, fallback_timestamp_ms);
+        return copy_received_packet(packet, fallback_timestamp_ms, error_detail);
+    }
+
+    ReceivePacketResult copy_received_packet(
+        EncodedFramePacket* packet,
+        std::uint64_t fallback_timestamp_ms,
+        std::string* error_detail) {
+        // FFmpeg can return a packet with side data and no coded video.
+        // Retain the input record until its video output can be associated.
+        if (packet_->data == nullptr || packet_->size <= 0) {
+            av_packet_unref(packet_);
+            fail(EncoderExecutionFailureCategory::kOutputNotReady,
+                "avcodec_receive_packet returned no coded video data", error_detail);
+            return ReceivePacketResult::kNeedInput;
+        }
+        const auto submitted = detail::take_submitted_encoder_frame(
+            submitted_frames_, packet_->pts, packet_->pts != AV_NOPTS_VALUE, fallback_timestamp_ms);
         const bool keyframe = packet_contains_keyframe(profile_.codec, packet_);
         if (profile_.codec == EncoderCodec::kHevc && submitted.force_keyframe && !keyframe) {
             av_packet_unref(packet_);
@@ -2429,7 +2760,11 @@ private:
             && static_cast<std::size_t>(packet_->size) > packet->payload_limit_bytes) {
             av_packet_unref(packet_);
             ++diagnostics_.dropped_frame_count;
-            keyframe_requested_.store(true); // The rejected reference was never sent.
+            // The rejected picture was never sent. The next frame has to be an
+            // IDR even when this one was an ordinary P frame. A rejected still
+            // keeps the one-second budget for that retry.
+            const auto rearm = rearm_after_rejected_payload(submitted.still_reference);
+            rearm_unsent_keyframe(rearm.force_keyframe, rearm.still_reference);
             fail(EncoderExecutionFailureCategory::kOutputResourceLimit,
                 "encoded payload exceeds reserved sender memory (resource limited)", error_detail);
             return ReceivePacketResult::kFailed;
@@ -2444,6 +2779,7 @@ private:
         packet->codec = profile_.codec;
         packet->keyframe = keyframe;
         packet->timestamp_ms = submitted.timestamp_ms;
+        packet->submission = submitted.submission;
         diagnostics_.last_output_pts = packet_->pts;
         const auto payload_copy_start = std::chrono::steady_clock::now();
         packet->payload.assign(packet_->data, packet_->data + packet_->size);
@@ -2599,6 +2935,18 @@ private:
         if (profile_.zero_latency_tuning && supports_qsv_tuning && context_->priv_data != nullptr) {
             av_opt_set(context_->priv_data, "async_depth", "1", 0);
             av_opt_set(context_->priv_data, "look_ahead", "0", 0);
+            // A zero buffer makes QuickSync CBR clamp every IDR to one 30 fps
+            // slice. The settled picture is that IDR, so give the buffer one
+            // nominal second and cap an I frame at the same amount. P frames
+            // stay on the per-frame CBR target.
+            if (context_->bit_rate > 0
+                && context_->bit_rate <= static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+                const int one_second_bits = static_cast<int>(context_->bit_rate);
+                context_->rc_buffer_size = one_second_bits;
+                context_->rc_initial_buffer_occupancy = one_second_bits / 8;
+                const int i_frame_bytes = one_second_bits / 8;
+                av_opt_set_int(context_->priv_data, "max_frame_size_i", i_frame_bytes, 0);
+            }
             const auto low_delay_brc = profile_.workload == EncoderWorkload::kInteractiveDesktop ? 0 : 1;
             if (av_opt_set_int(context_->priv_data, "low_delay_brc", low_delay_brc, 0) < 0) {
                 stop_runtime_context_only();
@@ -2719,7 +3067,34 @@ private:
         return true;
     }
 
+    void release_rate_override() {
+#if REDCLAW_CAPTURE_HAS_LIBAVCODEC
+        if (!rate_override_.active || context_ == nullptr) {
+            rate_override_.active = false;
+            return;
+        }
+        EncoderRateFields live{
+            context_->bit_rate,
+            context_->rc_max_rate,
+            context_->rc_buffer_size,
+            context_->framerate.num,
+            context_->framerate.den,
+        };
+        release_encoder_rate_override(&rate_override_, &live);
+        context_->bit_rate = live.bit_rate;
+        context_->rc_max_rate = live.max_rate;
+        context_->rc_buffer_size = live.buffer_size;
+        context_->framerate = AVRational{live.framerate_num, live.framerate_den};
+#else
+        rate_override_.active = false;
+#endif
+    }
+
     void stop_runtime_context_only() {
+        release_rate_override();
+        // Close drops a packet still inside the encoder. Reopen passes salvage
+        // and must return the last keyframe. The one-frame clock stays off
+        // until that reopen path is the one a settled frame actually uses.
         drain_encoder_before_close();
         submitted_frames_.clear();
         if (packet_ != nullptr) {
@@ -2765,7 +3140,132 @@ private:
         hardware_frame_mapping_required_ = false;
     }
 
-    void drain_encoder_before_close() {
+    bool reopen_quicksync_clock(
+        bool one_frame_clock,
+        std::string* error_detail,
+        EncodedFramePacket* salvage = nullptr) {
+        // Undo a one-frame rate write before this context is drained or freed.
+        release_rate_override();
+        if (hardware_frame_input_active_ || context_ == nullptr || codec_ == nullptr
+            || frame_ == nullptr || packet_ == nullptr || profile_.fps == 0) {
+            return false;
+        }
+        const bool quicksync = selected_encoder_name_ == "h264_qsv"
+            || selected_encoder_name_ == "hevc_qsv"
+            || selected_encoder_name_ == "av1_qsv";
+        if (!quicksync) {
+            return false;
+        }
+
+        // Init reads the frame rate. Reset on this driver keeps the 30 FPS
+        // CBR slice, so the settled picture has to be opened at 1 FPS.
+        // A packet still inside the encoder is copied out before it is freed.
+        drain_encoder_before_close(salvage);
+        submitted_frames_.clear();
+        const auto pixel_format = static_cast<AVPixelFormat>(frame_->format);
+        avcodec_free_context(&context_);
+
+        const auto open_cleared_clock = [&](bool open_one_frame, std::string* open_error) -> bool {
+            context_ = avcodec_alloc_context3(codec_);
+            if (context_ == nullptr) {
+                quicksync_one_frame_clock_ = false;
+                return fail(
+                    EncoderExecutionFailureCategory::kEncoderInitFailed,
+                    "avcodec_alloc_context3 returned null during QuickSync clock reopen",
+                    open_error);
+            }
+            context_->width = static_cast<int>(profile_.width);
+            context_->height = static_cast<int>(profile_.height);
+            context_->time_base = AVRational{1, static_cast<int>(profile_.fps)};
+            context_->framerate = open_one_frame
+                ? AVRational{1, 1}
+                : AVRational{static_cast<int>(profile_.fps), 1};
+            context_->gop_size = static_cast<int>(profile_.gop_length_frames);
+            context_->max_b_frames = 0;
+            context_->bit_rate = static_cast<std::int64_t>(profile_.target_bitrate_kbps) * 1000LL;
+            context_->rc_max_rate = static_cast<std::int64_t>(profile_.max_bitrate_kbps) * 1000LL;
+            context_->pix_fmt = pixel_format;
+            context_->thread_count = 1;
+            context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+            if (context_->priv_data != nullptr) {
+                av_opt_set(context_->priv_data, "async_depth", "1", 0);
+                av_opt_set(context_->priv_data, "look_ahead", "0", 0);
+                if (context_->bit_rate > 0
+                    && context_->bit_rate <= static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+                    const int one_second_bits = static_cast<int>(context_->bit_rate);
+                    context_->rc_buffer_size = one_second_bits;
+                    context_->rc_initial_buffer_occupancy = open_one_frame
+                        ? one_second_bits
+                        : one_second_bits / 8;
+                    av_opt_set_int(context_->priv_data, "max_frame_size_i", one_second_bits / 8, 0);
+                }
+                const auto low_delay_brc = profile_.workload == EncoderWorkload::kInteractiveDesktop ? 0 : 1;
+                if (av_opt_set_int(context_->priv_data, "low_delay_brc", low_delay_brc, 0) < 0) {
+                    avcodec_free_context(&context_);
+                    quicksync_one_frame_clock_ = false;
+                    return fail(
+                        EncoderExecutionFailureCategory::kEncoderInitFailed,
+                        "QSV low_delay_brc option could not be applied during clock reopen",
+                        open_error);
+                }
+                if (profile_.codec == EncoderCodec::kH264) {
+                    av_opt_set(context_->priv_data, "forced_idr", "1", 0);
+                }
+                if (profile_.repeat_headers) {
+                    av_opt_set(context_->priv_data, "repeat_headers", "1", 0);
+                    av_opt_set(context_->priv_data, "repeat-headers", "1", 0);
+                    av_opt_set(context_->priv_data, "annexb", "1", 0);
+                }
+            }
+            if (profile_.codec == EncoderCodec::kHevc
+                && !configure_forced_idr(context_->priv_data, selected_encoder_name_)) {
+                avcodec_free_context(&context_);
+                quicksync_one_frame_clock_ = false;
+                return fail(
+                    EncoderExecutionFailureCategory::kEncoderInitFailed,
+                    selected_encoder_name_ + " forced IDR option could not be applied during clock reopen",
+                    open_error);
+            }
+            const int open_result = avcodec_open2(context_, codec_, nullptr);
+            if (open_result < 0) {
+                const std::string error = "QuickSync clock reopen failed: " + ffmpeg_error_to_string(open_result);
+                avcodec_free_context(&context_);
+                quicksync_one_frame_clock_ = false;
+                return fail(EncoderExecutionFailureCategory::kEncoderInitFailed, error, open_error);
+            }
+            if (context_->max_b_frames != 0) {
+                avcodec_free_context(&context_);
+                quicksync_one_frame_clock_ = false;
+                return fail(
+                    EncoderExecutionFailureCategory::kEncoderInitFailed,
+                    "QuickSync clock reopen did not honor the zero B-frame requirement",
+                    open_error);
+            }
+            quicksync_one_frame_clock_ = open_one_frame;
+            if (!open_one_frame) {
+                keyframe_requested_.store(true);
+            }
+            if (open_error != nullptr) {
+                open_error->clear();
+            }
+            return true;
+        };
+
+        if (open_cleared_clock(one_frame_clock, error_detail)) {
+            return true;
+        }
+        // A failed 1 FPS open must not be reported as "HEVC cannot open".
+        // Rebuild the nominal session and let this one frame fail closed.
+        if (one_frame_clock && context_ == nullptr
+            && open_cleared_clock(false, error_detail)) {
+            diagnostics_.last_failure = EncoderExecutionFailureCategory::kNone;
+            diagnostics_.last_error_detail.clear();
+            return false;
+        }
+        return false;
+    }
+
+    void drain_encoder_before_close(EncodedFramePacket* salvage = nullptr) {
         if (context_ == nullptr || packet_ == nullptr) {
             return;
         }
@@ -2779,6 +3279,13 @@ private:
             const int receive_result = avcodec_receive_packet(context_, packet_);
             if (receive_result < 0) {
                 break;
+            }
+            if (salvage != nullptr && packet_->data != nullptr && packet_->size > 0
+                && packet_contains_keyframe(profile_.codec, packet_)) {
+                // Return the latest valid IDR through the same size check and
+                // PTS association used by ordinary output.
+                (void)copy_received_packet(salvage, 0, nullptr);
+                continue;
             }
             av_packet_unref(packet_);
         }
@@ -3217,10 +3724,15 @@ private:
     std::uint64_t next_pts_ = 0;
     std::chrono::steady_clock::time_point pts_origin_{};
     std::atomic_bool keyframe_requested_{false};
+    std::atomic_bool still_reference_requested_{false};
+    std::atomic<std::uint8_t> refresh_reason_{
+        static_cast<std::uint8_t>(EncoderRefreshReason::kNone)};
+    bool quicksync_one_frame_clock_ = false;
+    EncoderRateOverride rate_override_{};
     std::atomic<std::uint32_t> keyframe_request_count_{0};
 
 #if REDCLAW_CAPTURE_HAS_LIBAVCODEC
-    std::deque<SubmittedFrame> submitted_frames_;
+    std::deque<detail::SubmittedEncoderFrame> submitted_frames_;
     const AVCodec* codec_ = nullptr;
     AVCodecContext* context_ = nullptr;
     AVFrame* frame_ = nullptr;
@@ -3253,12 +3765,23 @@ bool EncoderExecutionSession::encode_bgra_frame(
     const CapturedFrame& frame,
     std::uint64_t timestamp_ms,
     EncodedFramePacket* packet,
-    std::string* error_detail) {
-    return impl_->encode_bgra_frame(frame, timestamp_ms, packet, error_detail);
+    std::string* error_detail,
+    const EncoderFrameSubmission& submission) {
+    const bool ready = impl_->encode_bgra_frame(frame, timestamp_ms, packet, error_detail, submission);
+    if (packet != nullptr) {
+        packet->pending_recovery_generation = ready && packet->submission.capture_generation == 0
+            ? impl_->pending_recovery_generation(submission)
+            : 0;
+    }
+    return ready;
 }
 
 void EncoderExecutionSession::request_keyframe() {
     impl_->request_keyframe();
+}
+
+void EncoderExecutionSession::request_still_reference() {
+    impl_->request_still_reference();
 }
 
 EncoderRateControlUpdateStatus EncoderExecutionSession::update_rate_control(

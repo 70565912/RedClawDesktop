@@ -76,9 +76,27 @@ public:
         std::lock_guard lock(mutex_);
         return accepts_locked(generation);
     }
+    bool accepts(std::uint64_t generation, std::uint64_t geometry_revision) const {
+        std::lock_guard lock(mutex_);
+        return accepts_locked(generation) && state_.input_reset_revision == geometry_revision;
+    }
     template <typename Submit> bool submit(std::uint64_t generation, Submit&& operation) {
         std::lock_guard lock(mutex_);
         if (!accepts_locked(generation)) { return false; }
+        operation();
+        return true;
+    }
+    // Publish or confirm a picture while its capture and geometry identities
+    // still match. The synchronous operation must not re-enter this gate.
+    template <typename Operation>
+    bool with_picture(
+        std::uint64_t generation,
+        std::uint64_t geometry_revision,
+        Operation&& operation) {
+        std::lock_guard lock(mutex_);
+        if (!accepts_locked(generation) || state_.input_reset_revision != geometry_revision) {
+            return false;
+        }
         operation();
         return true;
     }

@@ -2882,9 +2882,15 @@ int run_runtime_mode(
     std::uint64_t stream_playback_starvation_received_total = 0;
     std::uint64_t stream_static_keyframe_refresh_attempt_total = 0;
     std::uint64_t stream_static_keyframe_refresh_success_total = 0;
-    std::atomic<std::uint64_t> stream_keyframe_refresh_request_generation{0};
     std::atomic<std::uint64_t> stream_keyframe_refresh_completed_generation{0};
-    std::atomic<std::uint32_t> stream_held_still_bitrate_kbps{0};
+    std::atomic<std::uint64_t> stream_refresh_ticket{0};
+    struct QualityRefreshState {
+        redclaw::capture::QualityCandidateRecord candidate{};
+        redclaw::capture::QualityCandidateRecord confirmed{};
+        std::uint64_t sharp_accepted_ms = 0;
+    };
+    std::mutex stream_quality_record_mutex;
+    QualityRefreshState stream_quality_record;
     std::uint64_t stream_still_refresh_source_revision = 0;
     std::uint64_t last_stream_playback_starvation_frame_id = 0;
     std::uint64_t stream_last_playback_starvation_frame_id_received = 0;
@@ -3127,6 +3133,8 @@ int run_runtime_mode(
     std::uint64_t stream_latest_displayable_frame_id = 0;
     std::uint64_t stream_latest_displayable_keyframe_id = 0;
     std::uint64_t stream_latest_presented_frame_id = 0;
+    std::uint64_t stream_latest_presented_keyframe_id = 0;
+    std::uint64_t stream_observed_capture_generation = 0;
     std::uint64_t stream_gui_decoded_frames = 0;
     std::uint64_t stream_gui_feedback_at_ms = 0;
     redclaw::session::ControllerPlaybackIdentity stream_gui_feedback_identity;
@@ -3146,6 +3154,7 @@ int run_runtime_mode(
     std::mutex stream_capture_frame_mutex;
     std::shared_ptr<redclaw::capture::CapturedFrame> stream_latest_captured_frame;
     std::uint64_t stream_latest_captured_frame_sequence = 0;
+    std::uint64_t stream_latest_capture_geometry_revision = 0;
     std::uint64_t stream_latest_captured_frame_ready_ms = 0;
     std::uint32_t stream_source_width_snapshot = 0;
     std::uint32_t stream_source_height_snapshot = 0;
@@ -3603,11 +3612,37 @@ int run_runtime_mode(
         return send_control_message(message, &send_error);
     };
 
+    auto load_quality_record = [&]() {
+        std::lock_guard lock(stream_quality_record_mutex);
+        return stream_quality_record;
+    };
+    auto clear_quality_refresh_record = [&]() {
+        std::lock_guard lock(stream_quality_record_mutex);
+        stream_quality_record = {};
+    };
+    auto publish_refresh = [&](
+        redclaw::capture::EncoderRefreshReason reason,
+        std::uint64_t pending_recovery_generation = 0) -> redclaw::capture::EncoderRefreshTicket {
+        std::uint64_t current = stream_refresh_ticket.load();
+        for (;;) {
+            const auto published = redclaw::capture::publish_encoder_refresh_ticket(
+                redclaw::capture::unpack_encoder_refresh_ticket(current),
+                stream_keyframe_refresh_completed_generation.load(),
+                reason,
+                pending_recovery_generation);
+            const auto packed = redclaw::capture::pack_encoder_refresh_ticket(published);
+            if (packed == current) {
+                return published;
+            }
+            if (stream_refresh_ticket.compare_exchange_weak(current, packed)) {
+                return published;
+            }
+        }
+    };
     auto apply_source_activity_update = [&](
                                          const redclaw::session::DesktopSourceActivityUpdate& update) {
         if (update.request_keyframe) {
-            stream_encoder_session.request_keyframe();
-            stream_keyframe_refresh_request_generation.fetch_add(1);
+            (void)publish_refresh(redclaw::capture::EncoderRefreshReason::kRecovery);
             stream_work_coordinator.post(
                 update.request_reference_frame
                     ? redclaw::session::HostStreamWorkReason::kSourceReference
@@ -3757,6 +3792,13 @@ int run_runtime_mode(
             }
 
             if (event.type == redclaw::net::MediaPacerFrameEventType::kDropped) {
+                {
+                    std::lock_guard lock(stream_quality_record_mutex);
+                    if (event.frame_id != 0
+                        && event.frame_id == stream_quality_record.candidate.frame_id) {
+                        stream_quality_record.candidate = {};
+                    }
+                }
                 std::lock_guard<std::mutex> lock(callback_mutex);
                 (void)stream_sent_frame_metadata.finish(event.frame_id,
                     redclaw::net::SentVideoFrameState::kDropped, event.sent_fragments);
@@ -3768,7 +3810,7 @@ int run_runtime_mode(
                            || event.reason == "data_channel_buffer_deadline"
                            || event.reason == "media_channel_unavailable_deadline") {
                     ++stream_counters.transmit_backpressure_drops;
-                } else {
+                } else if (event.reason != "optional_quality_yielded_to_recovery") {
                     ++stream_counters.transmit_failures;
                 }
                 stream_counters.last_error = "media pacer dropped frame_id="
@@ -3788,8 +3830,7 @@ int run_runtime_mode(
                 return;
             }
 
-            stream_encoder_session.request_keyframe();
-            stream_keyframe_refresh_request_generation.fetch_add(1);
+            (void)publish_refresh(redclaw::capture::EncoderRefreshReason::kRecovery);
             stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kStateChanged);
         },
         [&]() {
@@ -5069,8 +5110,7 @@ int run_runtime_mode(
                     }
                     stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kViewport);
                     if (activity_update.request_keyframe) {
-                        stream_encoder_session.request_keyframe();
-                        stream_keyframe_refresh_request_generation.fetch_add(1);
+                        (void)publish_refresh(redclaw::capture::EncoderRefreshReason::kRecovery);
                     }
                     stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kStateChanged);
                     if (activity_update.state_changed) {
@@ -5141,8 +5181,24 @@ int run_runtime_mode(
             if (control.type == redclaw::protocol::StreamControlMessageTypeV1::kReceiverNetworkStats
                 && options.role == RuntimeRole::kHost) {
                 {
-                    std::lock_guard<std::mutex> lock(callback_mutex);
+                    std::scoped_lock lock(callback_mutex, stream_quality_record_mutex);
                     stream_receiver_stats_snapshot = control;
+                    if (control.playback_feedback_version == 1) {
+                        const auto same_playback = [&](const auto& picture) {
+                            return picture.playback_session == control.playback_session
+                                && picture.playback_revision == control.playback_revision;
+                        };
+                        auto& quality = stream_quality_record;
+                        if (quality.candidate.frame_id != 0 && !same_playback(quality.candidate)) {
+                            quality.candidate = {};
+                        }
+                        if (quality.confirmed.frame_id != 0
+                            && (!same_playback(quality.confirmed)
+                                || control.presented_keyframe_id > quality.confirmed.frame_id)) {
+                            quality.confirmed = {};
+                            quality.sharp_accepted_ms = 0;
+                        }
+                    }
                 }
                 const bool capture_presented =
                     stream_capture_gate.presented(control.latest_presented_frame_id, now_steady_ms());
@@ -5157,6 +5213,32 @@ int run_runtime_mode(
                     activity_update = stream_source_activity_tracker.on_displayable_ack(
                         control.observed_source_activity_revision,
                         control.latest_displayable_keyframe_id);
+                }
+                const auto quality_before = load_quality_record();
+                const auto quality_decision = redclaw::capture::decide_quality_candidate(
+                    quality_before.candidate,
+                    control.presented_keyframe_id,
+                    control.playback_session,
+                    control.playback_revision,
+                    control.playback_feedback_version,
+                    stream_capture_gate.snapshot().generation);
+                if (quality_decision.update == redclaw::capture::QualityCandidateUpdate::kInvalidate) {
+                    std::lock_guard lock(stream_quality_record_mutex);
+                    redclaw::capture::invalidate_quality_candidate_if_current(
+                        quality_before.candidate, stream_quality_record.candidate);
+                } else if (quality_decision.update == redclaw::capture::QualityCandidateUpdate::kConfirm) {
+                    (void)stream_capture_gate.with_picture(
+                        quality_before.candidate.capture_generation,
+                        quality_before.candidate.geometry_revision,
+                        [&] {
+                            std::lock_guard lock(stream_quality_record_mutex);
+                            if (redclaw::capture::quality_candidate_snapshot_unchanged(
+                                    quality_before.candidate, stream_quality_record.candidate)) {
+                                stream_quality_record.confirmed = quality_before.candidate;
+                                stream_quality_record.sharp_accepted_ms = now_steady_ms();
+                                stream_quality_record.candidate = {};
+                            }
+                        });
                 }
                 if (activity_update.state_changed || capture_presented) {
                     (void)publish_source_activity(activity_update.snapshot, capture_presented);
@@ -5263,16 +5345,23 @@ int run_runtime_mode(
                     stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kStateChanged);
                 }
                 const auto pacer = stream_media_pacer.telemetry();
-                // Receiver retries must not replace a normally progressing IDR
-                // or reset the admission cooldown for the same recovery.
+                // Receiver retries must not replace a normally progressing
+                // recovery IDR. An optional quality frame still waiting to send
+                // yields to this request.
                 redclaw::session::DesktopSourceActivityUpdate activity_update;
                 {
                     std::lock_guard source_lock(stream_source_activity_mutex);
-                    if (stream_source_activity_tracker.snapshot().state
+                    const auto ticket = redclaw::capture::unpack_encoder_refresh_ticket(
+                        stream_refresh_ticket.load());
+                    const bool quality_waiting = ticket.reason
+                            == redclaw::capture::EncoderRefreshReason::kQualityStill
+                        && ticket.generation > stream_keyframe_refresh_completed_generation.load();
+                    if (quality_waiting
+                        || stream_source_activity_tracker.snapshot().state
                             == redclaw::session::DesktopSourceActivityState::kStatic
                         || (!pacer.keyframe_required
-                            && stream_keyframe_refresh_request_generation.load()
-                                <= stream_keyframe_refresh_completed_generation.load())) {
+                            && redclaw::capture::scheduled_refresh_generation(
+                                ticket, stream_keyframe_refresh_completed_generation.load()) == 0)) {
                         activity_update = stream_source_activity_tracker.on_keyframe_request();
                     }
                 }
@@ -6032,6 +6121,7 @@ int run_runtime_mode(
         }
         const auto previous = stream_capture_gate.snapshot();
         if (stream_capture_gate.update(telemetry.availability, telemetry.generation, kind)) {
+            clear_quality_refresh_record();
             navigation_thumbnails.invalidate();
             {
                 std::lock_guard<std::mutex> lock(stream_capture_frame_mutex);
@@ -6039,8 +6129,7 @@ int run_runtime_mode(
                 stream_latest_captured_frame_ready_ms = 0;
             }
             stream_media_pacer.reset();
-            stream_encoder_session.request_keyframe();
-            stream_keyframe_refresh_request_generation.fetch_add(1);
+            (void)publish_refresh(redclaw::capture::EncoderRefreshReason::kRecovery);
             runtime_loop_wake.notify();
         }
         return previous.availability != telemetry.availability || previous.generation != telemetry.generation;
@@ -6177,7 +6266,7 @@ int run_runtime_mode(
                     }
                     capture_display_removed.store(true);
                     runtime_loop_wake.notify();
-                    stream_keyframe_refresh_request_generation.fetch_add(1);
+                    (void)publish_refresh(redclaw::capture::EncoderRefreshReason::kRecovery);
                 }
                 navigation_thumbnails.invalidate();
                 send_desktop_display_catalog();
@@ -6227,6 +6316,7 @@ int run_runtime_mode(
                 stream_capture_gate.begin_geometry_change(display_changed
                     ? redclaw::capture::CaptureGeometryChange::kDisplay
                     : redclaw::capture::CaptureGeometryChange::kRegion, now_steady_ms());
+                clear_quality_refresh_record();
                 stream_capture_cadence.reset();
                 if (display_changed) {
                     stream_capture_region_rollback_display = stream_selected_display;
@@ -6252,14 +6342,14 @@ int run_runtime_mode(
                 }
                 navigation_thumbnails.invalidate();
                 stream_media_pacer.reset();
-                stream_encoder_session.request_keyframe();
-                stream_keyframe_refresh_request_generation.fetch_add(1);
+                (void)publish_refresh(redclaw::capture::EncoderRefreshReason::kRecovery);
             }
         }
 
         if (stream_capture_started && stream_capture_session.encoderInputRestartPending()
             && !stream_capture_gate.snapshot().navigation_pending) {
             stream_capture_gate.begin_geometry_change(redclaw::capture::CaptureGeometryChange::kEncoderDevice, now_steady_ms());
+            clear_quality_refresh_record();
             stream_capture_session.stop();
             stream_capture_started = false;
         }
@@ -6480,9 +6570,11 @@ int run_runtime_mode(
         if (captured_frame.local_capture_begin_us != 0) {
             captured_frame.local_capture_ready_us = redclaw::net::media_trace_now_us();
         }
+        const auto capture_geometry_revision = stream_capture_gate.snapshot().input_reset_revision;
         {
             std::lock_guard<std::mutex> frame_lock(stream_capture_frame_mutex);
             stream_latest_captured_frame = latest_frame;
+            stream_latest_capture_geometry_revision = capture_geometry_revision;
             ++stream_latest_captured_frame_sequence;
             stream_latest_captured_frame_ready_ms = now_steady_ms();
         }
@@ -6592,9 +6684,20 @@ int run_runtime_mode(
             return;
         }
 
+        const bool pacer_keyframe_required =
+            stream_media_pacer.telemetry().keyframe_required;
+        const bool recovery_needs_capacity = redclaw::capture::recovery_needs_encode_capacity(
+            pacer_keyframe_required,
+            redclaw::capture::unpack_encoder_refresh_ticket(stream_refresh_ticket.load()),
+            stream_keyframe_refresh_completed_generation.load());
         {
             std::lock_guard<std::mutex> source_lock(stream_source_activity_mutex);
-            const auto state = stream_source_activity_tracker.snapshot().state;
+            auto state = stream_source_activity_tracker.snapshot().state;
+            // A display ACK for an older reference can settle the source
+            // while a newer recovery ticket still needs the retained capture.
+            if (state == redclaw::session::DesktopSourceActivityState::kStatic && recovery_needs_capacity) {
+                state = stream_source_activity_tracker.on_keyframe_request().snapshot.state;
+            }
             if (state != redclaw::session::DesktopSourceActivityState::kActive
                 && state != redclaw::session::DesktopSourceActivityState::kStaticPending) {
                 return;
@@ -6605,20 +6708,41 @@ int run_runtime_mode(
         // The capture side already owns the two-slot
         // latest-frame policy, so network pressure skips old capture
         // opportunities without damaging the encoder prediction chain.
+        if (recovery_needs_capacity) {
+            stream_media_pacer.discard_optional_quality_pending();
+        }
         if (!stream_media_pacer.can_accept_frame()) {
             return;
         }
-        const bool pacer_keyframe_required =
-            stream_media_pacer.telemetry().keyframe_required;
 
         std::shared_ptr<redclaw::capture::CapturedFrame> captured_frame;
         std::uint64_t capture_sequence = 0;
+        std::uint64_t capture_geometry_revision = 0;
         std::uint64_t capture_ready_ms = 0;
         std::uint64_t keyframe_refresh_generation = 0;
         bool static_keyframe_refresh = false;
         {
             std::lock_guard<std::mutex> frame_lock(stream_capture_frame_mutex);
-            keyframe_refresh_generation = stream_keyframe_refresh_request_generation.load();
+            const auto refresh_completed = stream_keyframe_refresh_completed_generation.load();
+            const auto refresh_ticket = redclaw::capture::unpack_encoder_refresh_ticket(
+                stream_refresh_ticket.load());
+            keyframe_refresh_generation = redclaw::capture::scheduled_refresh_generation(
+                refresh_ticket, refresh_completed);
+            const auto sharp_accepted_ms = load_quality_record().sharp_accepted_ms;
+            const bool optional_quality = refresh_ticket.reason
+                    == redclaw::capture::EncoderRefreshReason::kQualityStill
+                && keyframe_refresh_generation == refresh_ticket.generation
+                && keyframe_refresh_generation > refresh_completed;
+            if (optional_quality
+                && !pacer_keyframe_required
+                && redclaw::capture::sharp_still_hold_is_active(
+                    sharp_accepted_ms, now_steady_ms(), 30000)) {
+                std::uint64_t completed = refresh_completed;
+                while (completed < refresh_ticket.generation
+                    && !stream_keyframe_refresh_completed_generation.compare_exchange_weak(
+                        completed, refresh_ticket.generation)) {
+                }
+            }
             static_keyframe_refresh = pacer_keyframe_required
                 || keyframe_refresh_generation
                     > stream_keyframe_refresh_completed_generation.load();
@@ -6627,12 +6751,14 @@ int run_runtime_mode(
                     || static_keyframe_refresh)) {
                 captured_frame = stream_latest_captured_frame;
                 capture_sequence = stream_latest_captured_frame_sequence;
+                capture_geometry_revision = stream_latest_capture_geometry_revision;
                 capture_ready_ms = static_keyframe_refresh
                     ? now_ms
                     : stream_latest_captured_frame_ready_ms;
             }
         }
-        if (!captured_frame || !stream_capture_gate.accepts(captured_frame->capture_generation)) {
+        if (!captured_frame || !stream_capture_gate.accepts(
+                captured_frame->capture_generation, capture_geometry_revision)) {
             return;
         }
 
@@ -7223,21 +7349,50 @@ int run_runtime_mode(
             std::lock_guard<std::mutex> lock(callback_mutex);
             ++stream_host_stage_telemetry_snapshot.encode_submit_attempt_count;
         }
+        auto encoded_refresh_action = redclaw::capture::SettledRefreshAction::kForceRecoveryKeyframe;
         if (static_keyframe_refresh) {
             // Desktop Duplication is event driven and does not produce a new
             // capture sequence for an unchanged desktop. A lost startup/IDR
             // frame must still be recoverable, so re-encode the retained latest
             // capture as an IDR without creating another captured-frame slot.
-            // The held picture uses the nominal interactive budget. Submission
-            // cadence stays at the reduced target.
-            stream_encoder_session.request_keyframe();
+            // A settled picture spends one nominal second on this single IDR.
+            // The live per-frame budget returns as soon as the packet is out.
+            bool settled_reference = false;
+            {
+                std::lock_guard<std::mutex> source_lock(stream_source_activity_mutex);
+                const auto state = stream_source_activity_tracker.snapshot().state;
+                settled_reference = state == redclaw::session::DesktopSourceActivityState::kStatic
+                    || state == redclaw::session::DesktopSourceActivityState::kStaticPending;
+            }
+            const auto refresh_ticket = redclaw::capture::unpack_encoder_refresh_ticket(
+                stream_refresh_ticket.load());
+            // No encoder/input pair has a measured one-second still budget yet.
+            // Optional refresh stays a normal IDR until one combination is verified.
+            const bool still_budget_enabled = false;
+            encoded_refresh_action = redclaw::capture::resolve_settled_refresh_action({
+                .pacer_keyframe_required = pacer_keyframe_required,
+                .settled = settled_reference,
+                .optional_quality = refresh_ticket.reason
+                        == redclaw::capture::EncoderRefreshReason::kQualityStill
+                    && keyframe_refresh_generation == refresh_ticket.generation,
+                .sharp_still_accepted_recently = redclaw::capture::sharp_still_hold_is_active(
+                    load_quality_record().sharp_accepted_ms, now_steady_ms(), 30000),
+                .still_budget_enabled = still_budget_enabled,
+            });
+            if (encoded_refresh_action == redclaw::capture::SettledRefreshAction::kEncodeStillReference) {
+                stream_encoder_session.request_still_reference();
+            } else if (encoded_refresh_action == redclaw::capture::SettledRefreshAction::kForceRecoveryKeyframe
+                || encoded_refresh_action == redclaw::capture::SettledRefreshAction::kEncodeOptionalQualityIdr) {
+                stream_encoder_session.request_keyframe();
+            }
             const std::uint32_t still_bitrate_kbps = redclaw::capture::desktop_still_bitrate_kbps(
                 encode_width,
                 encode_height,
                 stream_encoder_codec);
             const std::uint32_t active_bitrate_kbps =
                 stream_encoder_session.diagnostics().active_target_bitrate_kbps;
-            if (still_bitrate_kbps > active_bitrate_kbps) {
+            if (encoded_refresh_action == redclaw::capture::SettledRefreshAction::kEncodeStillReference
+                && still_bitrate_kbps > active_bitrate_kbps) {
                 std::string still_rate_error;
                 const auto still_rate_status = stream_encoder_session.update_rate_control(
                     still_bitrate_kbps,
@@ -7257,20 +7412,39 @@ int run_runtime_mode(
             &stream_encoder_worker_stage,
             &stream_encoder_worker_stage_since_ms,
             HostStreamWorkerStage::kEncodeFrame);
+        redclaw::capture::EncoderFrameSubmission submission{
+            .capture_sequence = capture_sequence,
+            .capture_generation = captured_frame->capture_generation,
+            .geometry_revision = capture_geometry_revision,
+            .source_region = captured_frame->source_region,
+            .rate_revision = encoded_rate_revision,
+            .target_fps = encoded_target_fps,
+            .target_bitrate_kbps = encoded_target_bitrate_kbps,
+        };
+        if (static_keyframe_refresh) {
+            if (encoded_refresh_action == redclaw::capture::SettledRefreshAction::kForceRecoveryKeyframe) {
+                submission.refresh = {keyframe_refresh_generation, redclaw::capture::EncoderRefreshReason::kRecovery};
+            } else if (redclaw::capture::refresh_submission_is_optional_quality(encoded_refresh_action)) {
+                submission.refresh = {keyframe_refresh_generation, redclaw::capture::EncoderRefreshReason::kQualityStill};
+            }
+        }
         if (!stream_encoder_session.encode_bgra_frame(
                 *captured_frame,
                 now_unix_ms(),
                 &encoded_packet,
-                &encode_error)) {
+                &encode_error,
+                submission)) {
             const auto encoder_diagnostics = stream_encoder_session.diagnostics();
             using EncoderFailure = redclaw::capture::EncoderExecutionFailureCategory;
             const auto failure = encoder_diagnostics.last_failure;
             const bool forced_idr_unavailable = failure == EncoderFailure::kForcedIdrUnavailable;
+            const bool encoder_running = stream_encoder_session.is_running();
             const bool restart_encoder = redclaw::capture::encoder_execution_requires_restart(
-                failure, stream_encoder_session.is_running());
+                failure, encoder_running);
             stream_capture_session.configureFrameDelivery(encoder_diagnostics.requested_capture_delivery);
             if (restart_encoder) {
-                if (stream_encoder_codec == redclaw::capture::EncoderCodec::kHevc) {
+                if (stream_encoder_codec == redclaw::capture::EncoderCodec::kHevc
+                    && redclaw::capture::encoder_execution_requires_codec_fallback(failure, encoder_running)) {
                     video_codec_negotiator.record_hevc_encoder_open_failure();
                     std::cout << "Runtime video codec renegotiation role=" << role_name
                               << " from=hevc reason=" << (forced_idr_unavailable
@@ -7288,7 +7462,9 @@ int run_runtime_mode(
             std::lock_guard<std::mutex> lock(callback_mutex);
             stream_encoder_diagnostics_snapshot = encoder_diagnostics;
             if (!restart_encoder && failure == EncoderFailure::kOutputNotReady) {
-                stream_last_encoded_capture_sequence = capture_sequence;
+                // The capture sequence is still the one to encode. Marking it
+                // done here leaves a static desktop with no later chance to
+                // send the recovery IDR.
                 ++stream_host_stage_telemetry_snapshot.encode_output_not_ready_count;
                 return;
             }
@@ -7302,13 +7478,45 @@ int run_runtime_mode(
             return;
         }
 
-        if (frame_trace.enabled) frame_trace.encode_end_us = redclaw::net::media_trace_now_us();
+        const auto& output = encoded_packet.submission;
+        if (output.capture_generation == 0) {
+            // An unidentified packet cannot advance any ticket. Keep a
+            // recovery already submitted to the codec eligible for delivery.
+            (void)publish_refresh(
+                redclaw::capture::EncoderRefreshReason::kRecovery,
+                encoded_packet.pending_recovery_generation);
+            stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kKeyframe);
+            return;
+        }
+        stream_last_encoded_capture_sequence = capture_sequence;
+        if (!stream_capture_gate.accepts(output.capture_generation, output.geometry_revision)) {
+            return;
+        }
+        const auto pending_refresh = redclaw::capture::unpack_encoder_refresh_ticket(
+            stream_refresh_ticket.load());
+        if (pending_refresh.reason == redclaw::capture::EncoderRefreshReason::kRecovery
+            && pending_refresh.generation > stream_keyframe_refresh_completed_generation.load()
+            && (output.refresh.reason != redclaw::capture::EncoderRefreshReason::kRecovery
+                || output.refresh.generation < pending_refresh.generation)) {
+            return;
+        }
+        if (frame_trace.enabled) {
+            frame_trace.enabled = output.capture_sequence == capture_sequence;
+            frame_trace.encode_end_us = redclaw::net::media_trace_now_us();
+        }
         redclaw::render::EncodedVideoFrame encoded_frame;
         encoded_frame.codec = to_render_codec(encoded_packet.codec);
         encoded_frame.width = encode_width;
         encoded_frame.height = encode_height;
         encoded_frame.timestamp_ms = encoded_packet.timestamp_ms;
         encoded_frame.keyframe = encoded_packet.keyframe;
+        if (output.refresh.reason != redclaw::capture::EncoderRefreshReason::kNone
+            && encoded_packet.keyframe) {
+            std::cout << "Runtime static reference frame"
+                      << " bytes=" << encoded_packet.payload.size()
+                      << " width=" << encode_width
+                      << " height=" << encode_height << '\n';
+        }
         encoded_frame.payload = std::move(encoded_packet.payload);
         const auto encoder_diagnostics = stream_encoder_session.diagnostics();
         stream_capture_session.configureFrameDelivery(encoder_diagnostics.requested_capture_delivery);
@@ -7317,47 +7525,68 @@ int run_runtime_mode(
             stream_encoder_diagnostics_snapshot = encoder_diagnostics;
             ++stream_counters.encoded_frames;
         }
-        stream_last_encoded_capture_sequence = capture_sequence;
         const std::uint64_t frame_id = ++stream_video_frame_id;
         encoded_frame.frame_id = frame_id;
         redclaw::net::PacedEncodedVideoFrame paced_frame;
         paced_frame.trace = frame_trace;
         paced_frame.frame_id = frame_id;
-        paced_frame.rate_revision = encoded_rate_revision;
-        paced_frame.capture_region_revision =
-            captured_frame->source_region.revision;
+        paced_frame.rate_revision = output.rate_revision;
+        paced_frame.capture_region_revision = output.source_region.revision;
         paced_frame.codec = encoded_video_codec_to_binary(encoded_frame.codec);
         paced_frame.width = encoded_frame.width;
         paced_frame.height = encoded_frame.height;
         paced_frame.timestamp_ms = encoded_frame.timestamp_ms;
-        paced_frame.target_fps = encoded_target_fps;
-        paced_frame.target_bitrate_kbps = encoded_target_bitrate_kbps;
-        paced_frame.keyframe_refresh_generation = static_keyframe_refresh
-            ? keyframe_refresh_generation
-            : 0;
+        paced_frame.target_fps = output.target_fps;
+        paced_frame.target_bitrate_kbps = output.target_bitrate_kbps;
+        paced_frame.keyframe_refresh_generation = output.refresh.generation;
+        paced_frame.recovery_frame = output.refresh.reason == redclaw::capture::EncoderRefreshReason::kRecovery;
+        paced_frame.optional_quality_refresh = output.refresh.reason == redclaw::capture::EncoderRefreshReason::kQualityStill;
+        paced_frame.quality_still_refresh = paced_frame.optional_quality_refresh
+            && encoded_packet.keyframe && encoder_diagnostics.still_budget_applied;
         paced_frame.keyframe = encoded_frame.keyframe;
         const auto encoded_content = redclaw::capture::resolve_capture_region_content_rect(
-            captured_frame->source_region,
+            output.source_region,
             encoded_frame.width,
             encoded_frame.height);
         paced_frame.content_rect_x = encoded_content.x;
         paced_frame.content_rect_y = encoded_content.y;
         paced_frame.content_rect_width = encoded_content.width;
         paced_frame.content_rect_height = encoded_content.height;
+        const bool submitted_quality_still = paced_frame.quality_still_refresh;
         paced_frame.payload = std::move(encoded_frame.payload);
         set_stream_worker_stage(
             &stream_encoder_worker_stage,
             &stream_encoder_worker_stage_since_ms,
             HostStreamWorkerStage::kSubmitFrame);
-        if (stream_media_submission_paused.load()
-            || !stream_capture_gate.accepts(captured_frame->capture_generation)) {
+        if (stream_media_submission_paused.load()) {
             return;
         }
         redclaw::net::MediaAdmissionResult admission;
-        if (!stream_capture_gate.submit(captured_frame->capture_generation, [&]() {
+        if (!stream_capture_gate.with_picture(output.capture_generation, output.geometry_revision, [&] {
+                if (submitted_quality_still) {
+                    std::scoped_lock lock(callback_mutex, stream_quality_record_mutex);
+                    const auto& playback = stream_receiver_stats_snapshot;
+                    if (playback.playback_feedback_version == 1 && !playback.playback_paused) {
+                        stream_quality_record.candidate = {
+                            .frame_id = frame_id,
+                            .playback_session = playback.playback_session,
+                            .playback_revision = playback.playback_revision,
+                            .capture_generation = output.capture_generation,
+                            .bitrate_kbps = redclaw::capture::desktop_still_bitrate_kbps(
+                                encoded_frame.width, encoded_frame.height, encoded_packet.codec),
+                            .geometry_revision = output.geometry_revision,
+                        };
+                    }
+                }
                 admission = encoding_reservation.submit(std::move(paced_frame));
             })) { return; }
         if (!admission.ready()) {
+            if (submitted_quality_still) {
+                std::lock_guard lock(stream_quality_record_mutex);
+                if (stream_quality_record.candidate.frame_id == frame_id) {
+                    stream_quality_record.candidate = {};
+                }
+            }
             std::lock_guard<std::mutex> lock(callback_mutex);
             ++stream_counters.transmit_backpressure_drops;
             stream_counters.last_error = "encoded frame rejected by media pacer frame_id="
@@ -7367,16 +7596,17 @@ int run_runtime_mode(
         }
 
         if (encoded_frame.keyframe) {
-            if (static_keyframe_refresh) {
-                stream_held_still_bitrate_kbps.store(
-                    stream_encoder_session.diagnostics().active_target_bitrate_kbps);
+            if (!submitted_quality_still
+                && output.refresh.reason != redclaw::capture::EncoderRefreshReason::kNone) {
+                clear_quality_refresh_record();
             }
-            const bool first_capture_keyframe = stream_capture_gate.submitted_keyframe(captured_frame->capture_generation, frame_id);
+            const bool first_capture_keyframe =
+                stream_capture_gate.submitted_keyframe(output.capture_generation, frame_id);
             redclaw::session::DesktopSourceActivityUpdate activity_update;
             {
                 std::lock_guard<std::mutex> source_lock(stream_source_activity_mutex);
                 activity_update = stream_source_activity_tracker.on_reference_submitted(
-                    frame_id, frame_id, now_steady_ms(), encoded_rate_revision);
+                    frame_id, frame_id, now_steady_ms(), output.rate_revision);
             }
             apply_source_activity_update(activity_update);
             if (first_capture_keyframe) { (void)publish_source_activity(activity_update.snapshot); }
@@ -7515,22 +7745,30 @@ int run_runtime_mode(
                     ? running_codec_change_due(negotiation, video_codec_negotiator.select(host_video_encode, negotiation))
                     : std::nullopt;
                 redclaw::session::DesktopSourceActivityUpdate codec_refresh;
+                bool source_settled = false;
                 {
                     std::lock_guard lock(stream_source_activity_mutex);
                     auto state = stream_source_activity_tracker.snapshot().state;
                     if (codec_due && *codec_due <= now_ms
                         && state != redclaw::session::DesktopSourceActivityState::kUnknown
                         && (state == redclaw::session::DesktopSourceActivityState::kStatic
-                            || stream_keyframe_refresh_request_generation.load()
-                                <= stream_keyframe_refresh_completed_generation.load())) {
+                            || redclaw::capture::scheduled_refresh_generation(
+                                redclaw::capture::unpack_encoder_refresh_ticket(stream_refresh_ticket.load()),
+                                stream_keyframe_refresh_completed_generation.load()) == 0)) {
                         codec_refresh = stream_source_activity_tracker.on_keyframe_request();
                         state = codec_refresh.snapshot.state;
                     }
                     readiness.source_active = state == redclaw::session::DesktopSourceActivityState::kActive
                         || state == redclaw::session::DesktopSourceActivityState::kStaticPending;
+                    source_settled = state == redclaw::session::DesktopSourceActivityState::kStatic;
                 }
                 apply_source_activity_update(codec_refresh);
-                const auto admission = stream_media_pacer.admission();
+                const bool recovery_needs_capacity = redclaw::capture::recovery_needs_encode_capacity(
+                    stream_media_pacer.telemetry().keyframe_required,
+                    redclaw::capture::unpack_encoder_refresh_ticket(stream_refresh_ticket.load()),
+                    stream_keyframe_refresh_completed_generation.load());
+                readiness.source_active |= source_settled && recovery_needs_capacity;
+                const auto admission = stream_media_pacer.admit_encode(recovery_needs_capacity);
                 readiness.capacity_available = admission.ready()
                     || admission.state == redclaw::net::MediaAdmissionState::kBudgetInfeasible;
                 if (admission.state == redclaw::net::MediaAdmissionState::kBudgetInfeasible) {
@@ -7542,8 +7780,9 @@ int run_runtime_mode(
                     readiness.frame_pending = stream_latest_captured_frame
                         && (recovery_pending
                             || stream_latest_captured_frame_sequence != stream_last_encoded_capture_sequence
-                            || stream_keyframe_refresh_request_generation.load()
-                                > stream_keyframe_refresh_completed_generation.load());
+                            || redclaw::capture::scheduled_refresh_generation(
+                                redclaw::capture::unpack_encoder_refresh_ticket(stream_refresh_ticket.load()),
+                                stream_keyframe_refresh_completed_generation.load()) != 0);
                 }
                 auto wait = redclaw::session::host_stream_encode_wait(readiness, now_ms);
                 if (codec_due && *codec_due > now_ms) {
@@ -7816,6 +8055,8 @@ int run_runtime_mode(
                     stream_latest_displayable_keyframe_id =
                         command.latest_displayable_keyframe_id;
                     stream_latest_presented_frame_id = command.latest_presented_frame_id;
+                    stream_latest_presented_keyframe_id = command.presented_keyframe_id;
+                    stream_observed_capture_generation = command.capture_generation;
                     if (stream_gui_stats_baseline_pending
                         || command.decoded_frames < stream_gui_last_raw_decoded_frames
                         || command.rendered_frames < stream_gui_last_raw_rendered_frames) {
@@ -8850,7 +9091,7 @@ int run_runtime_mode(
                     // media/control epoch is ready. Stopping a hardware encoder
                     // concurrently with driver-owned frames can block the Host
                     // before it publishes the next DHT generation.
-                    stream_keyframe_refresh_request_generation.fetch_add(1);
+                    (void)publish_refresh(redclaw::capture::EncoderRefreshReason::kRecovery);
                 } else {
                     std::lock_guard<std::mutex> encoder_lock(stream_encoder_mutex);
                     stream_encoder_session.stop();
@@ -8859,7 +9100,8 @@ int run_runtime_mode(
                     stream_encoder_height = 0;
                     stream_last_encoded_capture_sequence = 0;
                     stream_last_applied_geometry_transaction_id = 0;
-                    stream_keyframe_refresh_request_generation.store(0);
+                    stream_refresh_ticket.store(0);
+                    clear_quality_refresh_record();
                     stream_keyframe_refresh_completed_generation.store(0);
                 }
                 {
@@ -8894,6 +9136,9 @@ int run_runtime_mode(
                     stream_latest_displayable_frame_id = 0;
                     stream_latest_displayable_keyframe_id = 0;
                     stream_latest_presented_frame_id = 0;
+                    stream_latest_presented_keyframe_id = 0;
+                    stream_observed_capture_generation = 0;
+                    clear_quality_refresh_record();
                     stream_gui_decoded_frames = 0;
                     stream_gui_rendered_frames = 0;
                     stream_gui_decoded_baseline = 0;
@@ -9110,6 +9355,8 @@ int run_runtime_mode(
                         stats.latest_displayable_frame_id = stream_latest_displayable_frame_id;
                         stats.latest_displayable_keyframe_id = stream_latest_displayable_keyframe_id;
                         stats.latest_presented_frame_id = stream_latest_presented_frame_id;
+                        stats.presented_keyframe_id = stream_latest_presented_keyframe_id;
+                        stats.capture_generation = stream_observed_capture_generation;
                     }
                 }
                 controller_playback.stamp_feedback(stats, playback);
@@ -9318,14 +9565,21 @@ int run_runtime_mode(
                 && !receiver_stats.playback_paused
                 && !playback_identity_changed
                 && media_transport_stats.buffered_amount == 0;
-            if (redclaw::net::static_still_refresh_due({
+            const auto quality_record = load_quality_record();
+            const bool quality_due = redclaw::net::static_still_refresh_due({
                     .source_static = true,
                     .path_clear = path_clear,
-                    .held_bitrate_kbps = stream_held_still_bitrate_kbps.load(),
+                    .held_bitrate_kbps = quality_record.confirmed.bitrate_kbps,
                     .still_bitrate_kbps = still_bitrate_kbps,
                     .source_revision = adaptation_source_snapshot.revision,
                     .requested_revision = stream_still_refresh_source_revision,
-                })) {
+                });
+            const bool quality_hold = redclaw::capture::sharp_still_hold_is_active(
+                quality_record.sharp_accepted_ms, still_now_ms, 30000);
+            if (quality_due && !redclaw::capture::optional_quality_refresh_changes_source_state(
+                    quality_due, quality_hold)) {
+                stream_still_refresh_source_revision = adaptation_source_snapshot.revision;
+            } else if (quality_due) {
                 redclaw::session::DesktopSourceActivityUpdate still_refresh;
                 {
                     std::lock_guard<std::mutex> source_lock(stream_source_activity_mutex);
@@ -9337,11 +9591,17 @@ int run_runtime_mode(
                     }
                 }
                 if (still_refresh.request_keyframe) {
-                    apply_source_activity_update(still_refresh);
+                    const auto published = publish_refresh(
+                        redclaw::capture::EncoderRefreshReason::kQualityStill);
+                    stream_work_coordinator.post(
+                        published.reason == redclaw::capture::EncoderRefreshReason::kQualityStill
+                            ? redclaw::session::HostStreamWorkReason::kSourceReference
+                            : redclaw::session::HostStreamWorkReason::kKeyframe);
+                    stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kStateChanged);
                     std::cout << "Runtime static still refresh"
                               << " source_revision=" << still_refresh.snapshot.revision
                               << " submission_fps=" << submission_fps
-                              << " held_bitrate_kbps=" << stream_held_still_bitrate_kbps.load()
+                              << " held_bitrate_kbps=" << quality_record.confirmed.bitrate_kbps
                               << " still_bitrate_kbps=" << still_bitrate_kbps << '\n';
                 }
             }

@@ -2343,6 +2343,7 @@ bool launch_gui_shell(
   });
   std::uint64_t gui_control_message_id = 0;
   std::uint64_t source_activity_revision = 0;
+  std::uint64_t observed_capture_generation = 0;
   std::uint64_t source_reference_keyframe_id = 0;
   bool media_budget_waiting = false;
   redclaw::ui::CapturePlaybackState capture_playback_state;
@@ -2386,6 +2387,7 @@ bool launch_gui_shell(
     stats.message_id = ++gui_control_message_id;
     stats.sent_at_ms = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
     playback_progress.stamp_feedback(stats, source_activity_revision, receiver_decoded_frames, receiver_rendered_frames);
+    stats.capture_generation = observed_capture_generation;
 #if defined(_WIN32)
     const auto playback = direct_frame_pipe_server.playback_state();
     if (!playback.valid || playback.paused || playback.resynchronizing) return false;
@@ -3786,11 +3788,11 @@ bool launch_gui_shell(
     direct_frame_present_call_max_us =
         (std::max)(direct_frame_present_call_max_us, present_call_us);
     const auto on_draw = [&, generation = direct_frame.playback_generation,
-        frame_id = direct_frame.frame_id, timestamp = direct_frame.timestamp_ms, revision = direct_frame.capture_region_revision,
+        frame_id = direct_frame.frame_id, keyframe = direct_frame.keyframe, timestamp = direct_frame.timestamp_ms, revision = direct_frame.capture_region_revision,
         width = direct_frame.width, height = direct_frame.height,
         remote_frame_size = QSize(direct_frame.content_rect_width ? direct_frame.content_rect_width : direct_frame.width,
                                   direct_frame.content_rect_height ? direct_frame.content_rect_height : direct_frame.height)] {
-      const auto draw = playback_progress.record_draw(generation, frame_id);
+      const auto draw = playback_progress.record_draw(generation, frame_id, keyframe);
       if (draw == PlaybackFrameProgress::Draw::kRetired) return;
       if (draw == PlaybackFrameProgress::Draw::kNewFrame) {
         ++direct_frame_presented_frames;
@@ -4395,6 +4397,9 @@ bool launch_gui_shell(
             }
             refresh_remote_control_ui();
             source_activity_revision = control.source_activity_revision;
+            if (control.capture_generation != 0) {
+              observed_capture_generation = control.capture_generation;
+            }
             source_reference_keyframe_id = control.reference_keyframe_id;
             media_budget_waiting = control.media_budget_waiting;
             if (media_budget_waiting && !capture_playback_state.waiting()) {
@@ -4880,7 +4885,7 @@ bool launch_gui_shell(
           navigation_frame_pipe_server.request_session_reset();
           desktop_navigation_panel->set_transport_available(false);
           capture_playback_state = {};
-          source_activity_revision = source_reference_keyframe_id = 0;
+          source_activity_revision = source_reference_keyframe_id = observed_capture_generation = 0;
 #endif
           reset_playback_surface(
               "Waiting for the reconnected desktop stream",

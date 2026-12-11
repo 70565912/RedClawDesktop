@@ -314,6 +314,9 @@ message StreamControlMessageV1 {
   uint64 playback_revision = 98;
   uint64 playback_session = 99;
   bool decode_sample_valid = 100;
+  // Optional. The keyframe id actually presented, not a later displayable
+  // keyframe. Zero means the peer did not report one.
+  uint64 presented_keyframe_id = 101;
 }
 
 message WorkspaceControlV1 {
