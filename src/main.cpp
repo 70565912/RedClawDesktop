@@ -9889,6 +9889,8 @@ int run_runtime_mode(
                         .transmitted_frames = transmitted_frames,
                         .wire_bytes_per_frame = congestion_decision.wire_bytes_per_frame,
                         .probed_target_fps = congestion_decision.budget_probed ? congestion_decision.budget_target_fps : 0,
+                        .clear_probe_generation = congestion_decision.clear_probe_budget
+                            ? congestion_decision.recovery_probe.generation : 0,
                     });
                 stream_media_pacer.update_policy(
                     congestion_decision,
@@ -9997,6 +9999,8 @@ int run_runtime_mode(
                               << " budget_cut=" << congestion_decision.budget_cut
                               << " probe_generation=" << congestion_decision.recovery_probe.generation
                               << " budget_probed=" << congestion_decision.budget_probed
+                              << " clear_probe_budget=" << congestion_decision.clear_probe_budget
+                              << " cadence_probe_kbps=" << congestion_decision.recovery_probe.cadence_probe_kbps
                               << " draining_probe_budget=" << congestion_decision.draining_probe_budget
                               << " fps_before=" << adaptive_control.target_fps << " fps_after=" << desired_fps
                               << " bitrate_before=" << adaptive_control.target_bitrate_kbps

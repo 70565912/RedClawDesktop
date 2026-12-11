@@ -142,6 +142,20 @@ TEST_F(DrainingMediaProbe, CutSceneProbeRemainsBoundedWhenFramesBecomeCheaper) {
     EXPECT_EQ(measured.budget_target_fps, 21U);
 }
 
+TEST_F(DrainingMediaProbe, DeepCapProofIsDiscardedWhenQueueReboundsBeforeClear) {
+    seed();
+    sample.demand.target_fps = 1;
+    EXPECT_FALSE(observe(3000, 465, 698).probe);
+    EXPECT_FALSE(observe(4000, 3, 620).probe);
+    const auto armed = observe(5000, 3, 585);
+    ASSERT_TRUE(armed.probe);
+    const auto measured = finish(5800, 384, armed.recovery_probe.generation);
+    ASSERT_EQ(measured.recovery_probe.phase, MediaRecoveryProbePhase::kConfirmed);
+    EXPECT_FALSE(measured.budget_probed);
+    EXPECT_FALSE(observe(6400, 3, 400).clear_probe_budget);
+    EXPECT_FALSE(observe(7300, 3, 2).clear_probe_budget);
+}
+
 TEST_F(DrainingMediaProbe, LossAndNativeQueuePressureStillBlockEarlyProbe) {
     seed();
     EXPECT_FALSE(observe(3000, 465, 555).probe);
@@ -427,7 +441,7 @@ TEST(StreamAdaptationRegression, PartialRecoveryRetriesPlaybackThroughputBeforeT
     EXPECT_TRUE(result.trial_confirmed);
 }
 
-TEST(StreamAdaptationRegression, ColdRecoveryUsesMeasuredBudgetsWithinTheDeadlines) {
+void verify_measured_recovery(bool residual_queue) {
     MediaCongestionController congestion;
     MediaTransportEstimator estimator;
     ReceiverDecodeCapacityController receiver;
@@ -445,14 +459,44 @@ TEST(StreamAdaptationRegression, ColdRecoveryUsesMeasuredBudgetsWithinTheDeadlin
     play.source_revision = 1;
     play.maximum_target_fps = 30;
     play.window_ms = 1000;
+    const auto feed_playback = [&](unsigned frames) {
+        ++play.matched_feedback_id;
+        play.transmitted_frames = play.reassembled_frames = play.decoded_frames = play.presented_frames = frames;
+        return receiver.update(play);
+    };
+    if (residual_queue) {
+        // The field session confirmed 7 FPS before the 32 KiB/s cap created
+        // a remembered 5 FPS ceiling, then cut the applied rate to 1 FPS.
+        play.current_target_fps = 5;
+        play.rate_revision = 1;
+        play.probed_target_fps = 7;
+        play.wire_bytes_per_frame = s.mean_frame_wire_bytes;
+        ASSERT_EQ(feed_playback(5).target_fps, 7U);
+        play.current_target_fps = 7;
+        ++play.rate_revision;
+        for (unsigned i = 0; i < 4; ++i) {
+            ASSERT_FALSE(feed_playback(7).trial_confirmed);
+        }
+        ASSERT_TRUE(feed_playback(7).trial_confirmed);
+        play.hard_pressure = true;
+        ASSERT_EQ(feed_playback(7).congestion_ceiling_fps, 5U);
+        play.hard_pressure = false;
+        s.rate_revision = play.rate_revision + 1;
+        s.now_steady_ms = s.rtt_ack_steady_ms = 1000;
+        s.demand.target_fps = 30;
+        (void)congestion.update(s);
+        s.demand.target_fps = 1;
+    }
     std::uint64_t seq = 0;
     std::uint64_t feedback_id = 0;
     unsigned first12 = 0;
     unsigned confirmed24 = 0;
     unsigned transitions = 0;
     bool applied_since_last_tick = false;
+    bool saw_deferred_train = false;
+    constexpr std::uint32_t queue_ms[] = {698, 698, 670, 620, 585, 384, 280, 149, 32, 10, 2};
     for (unsigned second = 1; second <= 30; ++second) {
-        const auto ms = second * 1000ULL;
+        const auto ms = (second + (residual_queue ? 1 : 0)) * 1000ULL;
         const auto applied = s.demand.target_fps;
         // Independent 3 Mbps path with 12000-byte frames (31.25 FPS capacity).
         const unsigned presented = std::min(applied, 3000000U / (8 * s.mean_frame_wire_bytes));
@@ -461,8 +505,12 @@ TEST(StreamAdaptationRegression, ColdRecoveryUsesMeasuredBudgetsWithinTheDeadlin
         }
         s.now_steady_ms = s.rtt_ack_steady_ms = ms;
         s.rtt_sample_id = second;
+        s.rtt_queue_delay_ms = residual_queue && second <= 2 ? 200 : 2;
         s.transport.rate_revision = s.rate_revision;
-        s.transport.matched_feedback_id = second;
+        s.transport.feedback_sample_id = s.transport.matched_feedback_id = ++feedback_id;
+        s.transport.last_feedback_host_us = ms * 1000;
+        s.transport.queue_delay_ms = residual_queue && second < std::size(queue_ms)
+            ? queue_ms[second] : 1;
         s.transport.feedback_fresh = true;
         s.demand.probe_end_sequence = 0;
         auto path = congestion.update(s);
@@ -481,18 +529,29 @@ TEST(StreamAdaptationRegression, ColdRecoveryUsesMeasuredBudgetsWithinTheDeadlin
             const auto ack_us = ms * 1000 + 4 * arrival_gap + 10000;
             ASSERT_TRUE(estimator.apply_feedback(batch, ack_us, s.rate_revision));
             s.transport = estimator.snapshot(ack_us, 10);
+            s.transport.feedback_sample_id = s.transport.matched_feedback_id = feedback_id;
+            s.transport.queue_delay_ms = residual_queue && second < std::size(queue_ms)
+                ? queue_ms[second] : 1;
             s.demand.probe_end_sequence = seq;
-            (void)congestion.on_feedback(s.transport, s.demand, ack_us / 1000);
+            const auto completed = congestion.on_feedback(s.transport, s.demand, ack_us / 1000);
+            if (residual_queue && path.cap_reason == "draining_cadence_media_probe") {
+                ASSERT_EQ(completed.recovery_probe.phase, MediaRecoveryProbePhase::kConfirmed);
+                EXPECT_FALSE(completed.budget_probed);
+                EXPECT_LE(path.in_flight_limit_bytes, 32768U);
+                saw_deferred_train = true;
+            }
             // The periodic policy consumer sees this proof on the following tick.
         }
         play.current_target_fps = applied;
         play.rate_revision = s.rate_revision;
-        play.matched_feedback_id = second;
         play.revision_consistent = !applied_since_last_tick;
+        play.network_stable = path.pressure == MediaNetworkPressure::kStable;
+        play.media_queue_ms = s.transport.queue_delay_ms;
+        play.rtt_recovery_state = path.rtt_recovery.state;
         play.wire_bytes_per_frame = path.wire_bytes_per_frame;
         play.probed_target_fps = path.budget_probed ? path.budget_target_fps : 0;
-        play.transmitted_frames = play.reassembled_frames = play.decoded_frames = play.presented_frames = presented;
-        const auto result = receiver.update(play);
+        play.clear_probe_generation = path.clear_probe_budget ? path.recovery_probe.generation : 0;
+        const auto result = feed_playback(presented);
         const auto target = select_stream_target_fps(applied, false, path, result);
         applied_since_last_tick = target != applied;
         if (applied_since_last_tick) {
@@ -510,8 +569,53 @@ TEST(StreamAdaptationRegression, ColdRecoveryUsesMeasuredBudgetsWithinTheDeadlin
     EXPECT_GT(confirmed24, 0U);
     EXPECT_LE(confirmed24, 30U);
     EXPECT_LE(transitions, 3U);
-    RecordProperty("modeled_present_12_s", static_cast<int>(first12));
-    RecordProperty("modeled_confirm_24_s", static_cast<int>(confirmed24));
+    EXPECT_EQ(saw_deferred_train, residual_queue);
+    testing::Test::RecordProperty("modeled_present_12_s", static_cast<int>(first12));
+    testing::Test::RecordProperty("modeled_confirm_24_s", static_cast<int>(confirmed24));
+}
+
+TEST(StreamAdaptationRegression, ColdRecoveryUsesMeasuredBudgetsWithinTheDeadlines) {
+    verify_measured_recovery(false);
+}
+
+TEST(StreamAdaptationRegression, DeepCapRecoveryUsesNewProofAcrossTheFiveFpsCeiling) {
+    verify_measured_recovery(true);
+}
+
+TEST(StreamAdaptationRegression, NewClearBudgetCanReplaceAnUnconfirmedLowerTrial) {
+    ReceiverDecodeCapacityController receiver;
+    ReceiverDecodeCapacitySample s;
+    s.current_target_fps = 1;
+    s.maximum_target_fps = 30;
+    s.source_revision = s.rate_revision = 1;
+    s.window_ms = 1000;
+    s.source_active = s.displayable_caught_up = s.revision_consistent = true;
+    s.presentation_feedback_available = s.network_stable = true;
+    s.wire_bytes_per_frame = 9300;
+    const auto tick = [&](std::uint32_t frames) {
+        ++s.matched_feedback_id;
+        s.transmitted_frames = s.decoded_frames = s.presented_frames = s.reassembled_frames = frames;
+        return receiver.update(s);
+    };
+    s.probed_target_fps = 3;
+    ASSERT_EQ(tick(1).target_fps, 3U);
+    s.current_target_fps = 3;
+    ++s.rate_revision;
+    s.probed_target_fps = 13;
+    EXPECT_EQ(tick(3).target_fps, 3U); // No clear probe receipt.
+    s.clear_probe_generation = 2;
+    s.revision_consistent = false;
+    EXPECT_EQ(tick(3).target_fps, 3U);
+    s.revision_consistent = true;
+    const auto promoted = tick(3);
+    ASSERT_EQ(promoted.target_fps, 13U);
+    EXPECT_FALSE(promoted.trial_confirmed);
+    s.current_target_fps = 13;
+    ++s.rate_revision;
+    s.media_queue_ms = 90;
+    const auto rollback = tick(13);
+    EXPECT_EQ(rollback.target_fps, 1U);
+    EXPECT_EQ(rollback.trial_rollback, FrameRateTrialRollback::kQueueGrowth);
 }
 
 TEST(StreamAdaptationRegression, RttIsConsumedOnceAndDirectPressureRemainsImmediate) {

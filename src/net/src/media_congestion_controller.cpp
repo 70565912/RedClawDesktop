@@ -35,14 +35,21 @@ std::uint32_t frame_rate_for_budget(std::uint32_t kbps, std::uint32_t wire_bytes
 std::uint32_t cadence_probe_ceiling(
     std::uint64_t current_fps,
     std::uint32_t maximum_fps,
-    bool queue_draining) {
+    bool queue_draining,
+    bool deep_cap_recovery) {
     // Preserve a fast first step on a clear path. A queue that is still draining
     // allows only a small step until the sender sees how playback responds.
     constexpr std::uint64_t kLowFps = 3;
     constexpr std::uint64_t kClearLowFpsProbeCeiling = 14;
     const auto step = queue_draining ? (current_fps + 3) / 4 : (current_fps + 1) / 2;
-    const auto ceiling = !queue_draining && current_fps <= kLowFps
-        ? kClearLowFpsProbeCeiling : current_fps + std::max<std::uint64_t>(2, step);
+    auto ceiling = current_fps + std::max<std::uint64_t>(2, step);
+    if (current_fps == 1 || (!queue_draining && current_fps <= kLowFps)) {
+        // Measure the first recovery budget while the old queue drains. Its
+        // higher cadence is eligible only after the queue is clear.
+        ceiling = kClearLowFpsProbeCeiling;
+    } else if (!queue_draining && deep_cap_recovery && current_fps >= 12 && current_fps < 24) {
+        ceiling = std::max<std::uint64_t>(26, ceiling);
+    }
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(maximum_fps, ceiling));
 }
 
@@ -96,6 +103,7 @@ MediaCongestionDecision MediaCongestionController::update(const MediaCongestionS
         budget_probe_ack_ms_ = last_presentation_ms_ = 0;
         budget_cut_pending_ = false;
         last_budget_cut_ = {};
+        deep_cap_recovery_ = false;
         if (recovery_probe_.phase == MediaRecoveryProbePhase::kProbing
             && recovery_probe_.cadence_probe_kbps != 0) {
             pacing_bitrate_kbps_ = recovery_probe_original_rate_;
@@ -291,6 +299,11 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     const auto rtt_queue_us = sample.rtt_fresh
         ? static_cast<std::uint64_t>(sample.rtt_queue_delay_ms) * 1000ULL : 0;
     const auto queue_us = std::max(media_queue_us, rtt_queue_us);
+    if (sample.demand.target_fps == 1 && queue_us > allowance) {
+        deep_cap_recovery_ = true;
+    } else if (sample.demand.target_fps >= 24) {
+        deep_cap_recovery_ = false;
+    }
     const bool usable_rate = t.feedback_fresh && t.delivery_rate_valid && !t.application_limited;
     if (new_feedback && usable_rate) delivery_samples_.add(t.delivery_bitrate_kbps);
     const auto variation = std::max(0.0,
@@ -395,7 +408,9 @@ MediaCongestionDecision MediaCongestionController::update_locked(
             const auto measured = std::min(conservative, recovery_probe_.cadence_probe_kbps);
             media_budget_kbps_ = rate_kbps(0.90 * measured);
             budget_probe_ack_ms_ = sample.now_steady_ms;
-            pacing_bitrate_kbps_ = std::max(recovery_probe_original_rate_, media_budget_kbps_);
+            const bool awaiting_drain = draining_probe_ && sample.demand.target_fps == 1 && pressure;
+            pacing_bitrate_kbps_ = awaiting_drain ? recovery_probe_original_rate_
+                : std::max(recovery_probe_original_rate_, media_budget_kbps_);
             confirmed_rate_kbps_ = pacing_bitrate_kbps_;
             recovery_probe_.phase = MediaRecoveryProbePhase::kConfirmed;
             d.cap_reason = d.reason = draining_probe_ ? "draining_cadence_probe_measured" : "cadence_probe_measured";
@@ -590,7 +605,8 @@ MediaCongestionDecision MediaCongestionController::update_locked(
             cadence_probe_ceiling_fps_ = cadence_probe_ceiling(
                 sample.demand.target_fps,
                 sample.maximum_fps,
-                start_draining_probe);
+                start_draining_probe,
+                deep_cap_recovery_);
             // The headroom compensates the safety margin applied to the ACK rate.
             requested_kbps = rate_kbps(
                 frame_wire_bytes_ * static_cast<double>(cadence_probe_ceiling_fps_) / (125.0 * 0.90) + 1);
@@ -623,7 +639,6 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         }
     }
 
-    d.pacing_bitrate_kbps = pacing_bitrate_kbps_;
     d.media_budget_kbps = media_budget_kbps_;
     d.wire_bytes_per_frame = frame_wire_bytes_;
     d.budget_target_fps = frame_rate_for_budget(media_budget_kbps_, frame_wire_bytes_);
@@ -633,7 +648,20 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     if (d.budget_probed) {
         d.budget_target_fps = std::min(d.budget_target_fps, cadence_probe_ceiling_fps_);
     }
-    d.draining_probe_budget = d.budget_probed && draining_probe_safe;
+    d.clear_probe_budget = d.budget_probed && !pressure && drain_safe
+        && t.matched_feedback_id == t.feedback_sample_id
+        && drain.last_queue_ms * 1000 <= allowance;
+    if (d.budget_probed && draining_probe_ && sample.demand.target_fps == 1) {
+        // Keep the rate revision while the measurement is provisional. The
+        // first clear, matched feedback can release it without another train.
+        d.budget_probed = d.clear_probe_budget;
+        if (d.clear_probe_budget) {
+            pacing_bitrate_kbps_ = std::max(pacing_bitrate_kbps_, media_budget_kbps_);
+            confirmed_rate_kbps_ = pacing_bitrate_kbps_;
+        }
+    }
+    d.pacing_bitrate_kbps = pacing_bitrate_kbps_;
+    d.draining_probe_budget = d.budget_probed && pressure && draining_probe_safe;
     if (periodic && budget_cut_pending_) {
         budget_cut_pending_ = false;
         d.budget_cut = d.budget_target_fps != 0 && d.budget_target_fps < cut_ceiling_fps;
@@ -692,6 +720,7 @@ void MediaCongestionController::reset() {
     budget_probe_ack_ms_ = 0;
     last_presentation_ms_ = cadence_probe_revision_ = 0;
     cadence_probe_ceiling_fps_ = 0;
+    deep_cap_recovery_ = false;
     budget_cut_pending_ = false;
     last_budget_cut_ = {};
     pressure_backoff_ = PressureBackoff::kNone;

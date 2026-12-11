@@ -1,5 +1,21 @@
 # Development Log
 
+## 2026-12-11 — Deep-cap motion recovery (M06-T01)
+
+The Host passes the live clear-path probe generation into the cadence policy. The 1 FPS probe can measure before the queue clears, and a stronger current proof can replace a provisional lower trial. The Debug build, focused media CTest suites and input session tests passed. The two candidate machines reconnected and presented 28.4 FPS before impairment. The local elevation request was canceled before applying the cap. Physical recovery and input acceptance remain pending. See [the deep-cap recovery record](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--恢复试档与旧拥塞上限整改).
+
+## 2026-12-11 — afa16db inbound cap retest (M06-T01)
+
+The same session reached a 1 FPS target under the 32 KiB/s cap. Upward steps stayed small, and the earlier 14→26 and 2→23 jumps did not recur. Ten-second presentation was 1.88 FPS and no Host transmit window reached 24 FPS within 30 seconds, while capture stayed near 29 FPS. See [the retest](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--afa16db-入站限速复测).
+
+## 2026-12-11 — Idle connected picture stays soft (M06-T01)
+
+Before the inbound cap, the afa16db session held a 1584×990 HEVC still as 15–21 KB ordinary IDRs. The 3010 kbps nominal second is about 376 KB. The Host requested another ordinary IDR about every 5 seconds because the sharp result was never recorded. See [the still observation](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--已连接静止画面发糊).
+
+## 2026-12-11 — afa16db deployed on both machines (M06-T01)
+
+The feature-branch commit is running as the peer Host and the local Controller. The new session streams with the negotiated HEVC encoder, generation 2, and no decode, present, or synthetic-frame errors. Host capture and Controller presentation stayed near 0.5 FPS while the last logged target remained 30, so the inbound-cap recovery gate was not started. See [the reconnect record](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--afa16db-双机已重连).
+
 ## 2026-12-11 — Grok review follow-up for motion recovery (M06-T01)
 
 The Host reapplies a lower cadence from the media budget when new congestion evidence supports it. Current wire cost and queue state bound each probe. The adaptation log identifies insufficient sender output on a healthy path. The Debug desktop build and both focused CTest suites passed. The clean-path model presented at least 12 FPS in 4 seconds and confirmed at least 24 FPS in 24 seconds. Physical dual-machine acceptance remains pending. See [the remediation and verification](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--grok-审核后的整改方案与验证).

@@ -157,6 +157,10 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     const bool fresh_matched = sample.matched_feedback_id > last_trial_feedback_id_;
     const bool fresh_trial = fresh_matched && sample.queue_trial_allowed;
     if (fresh_matched) last_trial_feedback_id_ = sample.matched_feedback_id;
+    const bool fresh_clear_probe = sample.clear_probe_generation > last_clear_trial_probe_generation_
+        && rtt_clear && fresh_matched && sample.network_stable && sample.native_send_queue_empty
+        && !sample.hard_pressure && !sample.trial_blocked;
+    const auto measured_candidate = std::min(sample.maximum_target_fps, sample.probed_target_fps);
     trial_cooldown_ms_ -= std::min(trial_cooldown_ms_, sample.window_ms);
     if (trial_.baseline_fps != 0) {
         if (decision.target_fps == trial_.candidate_fps) {
@@ -247,8 +251,10 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 if (trial_.budget_trial && network_pressure_rollback) {
                     // Lower the remembered recovery ceiling when a fast jump
                     // immediately hits real network congestion.
-                    congestion_ceiling_fps_ = std::max<std::uint32_t>(
+                    const auto recurrence_ceiling = std::max<std::uint32_t>(
                         1, (trial_.candidate_fps * 3) / 4);
+                    congestion_ceiling_fps_ = congestion_ceiling_fps_ == 0
+                        ? recurrence_ceiling : std::min(congestion_ceiling_fps_, recurrence_ceiling);
                     congestion_ceiling_source_revision_ = trial_.source_revision;
                     restore_guard_samples_ = 0;
                 }
@@ -291,6 +297,27 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 restore_guard_samples_ = kRestoreGuardSamples;
                 congestion_ceiling_source_revision_ = trial_.source_revision;
             } else if (!confirmed) {
+                DeliveryWindow current_delivery;
+                current_delivery.observe(sample);
+                const bool reaches_recovery_milestone =
+                    (trial_.candidate_fps < 12 && measured_candidate >= 12)
+                    || (trial_.candidate_fps < 24 && measured_candidate >= 24);
+                if (trial_.budget_trial && fresh_clear_probe && reaches_recovery_milestone
+                    && playback_eligible && sample.revision_consistent && current_sample_delivered
+                    && current_delivery.tracks_sender() && sample.displayable_caught_up) {
+                    // The lower trial remains provisional. Only delivery at
+                    // the replacement cadence can confirm it.
+                    trial_.candidate_fps = measured_candidate;
+                    trial_.initial_queue_ms = sample.media_queue_ms;
+                    trial_.elapsed_ms = 0;
+                    trial_.observed_rate_revision = 0;
+                    trial_.delivery = {};
+                    trial_.sliding = {};
+                    last_clear_trial_probe_generation_ = sample.clear_probe_generation;
+                    decision.target_fps = measured_candidate;
+                    decision.target_changed = true;
+                    decision.increase_total = ++increase_total_;
+                }
                 decision.trial_active = true;
                 decision.congestion_ceiling_fps = congestion_ceiling_fps_;
                 return decision;
@@ -303,6 +330,10 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                     restore_guard_samples_ = kRestoreGuardSamples;
                     congestion_ceiling_source_revision_ = trial_.source_revision;
                 }
+            }
+            if (decision.trial_confirmed && trial_.budget_trial
+                && decision.target_fps > congestion_ceiling_fps_) {
+                congestion_ceiling_fps_ = 0;
             }
             decision.trial_observed_ms = evidence.elapsed_ms;
             decision.trial_sent_frames = evidence.sent;
@@ -366,8 +397,8 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     if (sample.source_revision != retry_source_revision_ || sample.playback_interrupted) {
         retry_delivery_fps_ = 0;
     }
-    auto probed_fps = std::min(sample.maximum_target_fps, sample.probed_target_fps);
-    if (congestion_ceiling_fps_ != 0
+    auto probed_fps = measured_candidate;
+    if (!fresh_clear_probe && congestion_ceiling_fps_ != 0
         && congestion_ceiling_source_revision_ == sample.source_revision) {
         probed_fps = std::min(probed_fps, congestion_ceiling_fps_);
     }
@@ -391,6 +422,9 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             .sliding = {},
         };
         decision.target_fps = probed_fps;
+        if (fresh_clear_probe) {
+            last_clear_trial_probe_generation_ = sample.clear_probe_generation;
+        }
         decision.target_changed = true;
         decision.trial_active = true;
         decision.increase_total = ++increase_total_;
@@ -519,6 +553,7 @@ void ReceiverDecodeCapacityController::reset() {
     congestion_ceiling_source_revision_ = 0;
     restore_guard_samples_ = 0;
     trial_cooldown_ms_ = last_trial_feedback_id_ = 0;
+    last_clear_trial_probe_generation_ = 0;
     low_fps_retry_step_ = 0;
     quick_retry_used_ = false;
     pressure_windows_ = 0;

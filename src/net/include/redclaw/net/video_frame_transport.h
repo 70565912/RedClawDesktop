@@ -171,6 +171,9 @@ struct ReceiverDecodeCapacitySample {
     // A measured budget includes the local frame cost even while awaiting a probe.
     std::uint32_t wire_bytes_per_frame = 0;
     std::uint32_t probed_target_fps = 0;
+    // Generation of a completed cadence probe usable on a clear path.
+    // Zero leaves any historical congestion ceiling in force.
+    std::uint64_t clear_probe_generation = 0;
 };
 
 enum class FrameRateTrialRollback {
@@ -270,6 +273,7 @@ private:
     std::uint32_t restore_guard_samples_ = 0;
     std::uint64_t trial_cooldown_ms_ = 0;
     std::uint64_t last_trial_feedback_id_ = 0;
+    std::uint64_t last_clear_trial_probe_generation_ = 0;
     std::size_t low_fps_retry_step_ = 0;
     bool quick_retry_used_ = false;
     std::uint32_t pressure_windows_ = 0;
@@ -580,6 +584,7 @@ struct MediaCongestionDecision {
     std::uint32_t budget_target_fps = 0;
     bool budget_cut = false;
     bool budget_probed = false;
+    bool clear_probe_budget = false;
     // Host-local permission to try a cadence supported by a completed train
     // while older media packets are still draining. Playback must still confirm it.
     bool draining_probe_budget = false;
@@ -658,6 +663,7 @@ private:
     std::uint64_t last_presentation_ms_ = 0;
     std::uint64_t cadence_probe_revision_ = 0;
     std::uint32_t cadence_probe_ceiling_fps_ = 0;
+    bool deep_cap_recovery_ = false;
     bool budget_cut_pending_ = false;
     struct AppliedBudgetCut {
         std::uint32_t target_fps = 0;

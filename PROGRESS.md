@@ -2,6 +2,30 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-11 — Recover across the previous congestion ceiling
+
+A fresh clear-path budget can open a higher trial, with the 1 FPS / 698 ms model passing both timing gates and the dual-machine motion baseline measured before the elevation request was canceled.
+
+[记录](docs/progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--恢复试档与旧拥塞上限整改)
+
+## 2026-12-11 — afa16db cap still misses the recovery gate
+
+The same-session 77/62/32 KiB/s cap reached a 1 FPS target, but 10-second presentation was 1.88 FPS and no Host transmit window reached 24 FPS within 30 seconds.
+
+[记录](docs/progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--afa16db-入站限速复测)
+
+## 2026-12-11 — Connected idle picture stays soft
+
+Before any inbound cap, the connected afa16db session held a 1584×990 still as 15–21 KB ordinary IDRs. One second of the 3010 kbps nominal rate is about 376 KB, and the Host kept requesting another ordinary IDR about every 5 seconds.
+
+[记录](docs/progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--已连接静止画面发糊)
+
+## 2026-12-11 — New binaries reconnect, motion gate not measured
+
+Commit `afa16db` is running on both machines and the session is streaming, but unrestricted presentation stayed near 0.5 FPS, so the inbound-cap recovery gate was not started.
+
+[记录](docs/progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--afa16db-双机已重连)
+
 ## 2026-12-11 — Motion recovery after Grok review
 
 The Host now reapplies a tighter budget during sustained congestion and bounds each cadence probe, with a passing Debug build and focused regression awaiting physical dual-machine acceptance.
