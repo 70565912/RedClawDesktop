@@ -9832,9 +9832,6 @@ int run_runtime_mode(
                         last_stream_adaptation_snapshot.transmitted_wire_bytes_at_rate_revision);
                     congestion_sample.mean_frame_wire_bytes = static_cast<std::uint32_t>(
                         std::min<std::uint64_t>(bytes / *transmitted_frames, UINT32_MAX));
-                    const auto delivered = std::min({*transmitted_frames, receiver_decoded_delta, presented_delta});
-                    congestion_sample.delivered_fps = stream_fps_hint_from_rate(
-                        stream_rate_per_second(delivered, adaptation_window_ms));
                 }
                 congestion_sample.cadence_probe_allowed = recovery_path_healthy && !send_pressure
                     && receiver_stats_match_current_revision && !receiver_stats.playback_paused

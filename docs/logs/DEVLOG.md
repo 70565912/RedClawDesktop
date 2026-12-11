@@ -1,5 +1,13 @@
 # Development Log
 
+## 2026-12-11 — Grok review follow-up for motion recovery (M06-T01)
+
+The Host reapplies a lower cadence from the media budget when new congestion evidence supports it. Current wire cost and queue state bound each probe. The adaptation log identifies insufficient sender output on a healthy path. The Debug desktop build and both focused CTest suites passed. The clean-path model presented at least 12 FPS in 4 seconds and confirmed at least 24 FPS in 24 seconds. Physical dual-machine acceptance remains pending. See [the remediation and verification](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--grok-审核后的整改方案与验证).
+
+## 2026-12-11 — Dual-machine inbound cap (M06-T01)
+
+The same session took a Controller inbound cap of 77, then 62, then 32 KiB/s. The Host cut 30 to 14 FPS in 4.46 seconds and later reached a target of 2 FPS. After the rule was removed, the 10-second presentation window was 10.6 FPS and the fastest Host transmit window was 21.8 FPS, so both SPEC motion timings missed. Pause, loss, and display-switch recovery were not run. See [the measurement](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--双机入站限速实测).
+
 ## 2026-12-11 — Encoder tracking recovery (M06-T01)
 
 A full PTS submission ledger now causes a same-codec restart. Encoder packets without coded video preserve pending inputs, and legacy feedback preserves candidates for the current capture generation. The Debug desktop and seven focused suites passed. See [the review follow-up](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#第八轮审核复核及整改2026-12-11).

@@ -181,6 +181,7 @@ enum class FrameRateTrialRollback {
     kQueueGrowth,
     kConfirmationTimeout,
     kInsufficientEvidence,
+    kSenderUnderfilled,
 };
 
 [[nodiscard]] std::string_view frame_rate_trial_rollback_name(
@@ -525,7 +526,6 @@ struct MediaCongestionSample {
     std::uint32_t height = 0;
     std::uint32_t codec = 0;
     std::uint32_t mean_frame_wire_bytes = 0;
-    std::uint32_t delivered_fps = 0;
     std::uint32_t maximum_fps = 0;
     bool presentation_advanced = false;
     bool cadence_probe_allowed = false;
@@ -654,12 +654,16 @@ private:
     std::uint32_t recovery_probe_original_rate_ = 0;
     std::uint32_t media_budget_kbps_ = 0;
     std::uint32_t frame_wire_bytes_ = 0;
-    std::uint32_t prior_delivered_fps_ = 0;
-    std::uint64_t prior_delivery_ms_ = 0;
     std::uint64_t budget_probe_ack_ms_ = 0;
     std::uint64_t last_presentation_ms_ = 0;
     std::uint64_t cadence_probe_revision_ = 0;
+    std::uint32_t cadence_probe_ceiling_fps_ = 0;
     bool budget_cut_pending_ = false;
+    struct AppliedBudgetCut {
+        std::uint32_t target_fps = 0;
+        std::uint64_t matched_feedback_id = 0;
+        std::uint64_t rtt_sample_id = 0;
+    } last_budget_cut_;
     std::uint64_t last_backoff_sample_ms_ = 0;
     std::uint64_t last_network_drain_ms_ = 0;
     enum class PressureBackoff { kNone, kLocal, kNetwork };

@@ -859,8 +859,174 @@ Windows Debug 主程序通过 `build.ps1 -SkipConfigure -Target redclaw_desktop 
 4. 版本 0 反馈不按播放身份清除候选；采集代次变化时仍清除（纯函数已覆盖）。
 5. 无归属输出时，同画面挂起的恢复票据不被升级（纯函数已覆盖，Host 调用点未覆盖）。
 6. 工作线程满队列加恢复票据：第一次 `admit_encode` 后即可编码；在途可选画质帧在分片边界让位。
-7. 双机同一会话静止暂停后恢复；SPEC 运动门禁单独实测：解除限速后 10 秒内呈现 12 FPS，30 秒内确认至少 24 FPS。文档中没有这两项的实测记录。
+7. 双机同一会话静止暂停后恢复；SPEC 运动门禁单独实测：解除限速后 10 秒内呈现 12 FPS，30 秒内确认至少 24 FPS。2026-12-11 的限速实测见下一节，运动门禁未达到；静止暂停、丢包和切屏仍未做。
 
 ### 一句话
 
-上一轮的 P2（128 条上限后 HEVC 被记成打开失败）和两个观察项（空码流、旧版反馈）都已修好，之前关闭的各项没有回归；**代码层面可以通过，但双机静止恢复和 SPEC 运动门禁没有实测，所以第 8 轮整改审核在验收层面仍暂不通过**，下一步应做双机实测。
+上一轮的 P2（128 条上限后 HEVC 被记成打开失败）和两个观察项（空码流、旧版反馈）都已修好，之前关闭的各项没有回归；代码层面可以通过。随后的双机限速实测见下一节：运动门禁未达到，静止暂停、丢包和切屏仍未做，所以验收层面仍未通过。
+
+## 2026-12-11 — 双机入站限速实测
+
+同一条已连接会话。Controller 运行时 pid 22660，Host 运行时 pid 19532，ICE generation 6，全程未换会话。限速加在本机 Controller 入站 UDP：14:54:38.379 起 77 KiB/s，14:54:56.589 起 62 KiB/s，14:55:14.778 起 32 KiB/s，14:55:32.963 卸下规则。进程退出码 0，测试过滤器已读回删除。原始计数在 `build/reports/still-motion-eval-20261211/metrics.jsonl`，Host 采样在对端 `build/reports/eval-host-20261211.txt`。
+
+限速前 Host 10 秒采集 29.3 FPS、编码并发送 28.4 FPS，目标 30。Controller 8.09 秒呈现计数增加 283，合 35.0 FPS；状态文件按批刷新，这个数只作呈现计数，不代替 Host 采集。丢包千分比为 0，合成帧增量为 0，解码和呈现错误增量为 0。画面源状态一直是活动。
+
+第一次降档在 14:54:42.836，距 77 KiB/s 生效 4.46 秒，目标 30→14，预算 14，RTT 队列 503 ms，原因是 `measured_congestion_drain`。限速期间目标没有停在低档：14:54:48.835 升到 26，14:54:57.858 降到 2，14:55:03.857 又升到 23，14:55:15.831 在 32 KiB/s 下降到 11。32 KiB/s 的 18.18 秒里 Controller 呈现 77 帧，合 4.24 FPS。pacer 截止丢弃保持 0，待发送深度只到过 1。丢包千分比保持 0。
+
+解除限速后的 Controller 五秒呈现窗口：10 秒处 10.60 FPS，15 秒处 17.00 FPS，30 秒处 26.20 FPS，40 秒处 1.80 FPS。Host 目标在解除后 5.87 秒从 11 到 17，18.89 秒到 27，34.87 秒回到 17。Host 相邻约 10 秒的发送速率依次是 10.3、14.3、19.9、21.8、1.5 FPS。10 秒呈现门禁未达到。30 秒内没有一段 Host 发送窗口达到 24 FPS，目标数到过 27 不能代替已交付帧率。
+
+14:56:19 的观察记录显示画面已进入静止等待，此后约 90 秒采集大约 0.4 FPS，日志里的目标仍停在 17。这次限速期间源一直是活动画面，所以它不是长闲置静止桌面。暂停后恢复、丢包恢复、切屏后回到活动，以及不再点第二次 Start，这次都没有做。15:01:44 的 Host 日志仍是 `hevc_qsv`。实测结束后会话仍是 streaming、generation 6，5 秒呈现 9 帧，错误计数没有增加。
+
+### 双端日志复核与策略评估（供 Grok Bot 审核）
+
+**建议保留解限后 10 秒达到实际呈现 12 FPS、30 秒由 Host 确认交付至少 24 FPS 的门槛。优先整改媒体预算的应用和升档确认流程，并补严复测条件。** 首次降帧由限速后的排队触发，固定限速期间的反复升降和解限后未确认 24 FPS 涉及策略。此前 R5 持续运动场景曾在解限约 7.86 秒呈现 14.6 FPS、12.86 秒呈现 25.4 FPS，随后回落到 7.8 FPS，约 42.86 秒才再次超过 24 FPS。这组数据支持保留恢复目标，并用 Host 的实际交付确认约束短时冲高。见 [M06-T01 双机记录](2026-12-09--shared-media-budget-for-cadence-recovery-m06-t01.md) 和 [SPEC 验收门槛](../../SPEC.md#acceptance-already-defined-in-the-repo)。
+
+#### 双端证据和判定
+
+以下时间为 2026-12-11 本地时间。解除限速取 Controller 的规则删除回执，Host 相对耗时沿用原报告的两端墙钟对照。
+
+| 时间和阶段 | 观测 | 判定 |
+| --- | --- | --- |
+| 14:54:42.836，首次降档 | 77 KiB/s 生效约 4.46 秒后，Host 目标 30→14 FPS，RTT 排队增量 503 ms，媒体队列 470 ms，编码器压力为 0。邻近采样采集仍为 29.9 FPS。 | 入站限速触发排队并先于降档。 |
+| 14:54:48.835～14:54:54.848，同一 77 KiB/s 限制 | 探测把目标 14→26 FPS。下一次降档时，每帧传输成本估计由 2,218 升至 4,346 字节，媒体队列由 2 升至 203 ms，目标 26→5。62 KiB/s 在 14:54:56.589 才生效。 | 同一限速下已发生再次排队。一次探测换算出的帧率在后续帧成本上升时未能维持。 |
+| 14:55:03.857～14:55:13.846，62 KiB/s | 有界排队探测把 2→23 FPS，换档时媒体队列为 48 ms。Host 随后用 5 秒 115 帧发送、115 帧交付确认 23 FPS，14:55:13.846 又记录媒体队列 408 ms，早于切换到 32 KiB/s。 | 短窗口交付确认通过后，队列仍可能重新积累。 |
+| 14:55:15.831～14:55:34.846，32 KiB/s 至解限初段 | 32 KiB/s 生效后目标 23→11 FPS，限速期间 RTT 排队增量一度达到 1,894 ms。解限后约 1.88 秒，Host 仍判定拥塞，按当前帧成本换算预算只够 2 FPS，但记录为 `budget_cut=0`，目标仍为 11。 | 需要核查持续拥塞下，更新的字节预算或帧成本如何触发下一次切档。单独的 `budget_fps` 只表示当时的预算换算值。 |
+| 解限后约 4.87～18.89 秒 | 约 +4.87 秒 RTT 恢复为 `clear`，媒体队列降至 5 ms，启动探测。约 +5.87 秒目标 11→17，+12.88 秒 Host 用 5.007 秒内 85 帧发送、85 帧交付确认 17 FPS，+18.89 秒目标 17→27。Controller 在 +10 秒附近呈现约 10.6 FPS。 | 首个 10 秒里，前半段主要在消退排队，剩余时间只完成了第一档试升。 |
+| 14:55:52.835～14:56:07.831，27 FPS 试档 | RTT 排队增量两次升至约 50 ms，进入 `watching`。Controller 在 30 秒附近短时呈现约 26 FPS。Host 在约 +34.87 秒以 `insufficient_evidence` 回到 17，决策窗口为 5.977 秒，41 帧发送、41 帧交付，约 6.9 FPS。回退时 RTT 排队和媒体队列均为 2 ms，报告丢包为零。 | 27 FPS 目标已试到，Host 未确认 24 FPS 交付。该次回退由试档证据不足触发。当前实现只在 RTT 为 `clear` 等条件成立时采集确认样本，试档时限仍持续计时。 |
+| 14:56:04.848 以后，画面活动下降 | 回退前的 Host 窗口采集已降到 23.1 FPS，编码和发送 21.8 FPS。下一窗采集 1.1 FPS，已记录为 `StaticPending`，采集故障和采集卡死计数保持 0。Controller 接收、解码和呈现基本同步下滑，解码和呈现错误计数无增量。 | 末段实际低帧率还受新画面供给减少影响。复测要让运动持续覆盖完整确认窗口。 |
+
+Controller 指标为本机 [metrics.jsonl](../../build/reports/still-motion-eval-20261211/metrics.jsonl) 和 [运行日志](../../build/reports/cross-lan-gui-debug_controller_20261211_132301/controller/redclaw-desktop-controller-20261211-132309-22660.log.1)。Host 决策与阶段计数通过同一 RedClaw 会话只读取得，原始日志在对端 `build/reports/cross-lan-gui-debug_host_20261211_065659/host/redclaw-desktop-host-20261211-134821-19532.log`，可按表中时间检索 `Runtime stream adaptation decision`、`Runtime desktop stream rates` 和 `Runtime desktop stream stats role=host`。
+
+#### 建议整改与审核重点
+
+1. **持续拥塞时重新应用媒体预算。** 使用新的匹配包反馈和当前帧成本，在拥塞持续且有效预算下移时刷新降档决定。回放 32 KiB/s 段和解限初段，核对 11 FPS 目标与 2 FPS 预算分离的条件，并验证旧预算或同一批反馈的重复处理不会连续压档。检查 [媒体拥塞预算](../../src/net/src/media_congestion_controller.cpp#L477) 和 [目标应用](../../src/net/src/receiver_stream_policy.cpp#L526)。
+2. **保留早期有界探测，按近期帧成本和实际交付控制升幅。** RTT 转好、匹配反馈显示媒体队列持续下降时允许探测。用当期预算和滚动帧成本决定试升幅度，继续用同一试档的真实发送、解码和呈现确认，并在队列重新增长时收紧试档。先回放 77 KiB/s 内的 14→26→5 和 62 KiB/s 内的 2→23 后重新积队。检查 [媒体探测](../../src/net/src/media_congestion_controller.cpp#L522) 与 [试档入口](../../src/net/src/receiver_stream_policy.cpp#L354)。
+3. **让试档确认与有效证据使用同一口径。** 区分短时 RTT 观察、持续拥塞、接收跟不上发送和源端供帧不足。优先审核能否在现有 15 秒总时限内保留同源、同应用速率且匹配的有效交付证据，待 RTT 恢复 `clear` 且新反馈符合条件再确认。如果回放仍证明需要额外等待，再评审给短暂 `watching` 一次有限补样时间的方案。超出现有时限的补样会改变 15 秒试档条款，须在采纳时同步更新 [SPEC](../../SPEC.md#acceptance-already-defined-in-the-repo) 与 [D16](../../DECISIONS.md#d16--bound-media-queue-estimates-with-matched-packet-feedback)。外部 10 秒和 30 秒门槛继续从卸载限速规则开始计时。检查 [证据采样、确认与回退](../../src/net/src/receiver_stream_policy.cpp#L159)。
+
+#### 正式双机复测口径
+
+- 保持 Host 整帧采集上限 30 FPS。选用限速前可持续呈现超过 24 FPS 的运动场景，解限后仍保持至少 60 秒活动。通过 Host 应用值确认编码器已降到 1 FPS，再撤限制并从撤规则开始计时。本轮短暂触及 2 FPS，解限时已是 11 FPS，脚本记录了 `impairment_not_reached`。
+- 同一会话内分别核对 +10 秒的 Controller 实际呈现和 +30 秒前的 Host 同试档交付确认。保留两端采样窗口、时钟对照、应用速率和源修订、RTT、匹配包反馈、媒体队列、丢包、实际发送与呈现增量及回退原因。
+- 远控在测试前开启，单独记录同一认证会话中输入实际应用的确认。若确实经历租约到期，验证恢复后输入重新得到应用，且未再次点击 **Start**。本轮只证实连接维持 ICE generation 6。静屏暂停恢复、丢包恢复和切屏恢复仍待实测。
+
+## 小码评审意见（2026-12-11 双机限速实测分析审核）
+
+### 评审基线与方法
+
+- 仓库：`F:\RedClawDesktop`，HEAD `e4e9d0c`（2026-12-11 13:27，`session: refresh a settled desktop in place and keep its codec`）。
+- 对照文档：同文件「## 2026-12-11 — 双机入站限速实测」及「### 双端日志复核与策略评估（供 Grok Bot 审核）」（约 868–910 行）。
+- 本机可核证据：`build/reports/still-motion-eval-20261211/metrics.jsonl`（113 行）、同目录脚本与 `fetch-submitted.json`、Controller 运行日志 `build/reports/cross-lan-gui-debug_controller_20261211_132301/controller/redclaw-desktop-controller-20261211-132309-22660.log.1`。
+- 缺失证据：本机无 `build/reports/eval-host-20261211.txt`；Host 原始日志在对端路径 `build/reports/cross-lan-gui-debug_host_20261211_065659/host/...`，本机不存在，未能逐行复核 Host 决策字段。Host 侧时间点与 `budget_cut`/`trial_*` 数值采信 Codex 报告，并与代码路径交叉验证。
+- 方法：只读静态核对 metrics 呈现窗口、Controller 接收帧率时间线，并阅读 `media_congestion_controller.cpp`、`receiver_stream_policy.cpp`、`main.cpp` 适配采样与 `video_frame_transport.h` 常量。未复跑双机测试，未跑构建或 CTest。
+
+### 结论
+
+**同意 Codex 的总判断：运动门禁未达到，应保留「解限后 10 秒 Controller 实际呈现 ≥12 FPS、30 秒内 Host 确认交付 ≥24 FPS」门槛；优先整改媒体预算的持续应用与升档步长，并补严复测条件。**
+
+对三条建议的态度：
+
+| Codex 建议 | 小码态度 | 一句话 |
+| --- | --- | --- |
+| 1. 持续拥塞时重新应用媒体预算 | **同意** | `budget_fps` 每拍都会换算，但 `budget_cut` 是一次性挂起消费；持续拥塞且有效预算下移时可以不触发再切档。 |
+| 2. 保留早期有界探测，按帧成本与交付控制升幅 | **同意** | 节奏探测请求上限含 `max(16, 2×当前目标)`，低档时必然大跳；短窗确认后仍可能重新积队。 |
+| 3. 试档确认与有效证据同一口径 | **部分同意** | 代码确证「仅 `rtt_clear` 等条件采样、时限照常累加」；但本轮 27→17 的 `insufficient_evidence` 主因更像源端供帧不足（运动衰减），不是单靠 RTT 采样门禁能解释。 |
+
+本轮 **P1 无**。新增 **P2 一条**（预算切档一次性）、**P2 一条**（探测升幅下限过大），以及 **观察** 若干（见下）。验收仍未通过，因运动门禁实测失败；静止暂停恢复、丢包、切屏仍未做。
+
+### Codex 分析逐项核对
+
+以下「本机」指 Controller 侧 metrics / 日志；Host 决策以 Codex 记述为准并标「Host 日志未在本机复核」。
+
+| Codex 表项 | 核对 | 结果 |
+| --- | --- | --- |
+| 限速时刻 77/62/32 KiB/s 与 14:55:32.963 解除 | metrics 中 `limit_applied`×3、`limit_removed` 时刻与 `cap_kib_s` 一致；另有 `impairment_not_reached` 紧挨解除前 | **同意** |
+| ICE generation 6、错误/合成增量 0 | metrics 全程 `generation=6`，`errors=0`，`synthetic=0` | **同意** |
+| 首次降档约 +4.46 s、`measured_congestion_drain` | Host 日志未在本机；与代码 `cap_reason`/`reason` 路径一致 | **采信 Codex，代码吻合** |
+| 77 KiB/s 内 14→26→5；62 KiB/s 内 2→23 后再积队 | Host 未复核；Controller 接收：14:54:50 约 20.6、14:54:59 约 10.7、14:55:10 约 16.8，方向一致 | **采信，方向支持** |
+| 32 KiB/s 段约 18.18 s 呈现 77 帧、4.24 FPS | metrics 精确复核：14:55:14.778→14:55:32.957，Δpresented=77，**4.24 FPS** | **同意** |
+| 解限时目标 11、未到 1 FPS、`impairment_not_reached` | metrics 有该 stage；Host 目标 11 未本机复核 | **同意（脚本侧已证实）** |
+| 解限后五秒呈现：+10≈10.6、+15≈17.0、+30≈26.2、+40≈1.8 | 本机滚动约 5 s 窗：+10.1→**10.48**、+15.2→**16.85**、+29–30→**约 25.9**、+35–40→**约 1.78** | **同意（采样边界有 ±0.2 级差）** |
+| +10 s 未达 12；30 s 内 Host 未确认 24 交付 | Controller 侧 +10 s 门禁失败可独立确认；Host 确认失败依赖 Codex | **同意** |
+| 解限初段 `budget_fps=2` 且 `budget_cut=0`、目标停 11 | Host 未复核；代码上该组合完全可能（见根因） | **采信，机制成立** |
+| 27 FPS 试档以 `insufficient_evidence` 回退；窗约 5.977 s、41/41、约 6.9 FPS；回退时队列约 2 ms、丢包 0 | Host 未复核；与 `kInsufficientEvidence` 判定式及源端衰减时间线相容 | **采信；主因归源端供帧，见下** |
+| 14:56:04 后进入静止、采集下滑 | Controller：14:56:00 接收约 25.7 FPS，14:56:09 约 6.3，之后约 1 FPS；metrics 呈现自约 +31 s 起接近停住 | **同意** |
+
+### 结合代码的根因判断
+
+1. **`budget_fps` 与 `budget_cut` 不是同一回事（建议 1）**  
+   - 每拍都会算 `budget_target_fps = frame_rate_for_budget(media_budget_kbps_, frame_wire_bytes_)`（`media_congestion_controller.cpp` 596）。日志里的 `budget_fps` 即使 `budget_cut=0` 也会变，例如帧成本上升时同一字节预算会换成更低 FPS。  
+   - 真正切档靠 `budget_cut_pending_`：仅在 `reduce_fps` 且（`backoff || new_network_evidence || native_queue_vote`）且换算结果低于当前目标时挂起（480–497）；周期性拍上再一次性 `budget_cut=true` 并清挂起（601–603）。  
+   - `select_stream_target_fps` 只在 `network.budget_cut && budget_target_fps != 0` 时用预算压目标（`receiver_stream_policy.cpp` 526–527）。持续拥塞但没有新的挂起时，就会出现 **budget_fps=2、budget_cut=0、目标仍停在 11**。  
+   - 码率优先地板 `kBitrateFirstMinFps=8`（`video_frame_transport.h` 677）只会在 `budget_cut` 已把 raw 压下去后把目标抬回 ≥8，**解释不了停在 11**；本现象更符合「预算未再次作为 cut 应用」。
+
+2. **限速不变仍升档（建议 2）**  
+   - 拥塞未消时仍可走 `draining_probe_eligible` / `start_draining_probe`（522–534 一带）。  
+   - 节奏探测请求上限为 `min(maximum_fps, max(16, 2×target_fps, prior_delivered_fps))`（560–564）。目标为 2 时下限已是 16；目标为 14 时可到 28。探测确认后的 `media_budget_kbps_` 再经 `probed_target_fps`（`main.cpp` 9894）进入试升（`receiver_stream_policy.cpp` 354–382）。  
+   - 这与 14→26、2→23 的大跳一致；短窗交付确认（例如 5 s 内 sent==delivered）也不能阻止随后帧成本上升再次积队。
+
+3. **27 FPS 试档 `insufficient_evidence`（建议 3 + 本轮主因）**  
+   - 试档时限 15 s（`kFrameRateTrialDeadlineMs`，`receiver_stream_policy.cpp` 22）；有效证据窗至少 5 s（`kMinimumDecodeWindowMs`，20）。  
+   - 注释与实现一致：短暂 RTT 尖峰暂停采证但不延长截止（166–175）；`elapsed_ms` 在目标仍等于候选时照常累加（161）。`confirmation_eligible` 也要求 `rtt_clear` 等（177–179）。**Codex 对机制的描述正确。**  
+   - 预算试档 ≥24 要求交付达到 24.0 FPS（181–185）。`sender_exercised_trial` 要在证据窗内发出足够帧；若约 5.977 s 仅 41 发送帧，则达不到 24 FPS 发送量，走 `kInsufficientEvidence` 而不是 `kConfirmationTimeout`（219–223）。  
+   - 回退时队列约 2 ms、丢包 0，说明路径已空，但发送本身只有约 6.9 FPS → **瓶颈在源端供帧，不是接收跟不上。**  
+   - 适配采样里 `source_active` 仅在 `kActive` 为真（`main.cpp` 9872–9873）。进入 `StaticPending` 会令 `playback_interrupted`，应记 `kPlaybackInterrupted`。Codex 记的是 `insufficient_evidence`，且 `StaticPending` 观察在约 14:56:19，晚于约 +34.87 s 的回退 → 回退当时源多半仍标 Active，但运动已衰减（Controller 接收在 14:56:00 后迅速掉下来）。  
+   - 因此：**建议 3 的机制债要还，但本轮失败叙事应把「源端供帧不足 / 运动未覆盖完整确认窗」放在前；只改 RTT 采证口径不足以让 6.9 FPS 通过 24 FPS 确认。**
+
+4. **与静止画质 IDR 线的关系**  
+   限速期间 metrics 与 Controller 接收均显示持续有帧；末段静止是解限后运动停止所致。本轮失败属 **运动门禁 / 拥塞恢复策略**，不要与静止桌面画质 IDR 那条线混成同一整改单。
+
+### 新发现的问题
+
+- **[P2] 持续拥塞下预算 FPS 下移可不触发切档。** 见上节 1。整改见建议 A。  
+- **[P2] 节奏探测升幅下限过大。** `max(16, 2×目标)` 使 2 FPS 也可一次跳到十几～二十以上。整改见建议 B。  
+- **[观察] 试档时限与有效采证脱钩。** 机制如 Codex 所述（159–175）；本轮回退主因仍是供帧不足。整改见建议 C（低优先级于 A/B，且本轮复测先保证运动持续）。  
+- **[观察] Active 但低脏区时试档缺少「源端未练到候选」的显式分类。** 今日靠 `insufficient_evidence` 兜住，排障时易被理解成确认采样问题。可考虑在 sent 远低于候选且队列清空时记更明确的原因或指标。  
+- **[观察] 复测要求必须先到 1 FPS 偏硬。** 本轮已到 2 并标 `impairment_not_reached`；策略抖动下「稳定 1 FPS」可能难对齐。更关键的是深降档后解限，且解限后运动覆盖完整 30 s 确认窗。
+
+### 具体整改建议
+
+**A. 持续拥塞时按有效预算再应用切档（对应 Codex 1，优先）**
+
+- 在 `MediaCongestionController` 中：当 `pressure/reduce_fps` 仍成立，且 `frame_rate_for_budget(media_budget_kbps_ 或当期 cut, frame_wire_bytes_)` 明显低于当前 `demand.target_fps`（建议至少低 1 FPS，或低于目标的某一比例）时，重新置 `budget_cut_pending_`，允许再次一次性 `budget_cut`。  
+- 必须带去重：同一批反馈、同一 `media_budget_kbps_` 与同一 `rate_revision` 不得连续压档；可与现有「挂起只消费一次」共存。  
+- 回放本轮 32 KiB/s 段与解限初段：目标不应长期停在 11 而日志预算已是 2。  
+- 单测：构造「挂起已消费 + 仍有 pressure + 帧成本上升使 budget_fps 下降」→ 应再次 `budget_cut`；构造「同一反馈重复」→ 不应连切。
+
+**B. 收紧探测/试升步长（对应 Codex 2，优先）**
+
+- 修改节奏探测 ceiling（560–564）：去掉或大幅提高「下限 16」对低目标的强制抬升；例如上限改为 `min(maximum, max(target+Δ, target*1.25~1.5, prior_delivered 的保守分位))`，并继续用当期 `frame_wire_bytes_` 换预算。  
+- 试升入口（354–382）在 `budget_probed` 时对 `probed_fps` 再夹一层相对当前目标的升幅帽。  
+- 队列重新上升时取消或缩短试档（已有 `growing_queue` / `trial_blocked` 路径，核对 draining 探测确认后到积队之间是否过宽）。  
+- 单测覆盖：目标 2 或 14 时，单次探测不得直接给出 ≥23/26 的试升候选。
+
+**C. 试档证据与时限口径（对应 Codex 3，次优先；勿单独当作本轮根因修复）**
+
+- 保持 15 s 总则前提下：仅在「与确认同口径」的样本上累加 `elapsed_ms`，或对 `watching` 暂停截止钟并设严格上限；若延长有效等待，须同步改 SPEC/D16。  
+- 区分：RTT 观察、持续拥塞、接收跟不上发送、源端供帧不足。源端未练到候选且队列清空时，避免只报 `insufficient_evidence` 却被理解成采证门禁误伤。  
+- 本轮复测首先保证运动持续 ≥60 s，再评估是否需要补样时间。
+
+**D. 复测与验收**
+
+- **保留** 解限后 10 s 呈现 ≥12、30 s 内 Host 同试档确认交付 ≥24。  
+- 解限前：要求已深降档；**建议改为目标 ≤2 并至少稳定一个 Host 统计窗**，不必教条卡死 1 FPS；脚本与 `impairment_not_reached` 对齐。  
+- 选用限速前可持续 >24 FPS 的运动源，**解限后仍保持活动至少 60 s**，避免确认窗撞上静止。  
+- 同一会话记录：两端时钟对照、应用速率与 revision、RTT、匹配反馈、媒体队列、丢包、发送/呈现增量、`budget_fps`/`budget_cut`、`trial_rollback`/`trial_sent_frames`/`trial_delivered_frames`、`source_activity_state`。  
+- Host 采样与决策摘录须落在本机 `build/reports/`，避免只有对端路径。  
+- 静止暂停恢复、丢包、切屏、以及「不再点第二次 Start」仍须另测。
+
+### 一句话
+
+Codex 证据表与「保留门禁、先改预算应用和升档」的方向正确；本机 metrics 已复核呈现门禁失败与 32 KiB/s 段帧率。建议 1、2 应按代码列为 P2 整改；建议 3 机制成立但本轮 27 FPS 回退主因是源端供帧衰减。Host 原始决策日志本机缺失，未复跑测试。验收仍未通过。
+
+## 2026-12-11 — Grok 审核后的整改方案与验证
+
+1. 整改两项 P2。拥塞持续时，用新匹配反馈或新 RTT 把已确认媒体预算按最新帧成本重新应用到降档。每个拥塞段只接受比上一切档更低的预算帧率。保留一次性消费和已有的无反馈回退。
+2. 按队列状态限制单次试升。排队尚在消退时只允许小步增长，队列恢复后允许分阶段加快升档。探测请求和提交给接收确认的候选共用同一个上限，防止 ACK 到达前帧成本下降造成超额试升。移除 Host 送给拥塞控制器的历史交付峰值输入。
+3. 同意 Grok 对 27→17 的证据判读。决策窗中约 6.9 FPS 的发送量已不足以验证 24 FPS，Controller 交付与发送同步。把这类干净路径上的发送不足记为单独回退原因。预算试档在轻微 RTT 波动期间只保留同版本、带新匹配反馈的健康交付样本，恢复清晰后再确认。总时限保持 15 秒。
+4. 回归覆盖 32 KiB/s 的重复预算切档、77 和 62 KiB/s 段的大幅试升、轻微 RTT 波动与发送不足，以及清洁路径的 10 秒和 30 秒恢复。真实复测用持续活动至少 60 秒的运动场景，保留实际应用 1 FPS 的正式解限起点。Grok 建议的稳定 2 FPS 可用于诊断重放，单独记录。物理复测把两端脱敏计数和 Host 决策摘录保存在同一报告目录。
+
+#### 本地验证
+
+- Windows Debug 主程序通过 `.\build.ps1 -SkipConfigure -NoPublish -Target redclaw_desktop` 构建。定向 CTest 的 `redclaw_stream_adaptation_regression_tests` 和 `redclaw_net_video_frame_transport_tests` 均通过，策略套件共 58 个用例。
+- 现场数据重建了 205 kbps 预算下的 11→2 FPS 持续降档和重复反馈去重。早期探测测试从 2 FPS 最多试到 4 FPS，清晰队列中的 14 FPS 测例在帧变便宜后仍受原 21 FPS 上限约束。轻微 RTT 波动用例在恢复清晰后才确认，并拒绝使用不健康路径的观察样本。发送不足的用例回退并输出 `sender_underfilled`。
+- 3 Mbps、每帧 12,000 字节的确定性模型从 1 FPS 开始，在第 4 秒呈现至少 12 FPS，第 24 秒确认至少 24 FPS。新候选仍待双机实测，免再次 Start 的输入恢复也需独立验证。见 [回归 XML](../../build/reports/m06-t01-grok-recovery-regression.xml)。

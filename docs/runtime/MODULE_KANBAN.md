@@ -1,8 +1,8 @@
 # Module Kanban
 
-Updated: 2026-12-09
+Updated: 2026-12-11
 
-M06-T01 is in progress. The R6 follow-up is a local merge commit (with subject `Merge peer frame-rate WIP into M06-T01 branch`, not pushed) of the peer frame-rate snapshot (`origin/merge/peer-frame-rate-wip`, `f651f5d`). Eleven conflicts are resolved, and the code compiles and passes four focused suites under a temporary SDK 0.2.1 pin. Configure with the locked SDK 0.3.0 is blocked by an archive hash mismatch. Dual-machine R6 acceptance remains pending. See [merge handoff](../progress/2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff.md#2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff).
+M06-T01 is in progress. The December 11 Grok review follow-up passed the local Debug build and two focused suites using the configured SDK 0.3.0 build tree. Physical motion recovery acceptance remains pending. The earlier R6 merge and temporary SDK 0.2.1 pin are recorded in the [merge handoff](../progress/2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff.md#2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff).
 
 This board tracks public project status. Detailed machine-specific evidence stays outside the repository. The v0.1.9 Developer Preview is published from `8c1c1d0`, with Release build, final coverage of 126 automatic suites after targeted test-fixture repairs, verified GitHub assets and passing cloud package smoke. Local Debug is updated and reconnected with a verified rollback bundle. The original source CI stopped before compilation on an AMD AMF archive hash mismatch; the verified dependency overlay below repairs that download while retaining integrity checks. The preceding v0.1.8 checkpoint has verified Release build, all 125 automatic CTest suites and local/GitHub package smoke. v0.1.7 remains the preceding navigation/input repair; v0.1.6 remains the optimization release and v0.1.5 the audio release. v0.1.4 remains the 2026-09-22 package. v0.1.3 remains the 2026-09-20 combined package; the operator selected current main and superseded the separate v0.1.2-first plan on 2026-09-20.
 
@@ -101,7 +101,7 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 
 Updated: 2026-12-11
 
-The M06-T01 static still IDR review follow-up passed the local Debug build and seven focused suites. Physical dual-machine recovery and single-frame backend validation remain open. See [the review follow-up](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#第八轮审核复核及整改2026-12-11).
+The M06-T01 static still IDR review follow-up passed the local Debug build and seven focused suites. The December 11 inbound cap run missed the motion recovery gate. The subsequent Grok review follow-up passed the local Debug build and two focused suites. Physical motion recovery, pause, loss, display-switch recovery and single-frame backend validation remain open. See [the cap measurement and follow-up](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--双机入站限速实测).
 
 The independent SDK passed its two-site installed-C echo gate. Both desktop roles now use the installed SDK. Mixed-version desktop pairs passed local authentication and frame transfer. Cross-site desktop acceptance is tracked in PROGRESS.md. See [progress](../progress/2026-12-03--independent-p2p-sdk.md#2026-12-03--independent-p2p-sdk).
 

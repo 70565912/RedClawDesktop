@@ -75,6 +75,8 @@ std::string_view frame_rate_trial_rollback_name(FrameRateTrialRollback reason) n
         return "confirmation_timeout";
     case FrameRateTrialRollback::kInsufficientEvidence:
         return "insufficient_evidence";
+    case FrameRateTrialRollback::kSenderUnderfilled:
+        return "sender_underfilled";
     }
     return "unknown";
 }
@@ -163,9 +165,15 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 || sample.source_revision != trial_.source_revision;
             const bool growing_queue = fresh_matched && sample.media_queue_ms > trial_.initial_queue_ms
                 + 1000U / std::max(1U, sample.maximum_target_fps);
-            // A brief RTT spike pauses evidence collection without extending the trial deadline.
+            // A healthy, matched budget sample can survive a brief RTT rise.
+            // Confirmation still waits for clear RTT within the original deadline.
+            const bool healthy_rtt_watch = trial_.budget_trial
+                && sample.rtt_recovery_state == RttRecoveryState::kWatching
+                && fresh_matched && sample.network_stable
+                && !sample.hard_pressure && !sample.trial_blocked && !growing_queue;
             auto& delivery = trial_.delivery;
-            if (rtt_clear && !playback_interrupted && playback_eligible && sample.revision_consistent) {
+            if ((rtt_clear || healthy_rtt_watch) && !playback_interrupted
+                && playback_eligible && sample.revision_consistent) {
                 if (trial_.observed_rate_revision != sample.rate_revision) {
                     delivery = {};
                     trial_.sliding = {};
@@ -218,9 +226,15 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 decision.trial_rollback = FrameRateTrialRollback::kRttPressure;
             } else if (!confirmed && !healthy_landing_eligible
                        && trial_.elapsed_ms >= kFrameRateTrialDeadlineMs) {
-                decision.trial_rollback = sender_exercised_trial && !delivery_improved
-                    ? FrameRateTrialRollback::kConfirmationTimeout
-                    : FrameRateTrialRollback::kInsufficientEvidence;
+                if (sender_exercised_trial && !delivery_improved) {
+                    decision.trial_rollback = FrameRateTrialRollback::kConfirmationTimeout;
+                } else if (trial_.budget_trial && confirmation_eligible && !sender_exercised_trial
+                    && evidence.elapsed_ms >= kMinimumDecodeWindowMs
+                    && evidence.sent != 0 && evidence.tracks_sender()) {
+                    decision.trial_rollback = FrameRateTrialRollback::kSenderUnderfilled;
+                } else {
+                    decision.trial_rollback = FrameRateTrialRollback::kInsufficientEvidence;
+                }
             }
             if (decision.trial_rollback != FrameRateTrialRollback::kNone) {
                 decision.target_changed = true;
@@ -238,9 +252,11 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                     congestion_ceiling_source_revision_ = trial_.source_revision;
                     restore_guard_samples_ = 0;
                 }
+                const bool inconclusive = decision.trial_rollback == FrameRateTrialRollback::kInsufficientEvidence
+                    || decision.trial_rollback == FrameRateTrialRollback::kSenderUnderfilled;
                 if (trial_.budget_trial && !playback_interrupted
                     && (decision.trial_rollback == FrameRateTrialRollback::kConfirmationTimeout
-                        || decision.trial_rollback == FrameRateTrialRollback::kInsufficientEvidence)
+                        || inconclusive)
                     && evidence.elapsed_ms >= kMinimumDecodeWindowMs
                     && evidence.delivered() * 1000 / evidence.elapsed_ms > trial_.baseline_fps) {
                     // A short train can fit while sustained playback cannot.
@@ -253,8 +269,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                         trial_cooldown_ms_ = kLowFpsRetryCooldownsMs[low_fps_retry_step_];
                         low_fps_retry_step_ = std::min(low_fps_retry_step_ + 1, kLowFpsRetryCooldownsMs.size() - 1);
                     }
-                } else if (decision.trial_rollback == FrameRateTrialRollback::kInsufficientEvidence
-                           && rtt_clear && !quick_retry_used_) {
+                } else if (inconclusive && rtt_clear && !quick_retry_used_) {
                     trial_cooldown_ms_ = kInconclusiveRetryCooldownMs;
                     quick_retry_used_ = true;
                 } else {

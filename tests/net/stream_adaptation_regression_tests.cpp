@@ -17,11 +17,9 @@ protected:
         sample.media_channel_open = true;
         sample.cadence_probe_allowed = true;
         sample.presentation_advanced = true;
-        sample.delivered_fps = 27;
         (void)observe(1000, 4, 0);
         (void)observe(2000, 4, 0);
         sample.demand.target_fps = 2;
-        sample.delivered_fps = 2;
         // The existing 30 FPS path has a 40.96 ms allowance. The queue
         // at the previous trial's RTT relief was still far above it.
     }
@@ -78,7 +76,7 @@ TEST_F(DrainingMediaProbe, FallingQueueAndNewMatchedFeedbackCanExerciseCadenceBe
     const auto measured = finish(5800, 260, armed.recovery_probe.generation);
     ASSERT_TRUE(measured.draining_probe_budget);
     EXPECT_TRUE(measured.budget_probed);
-    EXPECT_GE(measured.budget_target_fps, 24U);
+    EXPECT_EQ(measured.budget_target_fps, 4U);
 
     ReceiverDecodeCapacityController receiver;
     ReceiverDecodeCapacitySample playback;
@@ -96,7 +94,7 @@ TEST_F(DrainingMediaProbe, FallingQueueAndNewMatchedFeedbackCanExerciseCadenceBe
     playback.wire_bytes_per_frame = measured.wire_bytes_per_frame;
     playback.probed_target_fps = measured.budget_target_fps;
     const auto trial = receiver.update(playback);
-    ASSERT_GE(trial.target_fps, 24U);
+    ASSERT_EQ(trial.target_fps, 4U);
     EXPECT_FALSE(trial.trial_confirmed);
     playback.current_target_fps = trial.target_fps;
     ++playback.rate_revision;
@@ -128,6 +126,20 @@ TEST_F(DrainingMediaProbe, ReplayedFeedbackCannotArmAndAReboundConsumesTheEarlyP
     const auto drained = observe(8100, 3, 25);
     EXPECT_TRUE(drained.probe);
     EXPECT_EQ(drained.cap_reason, "cadence_media_probe");
+}
+
+TEST_F(DrainingMediaProbe, CutSceneProbeRemainsBoundedWhenFramesBecomeCheaper) {
+    seed();
+    sample.demand.target_fps = 14;
+    const auto armed = observe(3000, 3, 2);
+    ASSERT_TRUE(armed.probe);
+    ASSERT_EQ(armed.cap_reason, "cadence_media_probe");
+    // A lighter frame arrives while the train is in flight. Its cheaper cost
+    // must not turn the same proof into a larger trial.
+    sample.mean_frame_wire_bytes = 2000;
+    const auto measured = finish(3200, 2, armed.recovery_probe.generation);
+    ASSERT_TRUE(measured.budget_probed);
+    EXPECT_EQ(measured.budget_target_fps, 21U);
 }
 
 TEST_F(DrainingMediaProbe, LossAndNativeQueuePressureStillBlockEarlyProbe) {
@@ -211,6 +223,54 @@ TEST(StreamAdaptationRegression, R2MatchedFeedbackCutsUsingTheSameFrameCostAsRec
     EXPECT_FALSE(network.update(s).budget_cut);
 }
 
+TEST(StreamAdaptationRegression, CongestionReappliesBudgetWhenFrameCostRises) {
+    MediaCongestionController network;
+    MediaCongestionSample sample;
+    sample.source_revision = sample.rate_revision = 1;
+    sample.encoder_target_bitrate_kbps = 3010;
+    sample.demand.target_fps = 23;
+    sample.mean_frame_wire_bytes = 2229;
+    sample.smoothed_rtt_ms = 600;
+    sample.rtt_queue_delay_ms = 595;
+    sample.rtt_fresh = true;
+    sample.transport.feedback_fresh = true;
+    sample.transport.rate_revision = sample.rate_revision;
+    sample.transport.acknowledged_bitrate_kbps = 205;
+    sample.transport.queue_delay_ms = 595;
+    const auto observe = [&](std::uint64_t now_ms) {
+        sample.now_steady_ms = sample.rtt_ack_steady_ms = now_ms;
+        ++sample.rtt_sample_id;
+        ++sample.transport.feedback_sample_id;
+        sample.transport.matched_feedback_id = sample.transport.feedback_sample_id;
+        return network.update(sample);
+    };
+    EXPECT_FALSE(observe(1000).budget_cut);
+    const auto first = observe(2000);
+    ASSERT_TRUE(first.budget_cut);
+    ASSERT_EQ(first.media_budget_kbps, 205U);
+    ASSERT_EQ(first.budget_target_fps, 11U);
+    sample.demand.target_fps = 11;
+    sample.rate_revision = sample.transport.rate_revision = 2;
+    EXPECT_FALSE(observe(3000).budget_cut);
+
+    // Feed a heavier window that puts the smoothed cost near the recorded
+    // 10,769 bytes. Delivery-rate estimation remains application-limited.
+    sample.mean_frame_wire_bytes = 36000;
+    sample.transport.application_limited = true;
+    const auto next = observe(4000);
+    ASSERT_TRUE(next.budget_cut);
+    EXPECT_FALSE(next.backoff);
+    EXPECT_EQ(next.media_budget_kbps, first.media_budget_kbps);
+    EXPECT_EQ(select_stream_target_fps(11, false, next, {}), 2U);
+
+    sample.now_steady_ms = 5000;
+    EXPECT_FALSE(network.update(sample).budget_cut); // No fresh feedback or RTT.
+    sample.demand.target_fps = 2;
+    sample.rtt_queue_delay_ms = 2;
+    sample.transport.queue_delay_ms = 2;
+    EXPECT_FALSE(observe(6000).budget_cut);
+}
+
 TEST(StreamAdaptationRegression, R2OriginalPlaybackCannotConfirmCounterfactual24Fps) {
     // R2 release at 23:26:27.961. First clear RTT had a 417 ms queue.
     // Subsequent real trial delivered 12/12 frames over 5999 ms at 2 FPS.
@@ -245,7 +305,7 @@ TEST(StreamAdaptationRegression, R2OriginalPlaybackCannotConfirmCounterfactual24
         EXPECT_FALSE(d.trial_confirmed);
         if (i == 2) {
             EXPECT_EQ(d.target_fps, 1U);
-            EXPECT_EQ(d.trial_rollback, FrameRateTrialRollback::kInsufficientEvidence);
+            EXPECT_EQ(d.trial_rollback, FrameRateTrialRollback::kSenderUnderfilled);
         }
     }
 }
@@ -264,13 +324,11 @@ TEST(StreamAdaptationRegression, MatchedRealMediaTrainExercisesRecoveryBeforeDea
         s.media_channel_open = s.rtt_fresh = s.transport.feedback_fresh = true;
         s.mean_frame_wire_bytes = 640; // Active desktop delta smaller than one KiB.
         s.presentation_advanced = s.cadence_probe_allowed = true;
-        s.delivered_fps = 27;
         s.smoothed_rtt_ms = 10;
         s.now_steady_ms = s.rtt_ack_steady_ms = 1000;
         s.rtt_sample_id = s.transport.matched_feedback_id = 1;
         (void)network.update(s);
         s.demand.target_fps = 1;
-        s.delivered_fps = 0; // A reporting interval can contain only sender progress.
         s.presentation_advanced = false;
         s.now_steady_ms = s.rtt_ack_steady_ms = 2001;
         ++s.rtt_sample_id;
@@ -298,7 +356,8 @@ TEST(StreamAdaptationRegression, MatchedRealMediaTrainExercisesRecoveryBeforeDea
             continue;
         }
         ASSERT_TRUE(ack.budget_probed);
-        ASSERT_GE(ack.budget_target_fps, 24U);
+        ASSERT_GE(ack.budget_target_fps, 12U);
+        ASSERT_LE(ack.budget_target_fps, 14U);
         ReceiverDecodeCapacitySample play;
         play.current_target_fps = 1;
         play.maximum_target_fps = 30;
@@ -312,7 +371,7 @@ TEST(StreamAdaptationRegression, MatchedRealMediaTrainExercisesRecoveryBeforeDea
         play.transmitted_frames = play.reassembled_frames = play.decoded_frames = play.presented_frames = 1;
         ++play.matched_feedback_id;
         const auto trial = receiver.update(play);
-        ASSERT_GE(trial.target_fps, 24U);
+        ASSERT_EQ(trial.target_fps, ack.budget_target_fps);
         play.current_target_fps = trial.target_fps;
         ++play.rate_revision;
         play.transmitted_frames = play.reassembled_frames = play.decoded_frames = play.presented_frames = trial.target_fps;
@@ -321,7 +380,7 @@ TEST(StreamAdaptationRegression, MatchedRealMediaTrainExercisesRecoveryBeforeDea
             const auto result = receiver.update(play);
             EXPECT_EQ(result.trial_confirmed, i == 5);
             if (i == 5) {
-                EXPECT_GE(result.trial_delivered_frames * 1000 / result.trial_observed_ms, 24U);
+                EXPECT_GE(result.trial_delivered_frames * 1000 / result.trial_observed_ms, 12U);
                 RecordProperty("modeled_confirm_ms", static_cast<int>(ack_ms - 1000 + 6 * play.window_ms));
             }
         }
@@ -368,7 +427,7 @@ TEST(StreamAdaptationRegression, PartialRecoveryRetriesPlaybackThroughputBeforeT
     EXPECT_TRUE(result.trial_confirmed);
 }
 
-TEST(StreamAdaptationRegression, ColdRecoveryUsesTwoMeasuredBudgetsWithinTheDeadlines) {
+TEST(StreamAdaptationRegression, ColdRecoveryUsesMeasuredBudgetsWithinTheDeadlines) {
     MediaCongestionController congestion;
     MediaTransportEstimator estimator;
     ReceiverDecodeCapacityController receiver;
@@ -405,7 +464,6 @@ TEST(StreamAdaptationRegression, ColdRecoveryUsesTwoMeasuredBudgetsWithinTheDead
         s.transport.rate_revision = s.rate_revision;
         s.transport.matched_feedback_id = second;
         s.transport.feedback_fresh = true;
-        s.delivered_fps = presented;
         s.demand.probe_end_sequence = 0;
         auto path = congestion.update(s);
         if (path.probe && path.recovery_probe.cadence_probe_kbps != 0) {
@@ -734,6 +792,45 @@ TEST(StreamAdaptationRegression, DeferredRttDoesNotExtendTrialDeadline) {
     const auto expired = receiver.update(playback);
     EXPECT_EQ(expired.target_fps, 1U);
     EXPECT_EQ(expired.trial_rollback, FrameRateTrialRollback::kInsufficientEvidence);
+}
+
+TEST(StreamAdaptationRegression, BudgetTrialCarriesHealthyDeliveryAcrossMildRttWatch) {
+    for (const bool healthy_watch : {true, false}) {
+        SCOPED_TRACE(healthy_watch);
+        ReceiverDecodeCapacityController receiver;
+        ReceiverDecodeCapacitySample playback;
+        playback.current_target_fps = 17;
+        playback.maximum_target_fps = 30;
+        playback.probed_target_fps = 25;
+        playback.wire_bytes_per_frame = 2333;
+        playback.window_ms = 1000;
+        playback.source_revision = playback.rate_revision = 1;
+        playback.revision_consistent = playback.source_active = playback.network_stable = true;
+        playback.presentation_feedback_available = playback.displayable_caught_up = true;
+        const auto tick = [&](unsigned frames) {
+            ++playback.matched_feedback_id;
+            playback.transmitted_frames = frames;
+            playback.reassembled_frames = playback.decoded_frames = playback.presented_frames = frames;
+            return receiver.update(playback);
+        };
+        ASSERT_EQ(tick(17).target_fps, 25U);
+        playback.current_target_fps = 25;
+        ++playback.rate_revision;
+        playback.rtt_recovery_state = RttRecoveryState::kWatching;
+        playback.network_stable = healthy_watch;
+        for (unsigned second = 0; second < 5; ++second) {
+            const auto observing = tick(25);
+            EXPECT_TRUE(observing.trial_active);
+            EXPECT_FALSE(observing.trial_confirmed);
+        }
+        playback.rtt_recovery_state = RttRecoveryState::kClear;
+        playback.network_stable = true;
+        const auto clear = tick(25);
+        EXPECT_EQ(clear.trial_confirmed, healthy_watch);
+        if (healthy_watch) {
+            EXPECT_GE(clear.trial_delivered_frames, 120U);
+        }
+    }
 }
 
 TEST(StreamAdaptationRegression, DisconnectedSendQueueDrainsWithoutTenFrameRateCuts) {

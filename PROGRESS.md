@@ -2,6 +2,18 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-11 — Motion recovery after Grok review
+
+The Host now reapplies a tighter budget during sustained congestion and bounds each cadence probe, with a passing Debug build and focused regression awaiting physical dual-machine acceptance.
+
+[记录](docs/progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--grok-审核后的整改方案与验证)
+
+## 2026-12-11 — Inbound cap misses the motion recovery gate
+
+The same-session inbound cap test missed the 12 FPS presentation target at 10 seconds and the 24 FPS delivery confirmation at 30 seconds, with the 27 FPS trial rolling back for insufficient evidence and the full 1 FPS recovery gate still unverified.
+
+[记录](docs/progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--双机入站限速实测)
+
 ## 2026-12-11 — Encoder tracking recovery retains the negotiated codec
 
 The Debug desktop and seven focused suites passed after separating the tracking-limit reset from codec fallback and validating encoder output and playback feedback before consuming state.
