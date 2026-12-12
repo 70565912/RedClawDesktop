@@ -316,7 +316,9 @@ try {
     $code = $null
     $options = $null
     $receipt.stage = 'await_streaming'
-    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(220)
+    # Public DHT propagation is separate from the timed impairment and can
+    # cross several publication cycles on hosted Windows networks.
+    $deadline = [DateTimeOffset]::UtcNow.AddMinutes(7)
     $activeAt = $null
     $fixturePath = Join-Path $root 'mode.txt'
     $samples = [Collections.Generic.List[object]]::new()
