@@ -306,17 +306,19 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         ? static_cast<std::uint64_t>(sample.rtt_queue_delay_ms) * 1000ULL : 0;
     const auto queue_us = std::max(media_queue_us, rtt_queue_us);
     if (periodic && sample.media_channel_open) {
-        const bool feedback_stalled = t.feedback_sample_id != 0
+        const bool feedback_stalled = !t.feedback_fresh && t.feedback_sample_id != 0
             && t.feedback_age_ms >= kControlProtectionQueueMs
             && t.expired_in_flight_packets > observed_expired_packets_;
+        const bool severe_ping_queue = new_rtt && sample.rtt_ack_steady_ms != 0
+            && rtt_queue_us >= kControlProtectionQueueMs * 1000ULL;
         observed_expired_packets_ = t.expired_in_flight_packets;
-        if (sample.demand.target_fps != 0
-            && (rtt_queue_us >= kControlProtectionQueueMs * 1000ULL || feedback_stalled)) {
+        if (sample.demand.target_fps != 0 && (severe_ping_queue || feedback_stalled)) {
             protecting_control_path_ = true;
         } else if (protecting_control_path_ && t.feedback_fresh && sample.buffered_amount == 0
             && d.rtt_recovery.state == RttRecoveryState::kClear && media_queue_us <= allowance) {
             protecting_control_path_ = false;
             last_network_drain_ms_ = sample.now_steady_ms;
+            d.cap_reason = "control_path_drained";
         }
     }
     if (protecting_control_path_) {

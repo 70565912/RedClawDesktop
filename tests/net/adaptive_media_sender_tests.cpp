@@ -783,8 +783,20 @@ TEST(AdaptiveController, SevereQueueAndAckStallReserveMediaHeadroomForControl) {
     sample.transport.feedback_sample_id += 1;
     const auto without_ping = controller.on_feedback(sample.transport, sample.demand, sample.now_steady_ms);
     EXPECT_EQ(without_ping.pacing_bitrate_kbps, 128U);
-    controller.reset();
-    EXPECT_NE(controller.update(sample).cap_reason, "protect_control_path");
+
+    sample.demand.target_fps = 1;
+    sample.transport.feedback_age_ms = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        sample.now_steady_ms += 1000;
+        ++sample.rtt_sample_id;
+        sample.rtt_ack_steady_ms = sample.now_steady_ms;
+        ++sample.transport.feedback_sample_id;
+        (void)controller.update(sample);
+    }
+    sample.now_steady_ms += 2500;
+    ++sample.rtt_sample_id;
+    sample.rtt_ack_steady_ms = sample.now_steady_ms;
+    EXPECT_GT(controller.update(sample).pacing_bitrate_kbps, 128U);
 }
 
 TEST(AdaptiveController, ConfirmedRttPressureEscalatesLatchedLocalBackpressure) {

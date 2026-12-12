@@ -119,6 +119,41 @@ function Get-BoardState {
     }
 }
 
+function Get-ControllerPresentationTrace {
+    $result = & (Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1') -Action measurement_export `
+        -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -Json | ConvertFrom-Json
+    if (-not $result.ok) { throw 'Controller trace export failed.' }
+    $stage = [Array]::IndexOf(@($result.result.measurement.stage_names), 'displayed_frame')
+    $before = [Diagnostics.Stopwatch]::GetTimestamp()
+    $utc = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() * 1000L
+    $after = [Diagnostics.Stopwatch]::GetTimestamp()
+    $clock = [long](($before + ($after - $before) / 2.0) * 1000000.0 / [Diagnostics.Stopwatch]::Frequency)
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead($result.result.trace_path))
+    try {
+        if ([Text.Encoding]::ASCII.GetString($reader.ReadBytes(8)) -ne 'RCDTRC01' -or $stage -lt 0) {
+            throw 'Unexpected presentation trace format.'
+        }
+        $count = $reader.ReadUInt32()
+        $overflow = $reader.ReadUInt64()
+        $armed = $reader.ReadUInt64()
+        if ($count -gt 262144 -or $reader.BaseStream.Length -ne 28L + 28L * $count) {
+            throw 'Unexpected presentation trace length.'
+        }
+        $frames = [Collections.Generic.List[long]]::new()
+        [long]$last = $armed
+        for ($index = 0; $index -lt $count; $index++) {
+            $kind = $reader.ReadUInt32()
+            $null = $reader.ReadUInt64()
+            [long]$end = $reader.ReadUInt64()
+            $null = $reader.ReadUInt64()
+            $last = [Math]::Max($last, $end)
+            if ($kind -eq $stage) { $frames.Add($end - $clock) }
+        }
+        [ordered]@{ anchor_utc_us = $utc; overflow = $overflow; armed_offset_us = [long]$armed - $clock;
+            last_offset_us = $last - $clock; frame_offsets_us = $frames.ToArray() }
+    } finally { $reader.Dispose() }
+}
+
 function Get-HostSceneEvidence {
     $events = @(Get-Content -LiteralPath (Join-Path $root 'fixture-input.log') -ErrorAction SilentlyContinue |
         ForEach-Object {
@@ -343,6 +378,16 @@ try {
                 }
             }
         }
+        if ($Phase -eq 'RunNetwork' -and $Role -eq 'controller' -and $activeAt) {
+            if (-not $receipt.Contains('trace_armed') -and $now -ge $activeAt.AddSeconds(91)) {
+                $arm = & (Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1') -Action measurement_arm `
+                    -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -Json | ConvertFrom-Json
+                $receipt.trace_armed = [bool]$arm.ok
+            }
+            if ($receipt.trace_armed -and -not $receipt.Contains('presentation_trace') -and $now -ge $activeAt.AddSeconds(163)) {
+                $receipt.presentation_trace = Get-ControllerPresentationTrace
+            }
+        }
         Start-Sleep -Seconds 2
     }
     $receipt.session_samples = $samples.ToArray()
@@ -384,13 +429,16 @@ try {
             $_ -like '*Runtime ICE check stats *'
         } | Sort-Object -Unique | ForEach-Object {
             if ($_ -match '^\[(?<utc>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)\]') {
-                [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @(
+                $utc = $Matches.utc + 'Z'
+                [ordered]@{ utc = $utc; fields = Read-NumericFields $_ @(
                     'captured','transmitted','received','encoded_frames_reassembled','media_fragments_received',
                     'target_fps','applied_fps','peer_presented_total','rtt_queue_delay_ms','transport_queue_delay_ms',
                     'transport_lost_packets_total','transport_acked_packets_total','expired_in_flight_packets',
                     'delivery_bitrate_kbps','acked_bitrate_kbps','pacer_deadline_drops','reassembly_failures',
                     'fps_before','fps_after','budget_fps','media_budget_kbps','rtt_queue_ms',
-                    'check_timeout','socket_rx_peer') }
+                    'check_timeout','socket_rx_peer','pacing_bitrate_kbps','trial_confirmed',
+                    'trial_observed_ms','trial_sent_frames','trial_delivered_frames');
+                    control_protection = $_ -match '\bpacing_cap_reason=protect_control_path\b' }
             }
         })
         if (-not $linkFixture.WaitForExit(5000) -or $linkFixture.ExitCode -ne 0) {
