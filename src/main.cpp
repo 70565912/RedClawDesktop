@@ -12920,6 +12920,8 @@ int run_runtime_mode(
                               << adaptive_control.last_receiver_decode_fps
                               << " peer_decoded_total=" << last_stream_receiver_stats_snapshot.decoded_frames
                               << " peer_presented_total=" << last_stream_receiver_stats_snapshot.rendered_frames
+                              << " peer_presented_frame_id=" << last_stream_receiver_stats_snapshot.latest_presented_frame_id
+                              << " peer_presented_keyframe_id=" << last_stream_receiver_stats_snapshot.presented_keyframe_id
                               << " peer_playback_version=" << last_stream_receiver_stats_snapshot.playback_feedback_version
                               << " peer_playback_paused=" << last_stream_receiver_stats_snapshot.playback_paused
                               << " receiver_decode_pressure_windows="

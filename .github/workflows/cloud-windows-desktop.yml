@@ -15,6 +15,7 @@ on:
       - .github/workflows/cloud-windows-desktop.yml
       - scripts/service/run-cloud-desktop-peer.ps1
       - scripts/service/check_cloud_desktop.py
+      - scripts/service/test_check_cloud_desktop.py
       - src/net/src/receiver_stream_policy.cpp
       - src/net/src/media_congestion_controller.cpp
       - src/net/src/media_transport_feedback.cpp
@@ -295,6 +296,8 @@ jobs:
         with:
           pattern: windows-independent-*
           path: evidence
+      - name: Check acceptance boundaries
+        run: python3 scripts/service/test_check_cloud_desktop.py
       - name: Check both peers and score actual playback
         env:
           GH_TOKEN: ${{ github.token }}

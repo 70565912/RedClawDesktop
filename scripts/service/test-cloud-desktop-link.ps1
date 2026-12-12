@@ -16,7 +16,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 $identity = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 $receipt = [ordered]@{ role = $Role; local_udp_port = $LocalPort; complete = $false; removed = $false; events = @() }
 $policy = 'RedClawLink-' + [guid]::NewGuid().ToString('N')
-function Record-Change([string]$Stage, [long]$BitsPerSecond = 0) {
+function Add-LinkChange([string]$Stage, [long]$BitsPerSecond = 0) {
     $receipt.events += [ordered]@{
         utc = [DateTimeOffset]::UtcNow.ToString('o')
         stage = $Stage
@@ -60,11 +60,11 @@ try {
             }
             $current = Get-NetQosPolicy -Name $policy -PolicyStore ActiveStore
             if ([long]$current.ThrottleRate -ne $rate) { throw 'QoS readback differs from the requested cap.' }
-            Record-Change 'cap_active' $rate
+            Add-LinkChange 'cap_active' $rate
             Start-Sleep -Seconds $durationSeconds[$index]
         }
         Remove-NetQosPolicy -Name $policy -PolicyStore ActiveStore -Confirm:$false
-        Record-Change 'cap_released'
+        Add-LinkChange 'cap_released'
     } elseif ($InjectExternalLoss) {
         $dropExe = Join-Path $env:RUNNER_TEMP 'redclaw-fixture-link-drop.exe'
         $dropObj = Join-Path $env:RUNNER_TEMP 'redclaw-fixture-link-drop.obj'

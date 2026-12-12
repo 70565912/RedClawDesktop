@@ -185,7 +185,8 @@ def link_case(profile, host, client, hd, cd, result):
     require(base_end > base_start + 5 * SEC, "missing motion baseline")
     baseline = count(frames, base_start, base_end) * SEC / (base_end - base_start)
     result["baseline_fps"] = round(baseline, 3)
-    require(baseline > 24, "baseline did not sustain above 24 FPS")
+    if not varying:
+        require(baseline > 24, "baseline did not sustain above 24 FPS")
     result["curve"] = []
     durations = [22, 22, 22] if varying else [22, 46]
     for i, rate in enumerate(rates):
@@ -194,17 +195,35 @@ def link_case(profile, host, client, hd, cd, result):
         samples = [e["fields"] for e in between(events, a, b)]
         applied = sorted({s["applied_fps"] for s in samples if "applied_fps" in s})
         require(applied and count(frames, a + high, b + low) > 0, "missing applied rate or playback")
+        transport = [s for s in samples if "transport_queue_delay_ms" in s]
         result["curve"].append(dict(bps=rate, seconds=(b-a)/SEC, applied=applied,
                                     fps=round(count(frames, a, b)*SEC/(b-a), 3),
-                                    peak_queue_ms=max(s["transport_queue_delay_ms"] for s in samples
-                                                      if "transport_queue_delay_ms" in s),
+                                    delivery_kbps=sorted({s["delivery_bitrate_kbps"] for s in transport}),
+                                    peak_loss_per_mille=max(s["transport_loss_per_mille"] for s in transport),
+                                    peak_queue_ms=max(s["transport_queue_delay_ms"] for s in transport),
                                     peak_rtt_ms=max(s["rtt_queue_delay_ms"] for s in samples
                                                     if "rtt_queue_delay_ms" in s)))
     result["post_30_60_fps"] = round(count(frames, release+30*SEC, release+60*SEC)/30, 3)
-    result["rollbacks"] = sorted({(e["fields"]["rate_revision"], e["fields"]["fps_after"])
-                                  for e in between(events, release, release+60*SEC) if e.get("rollback")})
+    rollbacks = result["rollbacks"] = []
+    for event in between(events, first, release + 60 * SEC):
+        if event.get("rollback"):
+            f = event["fields"]
+            at = utc(event) - release
+            # The supervisor repeats the worker line. Distinct decisions are a second apart.
+            if (rollbacks and at - rollbacks[-1]["at_us"] < 500000
+                    and rollbacks[-1]["revision"] == f["rate_revision"]):
+                continue
+            rollbacks.append(dict(at_us=at, revision=f["rate_revision"], target=f["fps_after"]))
     if varying:
-        require(result["post_30_60_fps"] > 0, "no sustained playback after varying caps")
+        # Compare the independent curve with each transport observation. A
+        # complete trace is required even if the link never supports 24 FPS.
+        post = []
+        for i in range(0, 60, 10):
+            a = release + i * SEC
+            b = a + 10 * SEC
+            post.append(count(frames, a + high, b + low))
+        result["post_frames_by_10s"] = post
+        require(all(post[-3:]), "playback stalled after varying caps")
         result["curve_review_required"] = True
     else:
         require(1 in result["curve"][-1]["applied"], "Host never applied 1 FPS")
@@ -228,9 +247,7 @@ def scene_case(host, client, cd, result, loss_only):
     gaps = [s["fields"]["transport_lost_packets_total"] for s in evidence["transport"]
             if utc(cs[0]) <= utc(s) <= utc(cs[-1])]
     require(feedback and gaps and max(gaps) > min(gaps), "missing same-session packet gap or fresh feedback")
-    require(any(r["decoder_recovery_displayable_acks"] > 0 and r["gui_presented"] > 0
-                and r["gui_presented"] < cs[-1]["gui_presented"] for r in cs),
-            "missing presentation following fragment recovery")
+    verify_recovery(cs, evidence["playback"], recovered)
     result["fragment"] = dict(lost=lost, recovered=recovered, feedback_ms=feedback[0]["feedback_age_ms"],
                               packet_gaps=max(gaps)-min(gaps))
     if loss_only:
@@ -259,6 +276,18 @@ def scene_case(host, client, cd, result, loss_only):
                            recovery_us=utc(keys[2])-release, applied_keys=["F23", "F24"])
     result["display_switch"] = "not_tested"
     return utc(keys[-1])
+
+
+def verify_recovery(samples, playback, recovered):
+    # Reassembly can succeed even when the GUI discards the output. Require
+    # a new recovery ACK, then further draws, and the Host's frame-ID echo
+    # from actual GUI draws before the pause or any following scenario.
+    require(any(r["decoder_recovery_displayable_acks"] > samples[0]["decoder_recovery_displayable_acks"]
+                and r["gui_presented"] < samples[-1]["gui_presented"] for r in samples),
+            "missing new recovery ACK and subsequent presentation")
+    reports = between(playback, utc(samples[0]), utc(samples[-1]))
+    require(any(r["fields"]["peer_presented_frame_id"] >= r["fields"]["peer_presented_keyframe_id"]
+                >= recovered for r in reports), "no presented keyframe after incomplete frame")
 
 
 def evaluate(root, commit, profiles, report):

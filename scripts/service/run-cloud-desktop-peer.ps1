@@ -189,7 +189,7 @@ function Get-HostSceneEvidence {
         })
         playback = @($lines | ForEach-Object {
             if ($_ -match ($timestamped + '.*Runtime stream adaptation stats role=host .* peer_playback_paused=[01]\b')) {
-                [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @('applied_fps','peer_playback_paused','peer_playback_version','peer_presented_total') }
+                [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @('applied_fps','peer_playback_paused','peer_playback_version','peer_presented_total','peer_presented_frame_id','peer_presented_keyframe_id') }
             }
         })
         input_lease_expired = @($lines | ForEach-Object {
@@ -266,7 +266,11 @@ try {
             [Text.Encoding]::UTF8.GetBytes('redclaw-cloud-desktop-v1'), [Text.Encoding]::UTF8.GetBytes($context))
         $secret = [Convert]::ToHexString($shared)
         $code = $secret.Substring(0, 8)
-        $password = ConvertTo-SecureString $secret.Substring(8) -AsPlainText -Force
+        $password = [Security.SecureString]::new()
+        for ($index = 8; $index -lt $secret.Length; ++$index) {
+            $password.AppendChar($secret[$index])
+        }
+        $password.MakeReadOnly()
         $credentialPath = Join-Path $root 'connection-credential.dpapi'
         & (Join-Path $PSScriptRoot 'new-connection-credential.ps1') -Role $Role -Password $password -OutputPath $credentialPath | Out-Null
     } finally {
@@ -324,8 +328,8 @@ try {
     $launch.RedirectStandardError = $true
     foreach ($option in $options) { $launch.ArgumentList.Add($option) }
     $runtime = [Diagnostics.Process]::Start($launch)
-    $stdout = $runtime.StandardOutput.ReadToEndAsync()
-    $stderr = $runtime.StandardError.ReadToEndAsync()
+    $null = $runtime.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+    $null = $runtime.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
     $code = $null
     $options = $null
     $receipt.stage = 'await_streaming'
@@ -393,8 +397,8 @@ try {
                     if ($ProfileName -eq 'varying') { $linkArguments += '-Varying' }
                     foreach ($argument in $linkArguments) { $linkLaunch.ArgumentList.Add($argument) }
                     $linkFixture = [Diagnostics.Process]::Start($linkLaunch)
-                    $linkOutput = $linkFixture.StandardOutput.ReadToEndAsync()
-                    $linkError = $linkFixture.StandardError.ReadToEndAsync()
+                    $null = $linkFixture.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+                    $null = $linkFixture.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
                 }
             }
         }

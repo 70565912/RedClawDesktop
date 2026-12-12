@@ -6,6 +6,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Controller.HasExited -or -not (Test-Path -LiteralPath $RuntimeLogs -PathType Container)) {
+    throw 'The Controller and its runtime logs must be available before exercising desktop scenarios.'
+}
 $debug = Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1'
 $debugPipe = 'RedClawDesktop.CloudDebug.v1'
 
@@ -70,7 +73,7 @@ try {
             end_utc = [DateTimeOffset]::UtcNow.ToString('o')
             board_pixels_captured = $staticImage
             readable_text_requires_visual_review = $staticImage
-            same_session = Test-SamePlayback $before $after
+            same_session = (Test-SamePlayback $initial $before) -and (Test-SamePlayback $initial $after)
             gui_presented_delta = $after.status.stream.gui_presented - $before.status.stream.gui_presented
         }
     } catch {
@@ -102,7 +105,8 @@ try {
                 $before.status.stream.decoder_recovery_displayable_acks_total
         } until (($newPresentation -and $displayableAck) -or [DateTimeOffset]::UtcNow -ge $deadline)
         $restoredImage = Invoke-TestWindow Capture (Join-Path $EvidenceDirectory 'board-resumed.png')
-        $same = Test-SamePlayback $before $after
+        $same = (Test-SamePlayback $initial $before) -and (Test-SamePlayback $initial $during) -and
+            (Test-SamePlayback $initial $after)
         $receipt.pause_resume = [ordered]@{
             passed_on_controller = $paused -and $pauseEvidence -and $newPresentation -and $displayableAck -and $same
             minimized = $paused
@@ -158,7 +162,7 @@ try {
             Get-Debug 'remote_input_key_press' @{ ScanCode = 118; VirtualKey = 135 }
         }
         Start-Sleep -Milliseconds 850
-        $same = Test-SamePlayback $before (Get-ClientStatus)
+        $same = (Test-SamePlayback $initial $before) -and (Test-SamePlayback $initial (Get-ClientStatus))
         $receipt.input_lease = [ordered]@{
             passed_on_controller = $expired -and $automatic -and $second.ok -and $same
             start_requests = $receipt.input_lease.start_requests
