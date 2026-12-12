@@ -451,6 +451,8 @@ struct MediaTransportTimingSample {
     bool clock_rate_ready = false;
     std::uint32_t raw_queue_ms = 0;
     std::uint32_t feedback_bound_ms = 0;
+    // Host-local handoff-to-ACK time for this matched packet. Zero means unavailable.
+    std::uint64_t handoff_to_feedback_us = 0;
 };
 
 // Call only on the periodic diagnostic path, never for each packet. The RTT

@@ -453,7 +453,8 @@ try {
                     'trial_observed_ms','trial_sent_frames','trial_delivered_frames','transport_feedback_sample_id',
                     'in_flight_bytes','transport_loss_per_mille','feedback_age_ms','feedback_round_trip_us',
                     'feedback_id','sent_revision','feedback_revision','send_us','recv_us','ack_host_us',
-                    'anchor_send_us','anchor_recv_us','queue_ms','raw_queue_ms','feedback_bound_ms');
+                    'anchor_send_us','anchor_recv_us','queue_ms','raw_queue_ms','feedback_bound_ms','handoff_to_feedback_us',
+                    'budget_probed','probe_generation','cadence_probe_kbps','buffered');
                     control_protection = $_ -match '\bpacing_cap_reason=protect_control_path\b' }
             }
         })

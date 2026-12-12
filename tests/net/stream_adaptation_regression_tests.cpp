@@ -1569,6 +1569,7 @@ TEST(MediaTransportTiming, BatchedAckAndLateSendReturnCannotAuthorizeFalseRecove
         ASSERT_TRUE(estimator.apply_feedback({seq, 1, {{seq, post + 8200000}}}, post + 10000, 1));
     }
     EXPECT_GE(estimator.timing_snapshot()->queue_delay_ms, 198U);
+    EXPECT_EQ(estimator.timing_snapshot()->handoff_to_feedback_us, 260000U);
     EXPECT_EQ(estimator.snapshot(90010000, 12).bounded_queue_excess_ms, 0U);
 }
 
@@ -1607,6 +1608,36 @@ TEST(MediaTransportTiming, AQuickAckAfterDrainPreservesTheNextForwardQueue) {
         if (tick == 100) EXPECT_GE(estimator.timing_snapshot()->queue_delay_ms, 220U);
     }
     EXPECT_NEAR(estimator.timing_snapshot()->queue_delay_ms, 80U, 2);
+}
+
+TEST(MediaTransportTiming, SparseMatchedAcksClearHistoryAfterDeepCap) {
+    MediaTransportEstimator estimator;
+    constexpr std::uint64_t kReceiverClockOffsetUs = 8000000;
+    for (unsigned tick = 1; tick <= 45; ++tick) {
+        const auto send_us = tick * 1000000ULL;
+        const auto queue_us = tick <= 5 ? 0 : 350000;
+        ASSERT_TRUE(acknowledge_timing_packet(estimator, tick, send_us,
+            send_us + kReceiverClockOffsetUs + queue_us, 1, 24000 + queue_us));
+    }
+    ASSERT_GE(estimator.timing_snapshot()->queue_delay_ms, 340U);
+
+    const auto first_send_us = 46000000ULL;
+    ASSERT_TRUE(acknowledge_timing_packet(estimator, 46, first_send_us,
+        first_send_us + kReceiverClockOffsetUs, 1, 22000));
+    ASSERT_GE(estimator.timing_snapshot()->queue_delay_ms, 300U);
+
+    const auto second_send_us = 47000000ULL;
+    ASSERT_TRUE(acknowledge_timing_packet(estimator, 47, second_send_us,
+        second_send_us + kReceiverClockOffsetUs, 1, 24000));
+    const auto second = estimator.snapshot(second_send_us + 24000, 12);
+    EXPECT_EQ(second.queue_delay_ms, 25U);
+    EXPECT_GT(second.bounded_queue_excess_ms, 200U);
+    EXPECT_EQ(second.matched_feedback_id, 47U);
+
+    const auto third_send_us = 48000000ULL;
+    ASSERT_TRUE(acknowledge_timing_packet(estimator, 48, third_send_us,
+        third_send_us + kReceiverClockOffsetUs, 1, 21000));
+    EXPECT_LE(estimator.timing_snapshot()->raw_queue_ms, 25U);
 }
 
 TEST(MediaTransportTiming, StaleFeedbackDoesNotOverwritePairAndRevisionIdentityIsExplicit) {
