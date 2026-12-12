@@ -87,8 +87,9 @@ jobs:
           host: windows
           target: desktop
           arch: win64_msvc2019_64
-          archives: qtbase
+          archives: qtbase qttools
           cache: true
+          cache-key-prefix: redclaw-qt-base-and-tools
 
       - name: Set up pinned vcpkg
         id: vcpkg
@@ -118,6 +119,9 @@ jobs:
           $qtDir = Join-Path $env:QT_ROOT_DIR 'lib/cmake/Qt6'
           if (-not (Test-Path -LiteralPath (Join-Path $qtDir 'Qt6Config.cmake'))) {
             throw 'The Qt GUI toolchain was not installed.'
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:QT_ROOT_DIR 'bin/windeployqt.exe'))) {
+            throw 'The Qt deployment tool was not installed.'
           }
           cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" -DREDCLAW_P2P_DOWNLOAD=ON -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
           exit $LASTEXITCODE
