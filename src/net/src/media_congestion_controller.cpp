@@ -757,7 +757,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     // A short train can use all available slots. On a delayed link leave
     // one capture period between the observed media delay and the next
     // frame. Clear paths retain the full measured recovery jump.
-    if (d.clear_probe_budget && sample.maximum_fps != 0) {
+    if (d.budget_probed && !pressure && sample.maximum_fps != 0) {
         const auto capture_us = 1000000ULL / sample.maximum_fps;
         if (media_queue_us > capture_us) {
             const auto spaced_fps = std::max(1ULL, 1000000ULL / (media_queue_us + capture_us));

@@ -205,6 +205,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 && sample.media_queue_ms <= frame_ms + std::min(candidate_ms, 1000U / kBitrateFirstMinFps)
                 && (trial_.elevated_queue_ms == 0 || sample.media_queue_ms <= trial_.elevated_queue_ms);
             const bool growing_queue = fresh_matched && elevated && !transition_watch && !paced_delivery;
+            const bool watching_growth = elevated && trial_.elevated_queue_ms == 0;
             if (fresh_matched) {
                 trial_.elevated_queue_ms = elevated ? sample.media_queue_ms : 0;
             }
@@ -230,7 +231,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             }
             const bool clear_feedback = eligible_slice && rtt_clear && fresh_matched
                 && (fresh_trial || sample.network_stable);
-            const bool confirmation_eligible = within_deadline && clear_feedback;
+            const bool confirmation_eligible = within_deadline && clear_feedback && !watching_growth;
             auto required_millifps = trial_.baseline_millifps + kMinimumTrialGainMillifps;
             if (trial_.budget_trial) {
                 // A 24+ FPS budget trial requires 24.0 FPS actual delivered playback;
