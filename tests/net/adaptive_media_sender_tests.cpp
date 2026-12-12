@@ -124,6 +124,18 @@ TEST(AdaptivePacing, CaptureCadenceCapsReadyFramesAndAllowsAnImmediateRestart) {
     EXPECT_EQ(cadence.due_ms(), 3033U);
 }
 
+TEST(AdaptivePacing, EncodeUpshiftReplacesTheOldDeadlineWithoutSendingInABurst) {
+    redclaw::session::FrameCadence cadence;
+    cadence.advance(4614, 1);
+    EXPECT_EQ(cadence.due_ms(1), 5614U);
+    EXPECT_EQ(cadence.due_ms(13), 4691U);
+
+    cadence.advance(4860, 13);
+    EXPECT_EQ(cadence.due_ms(13), 4937U);
+    EXPECT_EQ(cadence.due_ms(1), 4937U);
+    EXPECT_EQ(cadence.due_ms(26), 4899U);
+}
+
 TEST(AdaptivePacing, ProbeBoundaryDoesNotPauseOrdinaryMedia) {
     using namespace std::chrono_literals;
     DesktopMediaSendPacer pacer;

@@ -6854,7 +6854,7 @@ int run_runtime_mode(
             adaptive_control.target_fps == 0 ? kDesktopStreamTargetFps : adaptive_control.target_fps);
         const std::uint64_t encode_interval_ms = stream_frame_interval_ms(adaptive_target_fps);
 
-        const auto next_stream_encode_ms = stream_encode_cadence.due_ms();
+        const auto next_stream_encode_ms = stream_encode_cadence.due_ms(adaptive_target_fps);
         if (now_ms < next_stream_encode_ms) {
             return;
         }
@@ -7709,14 +7709,15 @@ int run_runtime_mode(
             while (stream_worker_running.load()) {
                 const auto observed = stream_work_coordinator.snapshot().generation;
                 redclaw::session::HostStreamEncodeReadiness readiness;
-                readiness.due_ms = stream_encode_cadence.due_ms();
-                if (!stream_encoder_started) {
-                    readiness.due_ms = std::max(readiness.due_ms, stream_encoder_start_retry_after_ms);
-                }
                 const auto negotiation = video_codec_negotiator.snapshot();
                 std::uint64_t geometry_revision = 0;
                 {
                     std::lock_guard lock(callback_mutex);
+                    readiness.due_ms = stream_encode_cadence.due_ms(
+                        resolve_stream_target_fps(stream_adaptive_control_snapshot));
+                    if (!stream_encoder_started) {
+                        readiness.due_ms = std::max(readiness.due_ms, stream_encoder_start_retry_after_ms);
+                    }
                     readiness.channels_ready = stream_media_channel_open
                         && stream_control_channel_open && !saw_failed_state
                         && required_channel_closed_at_ms == 0
