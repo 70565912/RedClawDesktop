@@ -6,7 +6,7 @@ on:
       profile:
         description: Desktop verification profile
         type: choice
-        options: [scenes, loss, network]
+        options: [scenes, loss, network, cap]
         default: scenes
   push:
     branches:
@@ -247,7 +247,7 @@ jobs:
         shell: pwsh
         env:
           DESKTOP_ROLE: ${{ matrix.lane }}
-          DESKTOP_PHASE: ${{ inputs.profile == 'loss' && 'RunLoss' || (inputs.profile == 'network' || github.event_name == 'push') && 'RunNetwork' || 'RunScenes' }}
+          DESKTOP_PHASE: ${{ inputs.profile == 'loss' && 'RunLoss' || (inputs.profile == 'network' || inputs.profile == 'cap' || github.event_name == 'push') && 'RunNetwork' || 'RunScenes' }}
           DESKTOP_EXTERNAL_LOSS: ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'network' }}
           GH_TOKEN: ${{ github.token }}
         run: |

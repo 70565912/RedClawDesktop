@@ -20,7 +20,7 @@ constexpr std::uint64_t kPacingFloorHoldMs = 2000;
 // Under sustained transport stalls, limit media below the degraded-link
 // envelope so new control and ICE traffic does not join the old media queue.
 constexpr std::uint32_t kControlProtectionRateKbps = 128;
-constexpr std::uint32_t kControlProtectionQueueMs = 750;
+constexpr std::uint32_t kControlProtectionFeedbackStallMs = 750;
 constexpr std::uint64_t kBudgetProbeFreshMs = 5000;
 constexpr std::uint64_t kDrainObservationWindowMs = 3000;
 constexpr std::uint64_t kDrainMinimumSpanMs = 250;
@@ -307,10 +307,12 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     const auto queue_us = std::max(media_queue_us, rtt_queue_us);
     if (periodic && sample.media_channel_open) {
         const bool feedback_stalled = !t.feedback_fresh && t.feedback_sample_id != 0
-            && t.feedback_age_ms >= kControlProtectionQueueMs
+            && t.feedback_age_ms >= kControlProtectionFeedbackStallMs
             && t.expired_in_flight_packets > observed_expired_packets_;
+        // Measured control RTT can expose the queue before media ACKs expire.
+        // Reduce the offered load while the control path can still reply.
         const bool severe_ping_queue = new_rtt && sample.rtt_ack_steady_ms != 0
-            && rtt_queue_us >= kControlProtectionQueueMs * 1000ULL;
+            && sample.rtt_queue_delay_ms >= kRttRecoverySevereMs;
         observed_expired_packets_ = t.expired_in_flight_packets;
         if (sample.demand.target_fps != 0 && (severe_ping_queue || feedback_stalled)) {
             protecting_control_path_ = true;

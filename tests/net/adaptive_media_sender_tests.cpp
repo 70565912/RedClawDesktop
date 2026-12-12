@@ -799,6 +799,27 @@ TEST(AdaptiveController, SevereQueueAndAckStallReserveMediaHeadroomForControl) {
     EXPECT_GT(controller.update(sample).pacing_bitrate_kbps, 128U);
 }
 
+TEST(AdaptiveController, FreshSevereControlRttReservesCapacityBeforeMediaFeedbackStalls) {
+    MediaCongestionController controller;
+    auto sample = hevc_application_limited_sample(2400);
+    sample.media_channel_open = true;
+    sample.demand.target_fps = 30;
+    sample.rtt_ack_steady_ms = sample.now_steady_ms;
+    (void)controller.update(sample);
+
+    sample.now_steady_ms += 1000;
+    ++sample.rtt_sample_id;
+    sample.rtt_ack_steady_ms = sample.now_steady_ms;
+    sample.rtt_queue_delay_ms = 355;
+    const auto decision = controller.update(sample);
+    EXPECT_EQ(decision.cap_reason, "protect_control_path");
+    EXPECT_EQ(decision.pacing_bitrate_kbps, 128U);
+    EXPECT_EQ(decision.in_flight_limit_bytes, 16U * 1024U);
+    EXPECT_EQ(decision.budget_target_fps, 1U);
+    EXPECT_TRUE(decision.budget_cut);
+    EXPECT_FALSE(decision.probe);
+}
+
 TEST(AdaptiveController, ConfirmedRttPressureEscalatesLatchedLocalBackpressure) {
     MediaCongestionController controller;
     const auto floor_kbps = resolve_media_pacing_floor_kbps(2664, 3196);
