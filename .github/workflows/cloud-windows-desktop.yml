@@ -80,6 +80,16 @@ jobs:
 
       - uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Install the Qt Widgets runtime and development files
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.2.4'
+          host: windows
+          target: desktop
+          arch: win64_msvc2019_64
+          archives: qtbase
+          cache: true
+
       - name: Set up pinned vcpkg
         id: vcpkg
         shell: pwsh
@@ -105,7 +115,11 @@ jobs:
       - name: Configure the pinned SDK and GUI build
         shell: pwsh
         run: |
-          cmake --preset vs2022-x64 -DREDCLAW_P2P_DOWNLOAD=ON -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
+          $qtDir = Join-Path $env:QT_ROOT_DIR 'lib/cmake/Qt6'
+          if (-not (Test-Path -LiteralPath (Join-Path $qtDir 'Qt6Config.cmake'))) {
+            throw 'The Qt GUI toolchain was not installed.'
+          }
+          cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" -DREDCLAW_P2P_DOWNLOAD=ON -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
           exit $LASTEXITCODE
 
       - name: Save configured dependencies
