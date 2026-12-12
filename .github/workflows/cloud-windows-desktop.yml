@@ -7,9 +7,11 @@ on:
       - cursor/cloud-agent-1796806557052-06f09
     paths:
       - .github/workflows/cloud-windows-desktop.yml
+      - scripts/service/run-cloud-desktop-peer.ps1
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   desktop-probe:
@@ -69,14 +71,34 @@ jobs:
           path: ${{ runner.temp }}/desktop-probe.json
 
   candidate:
+    name: ${{ matrix.lane }}
     runs-on: windows-2022
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [loopback, host, controller]
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build\vcpkg-binary-cache
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Create ephemeral public key for this runner
+        if: matrix.lane != 'loopback'
+        shell: pwsh
+        env:
+          DESKTOP_ROLE: ${{ matrix.lane }}
+        run: ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -Phase Prepare
+
+      - name: Share only the ephemeral public key
+        if: matrix.lane != 'loopback'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-key-${{ github.run_attempt }}-${{ matrix.lane }}
+          path: ${{ runner.temp }}/redclaw-cloud-peer/handshake-public.bin
+          retention-days: 1
 
       - uses: ilammy/msvc-dev-cmd@v1
 
@@ -140,6 +162,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Run real capture, presentation, and media recovery
+        if: matrix.lane == 'loopback'
         shell: pwsh
         run: |
           $evidence = Join-Path $env:RUNNER_TEMP 'redclaw-evidence'
@@ -168,6 +191,14 @@ jobs:
               $resultFile = Get-ChildItem -LiteralPath $report -Filter result.json -Recurse -ErrorAction SilentlyContinue |
                 Select-Object -First 1
               $result = if ($resultFile) { Get-Content -LiteralPath $resultFile.FullName -Raw | ConvertFrom-Json }
+              $numbers = [ordered]@{}
+              foreach ($field in @('host_stats_line','controller_stats_line','host_adaptation_line','host_transport_feedback_line')) {
+                $safeFields = 'qa_media_fragment_drops|qa_media_loss_frame_id|qa_media_recovery_keyframe_id|reassembly_failures|incomplete_frames_dropped|incomplete_frame_feedback_sent_total|incomplete_frame_feedback_received_total|feedback_age_ms|feedback_fresh_total|feedback_delayed_total|feedback_expired_total|feedback_stale_revision_total|feedback_unknown_frame_total|transport_lost_packets_total'
+                $numbers[$field] = [ordered]@{}
+                foreach ($match in [regex]::Matches([string]$result.$field, "\b($safeFields)=(\d+)\b")) {
+                  $numbers[$field][$match.Groups[1].Value] = [long]$match.Groups[2].Value
+                }
+              }
               [pscustomobject]@{
                 case = $case.name
                 signal = $case.signal
@@ -178,6 +209,7 @@ jobs:
                 failed_checks = @($result.failed_checks | Where-Object { $_ -match '^[a-z0-9_]+$' })
                 failure_classification = if ($result.failure_classification -match '^[a-z0-9_]+$') { $result.failure_classification }
                 screenshot_verified = [bool]$result.screenshot_sha256
+                counters = $numbers
               }
             }
             [ordered]@{
@@ -192,9 +224,25 @@ jobs:
           }
 
       - name: Upload the allowlisted native test receipt
-        if: always()
+        if: always() && matrix.lane == 'loopback'
         uses: actions/upload-artifact@v4
         with:
           name: windows-candidate-receipt
           path: ${{ runner.temp }}/redclaw-evidence/native-gui.json
+          if-no-files-found: ignore
+
+      - name: Test the two-runner public DHT and ICE path
+        if: matrix.lane != 'loopback'
+        shell: pwsh
+        env:
+          DESKTOP_ROLE: ${{ matrix.lane }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -Phase RunLoss
+
+      - name: Upload allowlisted cross-runner counters
+        if: always() && matrix.lane != 'loopback'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-independent-${{ matrix.lane }}
+          path: ${{ runner.temp }}/redclaw-peer-evidence/${{ matrix.lane }}.json
           if-no-files-found: ignore
