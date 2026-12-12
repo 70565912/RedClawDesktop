@@ -141,6 +141,11 @@ function Get-HostSceneEvidence {
                 [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @('bytes','width','height') }
             }
         })
+        still_pictures = @($lines | ForEach-Object {
+            if ($_ -match ($timestamped + '.*Runtime static still (?<stage>admitted|presented) ')) {
+                [ordered]@{ utc = $Matches.utc + 'Z'; stage = $Matches.stage; fields = Read-NumericFields $_ @('frame_id','bytes') }
+            }
+        })
         playback = @($lines | ForEach-Object {
             if ($_ -match ($timestamped + '.*Runtime stream adaptation stats role=host .* peer_playback_paused=[01]\b')) {
                 [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @('applied_fps','peer_playback_paused','peer_playback_version','peer_presented_total') }
@@ -282,7 +287,8 @@ try {
         $now = [DateTimeOffset]::UtcNow
         $board = $null
         if ($Phase -in @('RunScenes','RunNetwork') -and $Role -eq 'host') {
-            if ($Phase -eq 'RunScenes' -and $activeAt -and -not $receipt.static_requested_utc -and $now -ge $activeAt.AddSeconds(50)) {
+            $staticAfterSeconds = if ($Phase -eq 'RunNetwork') { 202 } else { 50 }
+            if ($activeAt -and -not $receipt.static_requested_utc -and $now -ge $activeAt.AddSeconds($staticAfterSeconds)) {
                 Set-Content -LiteralPath $fixturePath -Value 'static' -Encoding ascii
                 $receipt.static_requested_utc = $now.ToString('o')
             }
@@ -317,7 +323,9 @@ try {
                 $receipt.stage = if ($Phase -eq 'RunLoss') { 'observe_loss' } else { 'observe_desktop' }
                 $observationSeconds = if ($Phase -eq 'RunLoss') {
                     if ($Role -eq 'host') { 78 } else { 55 }
-                } elseif ($Phase -eq 'RunNetwork') { 172 } elseif ($Role -eq 'host') { 185 } else { 70 }
+                } elseif ($Phase -eq 'RunNetwork') {
+                    if ($Role -eq 'host') { 248 } else { 232 }
+                } elseif ($Role -eq 'host') { 185 } else { 70 }
                 $deadline = $activeAt.AddSeconds($observationSeconds)
                 if ($Phase -eq 'RunNetwork') {
                     $linkLaunch = [Diagnostics.ProcessStartInfo]::new('powershell.exe')
@@ -361,17 +369,28 @@ try {
         }
     } elseif ($Phase -eq 'RunNetwork') {
         $receipt.stage = 'link_observation'
+        if ($Role -eq 'host') {
+            $receipt.host_scenes = Get-HostSceneEvidence
+        } else {
+            & powershell.exe -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'invoke-cloud-test-window.ps1') `
+                -ProcessId $runtime.Id -Action Capture -OutputPath (Join-Path $evidence 'board-static.png') *> $null
+            $receipt.board_pixels = Test-Path (Join-Path $evidence 'board-static.png')
+        }
         $receipt.runtime_events = @(Get-RuntimeLines | Where-Object {
             $_ -like "*Runtime stream adaptation stats role=$Role *" -or
             $_ -like "*Runtime media transport feedback stats role=$Role *" -or
-            $_ -like "*Runtime desktop stream stats role=$Role *"
+            $_ -like "*Runtime desktop stream stats role=$Role *" -or
+            $_ -like '*Runtime stream adaptation decision *' -or
+            $_ -like '*Runtime ICE check stats *'
         } | Sort-Object -Unique | ForEach-Object {
             if ($_ -match '^\[(?<utc>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)\]') {
                 [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @(
                     'captured','transmitted','received','encoded_frames_reassembled','media_fragments_received',
                     'target_fps','applied_fps','peer_presented_total','rtt_queue_delay_ms','transport_queue_delay_ms',
                     'transport_lost_packets_total','transport_acked_packets_total','expired_in_flight_packets',
-                    'delivery_bitrate_kbps','acked_bitrate_kbps','pacer_deadline_drops','reassembly_failures') }
+                    'delivery_bitrate_kbps','acked_bitrate_kbps','pacer_deadline_drops','reassembly_failures',
+                    'fps_before','fps_after','budget_fps','media_budget_kbps','rtt_queue_ms',
+                    'check_timeout','socket_rx_peer') }
             }
         })
         if (-not $linkFixture.WaitForExit(5000) -or $linkFixture.ExitCode -ne 0) {

@@ -436,6 +436,42 @@ bool test_encoder_execution_bridge_falls_back_to_software() {
     return ok;
 }
 
+bool test_software_still_budget_and_ordinary_recovery() {
+    using namespace redclaw::capture;
+    auto frame = make_test_bgra_frame(640, 360);
+    EncoderProfileRequest request;
+    request.width = frame.width;
+    request.height = frame.height;
+    request.fps = 30;
+    request.preferred_codec = EncoderCodec::kH264;
+    EncoderBackendBridgeRequest bridge;
+    bridge.preferred_backend = EncoderBackendType::kSoftware;
+    EncoderBackendBridgePlan plan;
+    EncoderExecutionSession encoder;
+    std::string error;
+    if (!start_encoder_execution_from_bridge(request, bridge, &encoder, &plan, &error)) {
+        return expect_true(false, "software encoder should open: " + error);
+    }
+    if (encoder.diagnostics().encoder_name != "libx264") {
+        // The one-picture rate-control path is enabled only on this encoder.
+        return true;
+    }
+    EncodedFramePacket regular;
+    EncodedFramePacket still;
+    EncodedFramePacket recovery;
+    bool ok = expect_true(encoder.encode_bgra_frame(frame, 1000, &regular, &error) && regular.keyframe,
+        "regular IDR should encode: " + error);
+    encoder.request_still_reference();
+    const auto nominal_bytes = desktop_still_bitrate_kbps(frame.width, frame.height, request.preferred_codec) * 125U;
+    ok = expect_true(encoder.encode_bgra_frame(frame, 1033, &still, &error) && still.keyframe
+            && encoder.diagnostics().still_budget_applied && still.payload.size() <= nominal_bytes,
+        "still IDR should use the bounded budget: " + error) && ok;
+    ok = expect_true(encoder.encode_bgra_frame(frame, 1066, &recovery, &error) && recovery.keyframe
+            && !encoder.diagnostics().still_budget_applied && encoder.diagnostics().configured_fps == 30,
+        "the next live input should re-establish the ordinary prediction chain: " + error) && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -446,6 +482,7 @@ int main() {
     ok = test_encoder_execution_bridge_falls_back_to_software() && ok;
     ok = test_encoder_execution_rejects_b_frames() && ok;
     ok = test_encoder_execution_reencodes_static_frame_as_requested_keyframe() && ok;
+    ok = test_software_still_budget_and_ordinary_recovery() && ok;
     ok = test_desktop_clock_survives_low_cadence_resize_and_restart() && ok;
 
     if (!ok) {

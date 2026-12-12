@@ -16,6 +16,11 @@ constexpr std::size_t kPacketBytes = 16 * 1024;
 // before the demand floor is restored, so a genuinely slower path is not
 // re-flooded every tick.
 constexpr std::uint64_t kPacingFloorHoldMs = 2000;
+// The media and reliable control channels share one underlying UDP path.
+// Under sustained transport stalls, limit media below the degraded-link
+// envelope so new control and ICE traffic does not join the old media queue.
+constexpr std::uint32_t kControlProtectionRateKbps = 128;
+constexpr std::uint32_t kControlProtectionQueueMs = 750;
 constexpr std::uint64_t kBudgetProbeFreshMs = 5000;
 constexpr std::uint64_t kDrainObservationWindowMs = 3000;
 constexpr std::uint64_t kDrainMinimumSpanMs = 250;
@@ -266,6 +271,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     ++d.decision_revision;
     d.probe = d.backoff = d.reduce_fps = d.isolated_loss = false;
     d.budget_cut = d.budget_probed = d.draining_probe_budget = false;
+    d.clear_probe_budget = false;
     if (pacing_bitrate_kbps_ == 0) {
         if (sample.encoder_target_bitrate_kbps == 0) return d;
         d.cap_reason = "bootstrap_seed";
@@ -299,6 +305,45 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     const auto rtt_queue_us = sample.rtt_fresh
         ? static_cast<std::uint64_t>(sample.rtt_queue_delay_ms) * 1000ULL : 0;
     const auto queue_us = std::max(media_queue_us, rtt_queue_us);
+    if (periodic && sample.media_channel_open) {
+        const bool feedback_stalled = t.feedback_sample_id != 0
+            && t.feedback_age_ms >= kControlProtectionQueueMs
+            && t.expired_in_flight_packets > observed_expired_packets_;
+        observed_expired_packets_ = t.expired_in_flight_packets;
+        if (sample.demand.target_fps != 0
+            && (rtt_queue_us >= kControlProtectionQueueMs * 1000ULL || feedback_stalled)) {
+            protecting_control_path_ = true;
+        } else if (protecting_control_path_ && t.feedback_fresh && sample.buffered_amount == 0
+            && d.rtt_recovery.state == RttRecoveryState::kClear && media_queue_us <= allowance) {
+            protecting_control_path_ = false;
+            last_network_drain_ms_ = sample.now_steady_ms;
+        }
+    }
+    if (protecting_control_path_) {
+        deep_cap_recovery_ = true;
+        pacing_bitrate_kbps_ = std::min(pacing_bitrate_kbps_, kControlProtectionRateKbps);
+        confirmed_rate_kbps_ = pacing_bitrate_kbps_;
+        if (recovery_probe_.phase == MediaRecoveryProbePhase::kProbing) {
+            recovery_probe_.phase = MediaRecoveryProbePhase::kCancelled;
+        }
+        draining_probe_ = false;
+        budget_probe_ack_ms_ = 0;
+        budget_cut_pending_ = false;
+        d.reason = d.cap_reason = "protect_control_path";
+        d.pressure = MediaNetworkPressure::kSevere;
+        d.reduce_fps = true;
+        d.budget_cut = periodic && sample.demand.target_fps > 1;
+        d.budget_target_fps = 1;
+        d.wire_bytes_per_frame = frame_wire_bytes_;
+        d.media_budget_kbps = pacing_bitrate_kbps_;
+        d.pacing_bitrate_kbps = pacing_bitrate_kbps_;
+        d.in_flight_limit_bytes = kPacketBytes;
+        d.queue_allowance_us = allowance;
+        d.feedback_horizon_us = horizon;
+        d.delivery_rate_valid = false;
+        d.recovery_probe = recovery_probe_;
+        return d;
+    }
     if (sample.demand.target_fps == 1 && queue_us > allowance) {
         deep_cap_recovery_ = true;
     } else if (sample.demand.target_fps >= 24) {
@@ -724,5 +769,7 @@ void MediaCongestionController::reset() {
     budget_cut_pending_ = false;
     last_budget_cut_ = {};
     pressure_backoff_ = PressureBackoff::kNone;
+    protecting_control_path_ = false;
+    observed_expired_packets_ = 0;
 }
 }  // namespace redclaw::net

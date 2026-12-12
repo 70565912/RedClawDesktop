@@ -674,6 +674,8 @@ private:
     std::uint64_t last_network_drain_ms_ = 0;
     enum class PressureBackoff { kNone, kLocal, kNetwork };
     PressureBackoff pressure_backoff_ = PressureBackoff::kNone;
+    bool protecting_control_path_ = false;
+    std::uint64_t observed_expired_packets_ = 0;
 };
 
 // Independent constraints use the same previous cadence, never sequential

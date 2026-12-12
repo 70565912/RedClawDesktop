@@ -1831,14 +1831,18 @@ bool should_preserve_encoder_during_live_reconfiguration(
 
 class EncoderExecutionSession::Impl {
 public:
+    ~Impl() { stop(); }
+
     bool start(
         const EncoderConfigProfile& profile,
         const EncoderBackendBridgePlan& bridge_plan,
-        std::string* error_detail) {
+        std::string* error_detail,
+        int still_buffer_bits = 0) {
         const auto previous_fps = profile_.fps;
         const auto blocked_reason = hardware_input_policy_.blocked()
             ? diagnostics_.hardware_input_block_reason : std::string{};
         stop();
+        still_buffer_bits_ = still_buffer_bits;
 
         diagnostics_ = EncoderExecutionDiagnostics{};
         diagnostics_.hardware_input_block_reason = blocked_reason;
@@ -1903,6 +1907,48 @@ public:
     }
 
 #if REDCLAW_CAPTURE_HAS_LIBAVCODEC
+    bool encode_software_still(
+        const CapturedFrame& frame,
+        std::uint64_t timestamp_ms,
+        EncodedFramePacket* packet,
+        const EncoderFrameSubmission& submission) {
+        const auto nominal_kbps = desktop_still_bitrate_kbps(profile_.width, profile_.height, profile_.codec);
+        const auto budget_bits = static_cast<int>(nominal_kbps * 1000);
+        const auto ordinary_limit = packet->payload_limit_bytes;
+        const auto still_limit = static_cast<std::size_t>(budget_bits / 8);
+        if (still_limit == 0 || frame.data.empty()) {
+            return false;
+        }
+
+        auto profile = profile_;
+        profile.target_bitrate_kbps = nominal_kbps * profile.fps;
+        profile.max_bitrate_kbps = profile.target_bitrate_kbps;
+        EncoderBackendBridgePlan bridge{};
+        bridge.selected_backend = EncoderBackendType::kSoftware;
+        bridge.allow_hardware_frame_input = false;
+        Impl still;
+        std::string error;
+        packet->payload_limit_bytes = ordinary_limit == 0
+            ? still_limit : std::min(ordinary_limit, still_limit);
+        const bool encoded = still.start(profile, bridge, &error, budget_bits)
+            && still.encode_bgra_frame(frame, timestamp_ms, packet, &error, submission)
+            && packet->keyframe;
+        packet->payload_limit_bytes = ordinary_limit;
+        if (!encoded) {
+            packet->payload.clear();
+            packet->submission = {};
+            return false;
+        }
+
+        // The decoder has a reference from the isolated encoder. An ordinary
+        // recovery IDR must re-establish the live encoder's prediction chain.
+        request_keyframe();
+        diagnostics_.still_budget_applied = true;
+        ++diagnostics_.encoded_frame_count;
+        ++diagnostics_.encoded_keyframe_count;
+        return true;
+    }
+
     enum class ReceivePacketResult {
         kPacketReady,
         kNeedInput,
@@ -1984,6 +2030,12 @@ public:
             return fail(tracking_failure, "encoder submission tracking limit exceeded", error_detail);
         }
         diagnostics_.still_budget_applied = false;
+        if (selected_encoder_name_ == "libx264" && still_reference_requested_.exchange(false)) {
+            if (encode_software_still(frame, timestamp_ms, packet, submission)) {
+                return true;
+            }
+            request_keyframe();
+        }
         if (quicksync_one_frame_clock_) {
             // A recovery IDR waiting on the flags must not sit behind another
             // receive of the temporary clock. One receive and one flush are
@@ -2870,6 +2922,10 @@ private:
         context_->max_b_frames = static_cast<int>(profile_.b_frames);
         context_->bit_rate = static_cast<std::int64_t>(profile_.target_bitrate_kbps) * 1000LL;
         context_->rc_max_rate = static_cast<std::int64_t>(profile_.max_bitrate_kbps) * 1000LL;
+        if (still_buffer_bits_ > 0) {
+            context_->rc_buffer_size = still_buffer_bits_;
+            context_->rc_initial_buffer_occupancy = still_buffer_bits_;
+        }
         context_->thread_count = 1;
         context_->flags |= AV_CODEC_FLAG_LOW_DELAY;
 
@@ -3710,6 +3766,7 @@ private:
 #endif
 
     EncoderConfigProfile profile_{};
+    int still_buffer_bits_ = 0;
     EncoderExecutionDiagnostics diagnostics_{};
     std::string selected_encoder_name_;
     EncoderBackendType selected_backend_ = EncoderBackendType::kSoftware;

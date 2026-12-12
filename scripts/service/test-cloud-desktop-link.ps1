@@ -44,7 +44,8 @@ try {
             IPProtocolMatchCondition = 'UDP'
             IPSrcPortMatchCondition = $LocalPort
         }
-        $rates = @(1100000,840000,1000000)
+        $rates = @(630784,262144)
+        $durationSeconds = @(22,46)
         New-NetQosPolicy @filters -ThrottleRateActionBitsPerSecond $rates[0] | Out-Null
         for ($index = 0; $index -lt $rates.Count; $index++) {
             $rate = $rates[$index]
@@ -54,7 +55,7 @@ try {
             $current = Get-NetQosPolicy -Name $policy -PolicyStore ActiveStore
             if ([long]$current.ThrottleRate -ne $rate) { throw 'QoS readback differs from the requested cap.' }
             Record-Change 'cap_active' $rate
-            Start-Sleep -Seconds 22
+            Start-Sleep -Seconds $durationSeconds[$index]
         }
         Remove-NetQosPolicy -Name $policy -PolicyStore ActiveStore -Confirm:$false
         Record-Change 'cap_released'

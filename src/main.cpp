@@ -3650,6 +3650,9 @@ int run_runtime_mode(
             stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kStateChanged);
         }
         if (update.state_changed) {
+            if (update.snapshot.state == redclaw::session::DesktopSourceActivityState::kActive) {
+                clear_quality_refresh_record();
+            }
             stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kStateChanged);
             (void)publish_source_activity(update.snapshot);
         }
@@ -5237,6 +5240,8 @@ int run_runtime_mode(
                                 stream_quality_record.confirmed = quality_before.candidate;
                                 stream_quality_record.sharp_accepted_ms = now_steady_ms();
                                 stream_quality_record.candidate = {};
+                                std::cout << "Runtime static still presented"
+                                          << " frame_id=" << control.presented_keyframe_id << '\n';
                             }
                         });
                 }
@@ -7366,9 +7371,9 @@ int run_runtime_mode(
             }
             const auto refresh_ticket = redclaw::capture::unpack_encoder_refresh_ticket(
                 stream_refresh_ticket.load());
-            // No encoder/input pair has a measured one-second still budget yet.
-            // Optional refresh stays a normal IDR until one combination is verified.
-            const bool still_budget_enabled = false;
+            // The bounded still encoder is available for CPU-fed x264.
+            const bool still_budget_enabled = !captured_frame->data.empty()
+                && stream_encoder_session.diagnostics().encoder_name == "libx264";
             encoded_refresh_action = redclaw::capture::resolve_settled_refresh_action({
                 .pacer_keyframe_required = pacer_keyframe_required,
                 .settled = settled_reference,
@@ -7384,26 +7389,6 @@ int run_runtime_mode(
             } else if (encoded_refresh_action == redclaw::capture::SettledRefreshAction::kForceRecoveryKeyframe
                 || encoded_refresh_action == redclaw::capture::SettledRefreshAction::kEncodeOptionalQualityIdr) {
                 stream_encoder_session.request_keyframe();
-            }
-            const std::uint32_t still_bitrate_kbps = redclaw::capture::desktop_still_bitrate_kbps(
-                encode_width,
-                encode_height,
-                stream_encoder_codec);
-            const std::uint32_t active_bitrate_kbps =
-                stream_encoder_session.diagnostics().active_target_bitrate_kbps;
-            if (encoded_refresh_action == redclaw::capture::SettledRefreshAction::kEncodeStillReference
-                && still_bitrate_kbps > active_bitrate_kbps) {
-                std::string still_rate_error;
-                const auto still_rate_status = stream_encoder_session.update_rate_control(
-                    still_bitrate_kbps,
-                    still_bitrate_kbps + (still_bitrate_kbps / 5),
-                    &still_rate_error);
-                if (still_rate_status != redclaw::capture::EncoderRateControlUpdateStatus::kApplied) {
-                    std::cout << "Runtime static still bitrate not applied"
-                              << " active_bitrate_kbps=" << active_bitrate_kbps
-                              << " still_bitrate_kbps=" << still_bitrate_kbps
-                              << " detail=" << still_rate_error << '\n';
-                }
             }
             std::lock_guard<std::mutex> lock(callback_mutex);
             ++stream_static_keyframe_refresh_attempt_total;
@@ -7554,6 +7539,7 @@ int run_runtime_mode(
         paced_frame.content_rect_height = encoded_content.height;
         const bool submitted_quality_still = paced_frame.quality_still_refresh;
         paced_frame.payload = std::move(encoded_frame.payload);
+        const auto quality_payload_bytes = submitted_quality_still ? paced_frame.payload.size() : 0;
         set_stream_worker_stage(
             &stream_encoder_worker_stage,
             &stream_encoder_worker_stage_since_ms,
@@ -7593,6 +7579,10 @@ int run_runtime_mode(
                 + std::to_string(frame_id) + " admission="
                 + std::to_string(static_cast<unsigned>(admission.state));
             return;
+        }
+        if (submitted_quality_still) {
+            std::cout << "Runtime static still admitted frame_id=" << frame_id
+                      << " bytes=" << quality_payload_bytes << '\n';
         }
 
         if (encoded_frame.keyframe) {
@@ -9531,6 +9521,7 @@ int run_runtime_mode(
             redclaw::protocol::StreamControlMessageV1 previous_receiver_stats;
             redclaw::net::DataChannelTransportStats media_transport_stats;
             std::uint32_t submission_fps = 0;
+            bool still_supported = false;
             {
                 std::lock_guard<std::mutex> lock(callback_mutex);
                 encoded_width = stream_encoded_width_snapshot;
@@ -9541,6 +9532,7 @@ int run_runtime_mode(
                 previous_receiver_stats = last_stream_receiver_stats_snapshot;
                 media_transport_stats = stream_data_channel_transport_stats_snapshot;
                 submission_fps = resolve_stream_target_fps(stream_adaptive_control_snapshot);
+                still_supported = stream_encoder_diagnostics_snapshot.encoder_name == "libx264";
             }
             const auto still_now_ms = now_steady_ms();
             const auto rtt_signal = redclaw::net::evaluate_stream_rtt_signal(
@@ -9560,8 +9552,9 @@ int run_runtime_mode(
                 ? redclaw::capture::desktop_still_bitrate_kbps(
                     encoded_width, encoded_height, encoded_codec)
                 : 0;
-            const bool path_clear = rtt_fresh
+            const bool path_clear = still_supported && rtt_fresh
                 && rtt_signal.relief
+                && receiver_stats.playback_feedback_version == 1
                 && !receiver_stats.playback_paused
                 && !playback_identity_changed
                 && media_transport_stats.buffered_amount == 0;

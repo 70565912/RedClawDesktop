@@ -759,6 +759,34 @@ TEST(AdaptiveController, NetworkCongestionStillDrainsBelowFloorAndFloorRestoresA
     EXPECT_EQ(d.cap_reason, "demand_floor_restored");
 }
 
+TEST(AdaptiveController, SevereQueueAndAckStallReserveMediaHeadroomForControl) {
+    MediaCongestionController controller;
+    auto sample = hevc_application_limited_sample(3000);
+    sample.media_channel_open = true;
+    sample.demand.target_fps = 8;
+    sample.transport.feedback_sample_id = 10;
+    (void)controller.update(sample);
+
+    sample.now_steady_ms += 800;
+    sample.transport.feedback_fresh = false;
+    sample.transport.feedback_age_ms = 800;
+    sample.transport.expired_in_flight_packets = 12;
+    const auto drain = controller.update(sample);
+    EXPECT_EQ(drain.cap_reason, "protect_control_path");
+    EXPECT_EQ(drain.pacing_bitrate_kbps, 128U);
+    EXPECT_EQ(drain.budget_target_fps, 1U);
+    EXPECT_TRUE(drain.budget_cut);
+    EXPECT_FALSE(drain.probe);
+
+    sample.now_steady_ms += 200;
+    sample.transport.feedback_fresh = true;
+    sample.transport.feedback_sample_id += 1;
+    const auto without_ping = controller.on_feedback(sample.transport, sample.demand, sample.now_steady_ms);
+    EXPECT_EQ(without_ping.pacing_bitrate_kbps, 128U);
+    controller.reset();
+    EXPECT_NE(controller.update(sample).cap_reason, "protect_control_path");
+}
+
 TEST(AdaptiveController, ConfirmedRttPressureEscalatesLatchedLocalBackpressure) {
     MediaCongestionController controller;
     const auto floor_kbps = resolve_media_pacing_floor_kbps(2664, 3196);
