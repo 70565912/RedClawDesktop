@@ -35,6 +35,8 @@ try {
     }
     $receipt.matching_udp_endpoint = $true
     if ($Role -eq 'host') {
+        # The Controller injects the loss burst during the uncapped baseline.
+        Start-Sleep -Seconds 32
         $filters = @{
             Name = $policy
             PolicyStore = 'ActiveStore'
@@ -42,7 +44,7 @@ try {
             IPProtocolMatchCondition = 'UDP'
             IPSrcPortMatchCondition = $LocalPort
         }
-        $rates = @(630784,262144,507904)
+        $rates = @(1100000,840000,1000000)
         New-NetQosPolicy @filters -ThrottleRateActionBitsPerSecond $rates[0] | Out-Null
         for ($index = 0; $index -lt $rates.Count; $index++) {
             $rate = $rates[$index]
@@ -57,7 +59,7 @@ try {
         Remove-NetQosPolicy -Name $policy -PolicyStore ActiveStore -Confirm:$false
         Record-Change 'cap_released'
     } else {
-        Start-Sleep -Seconds 98
+        Start-Sleep -Seconds 12
         New-NetFirewallRule -Name $policy -DisplayName $policy -Direction Inbound -Action Block `
             -Program $program -Protocol UDP -LocalPort $LocalPort -Enabled False | Out-Null
         Enable-NetFirewallRule -Name $policy
