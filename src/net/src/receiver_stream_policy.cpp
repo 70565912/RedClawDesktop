@@ -164,6 +164,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     trial_cooldown_ms_ -= std::min(trial_cooldown_ms_, sample.window_ms);
     if (trial_.baseline_fps != 0) {
         if (decision.target_fps == trial_.candidate_fps) {
+            decision.trial_initial_queue_ms = trial_.initial_queue_ms;
             trial_.elapsed_ms += std::min(sample.window_ms, kFrameRateTrialDeadlineMs + 1);
             const bool within_deadline = trial_.elapsed_ms <= kFrameRateTrialDeadlineMs;
             const bool playback_interrupted = sample.playback_interrupted || !sample.source_active

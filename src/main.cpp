@@ -9986,6 +9986,7 @@ int run_runtime_mode(
                 if (target_changed || congestion_decision.backoff || congestion_decision.budget_cut
                     || congestion_decision.probe
                     || congestion_decision.rtt_recovery.state_changed
+                    || receiver_decode_capacity.trial_active
                     || receiver_decode_capacity.trial_confirmed
                     || receiver_decode_capacity.trial_rollback != redclaw::net::FrameRateTrialRollback::kNone) {
                     const auto& rtt_recovery = congestion_decision.rtt_recovery;
@@ -10017,6 +10018,22 @@ int run_runtime_mode(
                               << " trial_rollback=" << redclaw::net::frame_rate_trial_rollback_name(
                                     receiver_decode_capacity.trial_rollback)
                               << " trial_confirmed=" << receiver_decode_capacity.trial_confirmed
+                              << " trial_active=" << receiver_decode_capacity.trial_active
+                              << " trial_initial_queue_ms=" << receiver_decode_capacity.trial_initial_queue_ms
+                              << " feedback_revision=" << transport_estimate.rate_revision
+                              << " matched_feedback=" << transport_estimate.matched_feedback_id
+                              << " feedback_fresh=" << transport_estimate.feedback_fresh
+                              << " revision_consistent=" << receiver_stats_match_current_revision
+                              << " sent_known=" << transmitted_frames.has_value()
+                              << " sent_delta=" << transmitted_frames.value_or(0)
+                              << " decoded_delta=" << receiver_decoded_delta
+                              << " presented_delta=" << presented_delta
+                              << " backoff=" << congestion_decision.backoff
+                              << " reduce_fps=" << congestion_decision.reduce_fps
+                              << " starvation=" << recent_playback_starvation
+                              << " ping_timeouts=" << ping_timeout_delta
+                              << " queue_excess_ms=" << transport_estimate.bounded_queue_excess_ms
+                              << " queue_allowance_us=" << congestion_decision.queue_allowance_us
                               << " trial_landed=" << receiver_decode_capacity.trial_landed
                               << " congestion_ceiling_fps=" << receiver_decode_capacity.congestion_ceiling_fps
                               << " trial_observed_ms=" << receiver_decode_capacity.trial_observed_ms

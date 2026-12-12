@@ -150,7 +150,7 @@ def link_case(profile, host, client, hd, cd, result):
     for role, item in (("host", h), ("controller", c)):
         require(item["role"] == role and item["matching_udp_endpoint"] and item["complete"]
                 and item["removed"] and item["local_udp_port"] == 55000, "incomplete link fixture or cleanup")
-    varying = profile == "varying"
+    varying = profile in ("curve", "varying")
     rates = [1100000, 840000, 1000000] if varying else [630784, 262144]
     timeline = h["events"]
     require([s["stage"] for s in timeline] == ["cap_active"] * len(rates) + ["cap_released"]
@@ -185,7 +185,7 @@ def link_case(profile, host, client, hd, cd, result):
     require(base_end > base_start + 5 * SEC, "missing motion baseline")
     baseline = count(frames, base_start, base_end) * SEC / (base_end - base_start)
     result["baseline_fps"] = round(baseline, 3)
-    if not varying:
+    if not varying or profile == "curve":
         require(baseline > 24, "baseline did not sustain above 24 FPS")
     result["curve"] = []
     durations = [22, 22, 22] if varying else [22, 46]
@@ -213,7 +213,10 @@ def link_case(profile, host, client, hd, cd, result):
             if (rollbacks and at - rollbacks[-1]["at_us"] < 500000
                     and rollbacks[-1]["revision"] == f["rate_revision"]):
                 continue
-            rollbacks.append(dict(at_us=at, revision=f["rate_revision"], target=f["fps_after"]))
+            reason = event.get("rollback_reason")
+            require(reason and reason != "none", "missing trial rollback reason")
+            rollbacks.append(dict(at_us=at, revision=f["rate_revision"], target=f["fps_after"],
+                                  candidate=f["fps_before"], reason=reason))
     if varying:
         # Compare the independent curve with each transport observation. A
         # complete trace is required even if the link never supports 24 FPS.

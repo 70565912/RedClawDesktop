@@ -211,6 +211,7 @@ struct ReceiverDecodeCapacityDecision {
     std::uint64_t trial_delivered_frames = 0;
     std::uint64_t trial_baseline_millifps = 0;
     bool trial_active = false;
+    std::uint32_t trial_initial_queue_ms = 0;
     std::uint32_t congestion_ceiling_fps = 0;
 };
 

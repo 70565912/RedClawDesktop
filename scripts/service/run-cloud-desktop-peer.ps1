@@ -4,7 +4,7 @@ param(
     [ValidateSet('host', 'controller')]
     [string]$Role,
     [Parameter(Mandatory)]
-    [ValidateSet('cap','varying','network','loss','scenes')]
+    [ValidateSet('cap','curve','varying','network','loss','scenes')]
     [string]$ProfileName,
     [switch]$Prepare
 )
@@ -394,7 +394,7 @@ try {
                         (Join-Path $PSScriptRoot 'test-cloud-desktop-link.ps1'),$Role,$executable,$status.runtime_pid,
                         (Join-Path $evidence "link-$Role.json"),'55000')
                     if ($ProfileName -in @('network','varying')) { $linkArguments += '-InjectExternalLoss' }
-                    if ($ProfileName -eq 'varying') { $linkArguments += '-Varying' }
+                    if ($ProfileName -in @('curve','varying')) { $linkArguments += '-Varying' }
                     foreach ($argument in $linkArguments) { $linkLaunch.ArgumentList.Add($argument) }
                     $linkFixture = [Diagnostics.Process]::Start($linkLaunch)
                     $null = $linkFixture.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
@@ -465,8 +465,15 @@ try {
         } | Sort-Object -Unique | ForEach-Object {
             if ($_ -match '^\[(?<utc>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)\]') {
                 $utc = $Matches.utc + 'Z'
+                $reason = [regex]::Match($_, '\btrial_rollback=(none|playback_interrupted|transport_pressure|rtt_pressure|media_queue_growth|confirmation_timeout|insufficient_evidence|sender_underfilled)\b')
                 [ordered]@{ utc = $utc; fields = Read-NumericFields $_ @(
                     'captured','transmitted','received','encoded_frames_reassembled','media_fragments_received',
+                    'trial_active','trial_initial_queue_ms','media_queue_ms','queue_excess_ms','queue_allowance_us',
+                    'matched_feedback','feedback_fresh','revision_consistent','sent_known','sent_delta','decoded_delta',
+                    'presented_delta','backoff','reduce_fps','starvation','ping_timeouts','blocked','encoder_pressure',
+                    'wire_bytes_per_frame','budget_cut','clear_probe_budget','draining_probe_budget','congestion_ceiling_fps',
+                    'hot_rc','bitrate_first','bitrate_before','bitrate_after','network_pressure','displayable_caught_up',
+                    'media_age_ms','loss_per_mille','in_flight','recovery_healthy','queue_trial_feedback',
                     'target_fps','applied_fps','peer_presented_total','rtt_queue_delay_ms','transport_queue_delay_ms',
                     'transport_lost_packets_total','transport_acked_packets_total','expired_in_flight_packets',
                     'delivery_bitrate_kbps','acked_bitrate_kbps','pacer_deadline_drops','reassembly_failures',
@@ -478,6 +485,7 @@ try {
                     'anchor_send_us','anchor_recv_us','queue_ms','raw_queue_ms','feedback_bound_ms','handoff_to_feedback_us',
                     'budget_probed','probe_generation','cadence_probe_kbps','buffered');
                     rollback = $_ -match '\btrial_rollback=(?!none\b)\w+'
+                    rollback_reason = $reason.Groups[1].Value
                     control_protection = $_ -match '\bpacing_cap_reason=protect_control_path\b' }
             }
         })

@@ -6,7 +6,7 @@ on:
       profile:
         description: Desktop verification profile
         type: choice
-        options: [regression, scenes, loss, network, cap, varying]
+        options: [regression, scenes, loss, network, cap, curve, varying]
         default: regression
   push:
     branches:
@@ -31,7 +31,7 @@ permissions:
   actions: read
 
 env:
-  DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'cap varying scenes' || inputs.profile }}
+  DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'curve varying cap scenes' || inputs.profile }}
 
 jobs:
   desktop-probe:
