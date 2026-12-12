@@ -77,7 +77,9 @@ TEST_F(DrainingMediaProbe, ProtectedSingleFramesCanReopenOnlyAMeasuredProbe) {
     ASSERT_TRUE(start.probe);
     EXPECT_FALSE(start.budget_probed);
     EXPECT_LE(start.recovery_probe.wire_budget_bytes, 64U * 1024U);
-    EXPECT_TRUE(finish(7500, 72, start.recovery_probe.generation).clear_probe_budget);
+    const auto measured = finish(7500, 72, start.recovery_probe.generation);
+    EXPECT_TRUE(measured.clear_probe_budget);
+    EXPECT_EQ(measured.budget_target_fps, 9U);
 }
 
 TEST_F(DrainingMediaProbe, FailedProtectedProbeCannotRestoreDemandFloor) {
@@ -735,6 +737,8 @@ TEST(StreamAdaptationRegression, LowRateTransitionWaitsOneSampleAndRetriesBelowT
     EXPECT_EQ(tick(9).target_fps, 9U);
     s.clear_probe_generation = 4;
     s.probed_target_fps = 24;
+    EXPECT_EQ(tick(9).target_fps, 9U);
+    s.media_queue_ms = 1;
     ASSERT_EQ(tick(9).target_fps, 24U);
     ++s.rate_revision;
     s.current_target_fps = 24;
@@ -1096,6 +1100,46 @@ protected:
     ReceiverDecodeCapacityController receiver;
     ReceiverDecodeCapacitySample sample;
 };
+
+TEST_F(DeliveryTrial, ControlProtectionDoesNotInheritHighTrialCooldown) {
+    sample.trial_blocked = true;
+    EXPECT_EQ(tick(0, 0).trial_rollback, FrameRateTrialRollback::kTransportPressure);
+    sample.trial_blocked = false;
+    sample.current_target_fps = 1;
+    ++sample.rate_revision;
+    sample.probed_target_fps = 9;
+    sample.clear_probe_generation = 1;
+    for (unsigned i = 0; i < 4; ++i) {
+        EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    }
+    EXPECT_EQ(tick(1, 1).target_fps, 9U);
+}
+
+TEST_F(DeliveryTrial, DeliveredNineFpsCanSettleAboveTheCapturePeriodButCannotKeepGrowing) {
+    for (const bool grows : {false, true}) {
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.probed_target_fps = 9;
+        sample.media_queue_ms = 87;
+        ASSERT_EQ(tick(1, 1).target_fps, 9U);
+        sample.current_target_fps = 9;
+        ++sample.rate_revision;
+        sample.media_queue_ms = 141;
+        ASSERT_TRUE(tick(9, 9).trial_active);
+        if (grows) {
+            sample.media_queue_ms = 143;
+            EXPECT_EQ(tick(9, 9).trial_rollback, FrameRateTrialRollback::kQueueGrowth);
+        } else {
+            sample.media_queue_ms = 128;
+            for (unsigned i = 0; i < 3; ++i) {
+                ASSERT_TRUE(tick(9, 9).trial_active);
+            }
+            const auto confirmed = tick(9, 9);
+            EXPECT_TRUE(confirmed.trial_confirmed);
+            EXPECT_EQ(confirmed.trial_delivered_frames, 45U);
+        }
+    }
+}
 
 TEST_F(DeliveryTrial, UnhealthyWatchBreaksTheContiguousDeliveryWindow) {
     for (int i = 0; i < 3; ++i) {

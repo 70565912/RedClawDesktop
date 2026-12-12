@@ -257,6 +257,7 @@ private:
         std::uint32_t candidate_fps = 0;
         bool budget_trial = false;
         std::uint32_t initial_queue_ms = 0;
+        std::uint32_t elevated_queue_ms = 0;
         std::uint64_t source_revision = 0;
         std::uint64_t baseline_millifps = 0;
         std::uint64_t elapsed_ms = 0;

@@ -320,6 +320,11 @@ try {
         $options += @('--stream-qa-drop-one-media-fragment','--stream-qa-incomplete-feedback-class','fresh')
     }
 
+    if ($Phase -eq 'RunNetwork' -and $Role -eq 'controller') {
+        # Resolve and initialize the thread-job module before timing the session.
+        $warmup = Start-ThreadJob -ScriptBlock { $true }
+        if (-not (Receive-Job -Job $warmup -Wait -AutoRemoveJob)) { throw 'Trace worker unavailable.' }
+    }
     $launch = [Diagnostics.ProcessStartInfo]::new($executable)
     $launch.WorkingDirectory = Split-Path $executable -Parent
     $launch.UseShellExecute = $false
@@ -432,7 +437,8 @@ try {
                 }
             }
         }
-        Start-Sleep -Seconds 2
+        $elapsedMs = ([DateTimeOffset]::UtcNow - $now).TotalMilliseconds
+        Start-Sleep -Milliseconds ([Math]::Clamp([int](2000 - $elapsedMs), 100, 2000))
     }
     $receipt.session_samples = $samples.ToArray()
     $receipt.loss = Get-LossCounters

@@ -754,6 +754,16 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     d.clear_probe_budget = d.budget_probed && !pressure && drain_safe
         && t.matched_feedback_id == t.feedback_sample_id
         && drain.last_queue_ms * 1000 <= allowance;
+    // A short train can use all available slots. On a delayed link leave
+    // one capture period between the observed media delay and the next
+    // frame. Clear paths retain the full measured recovery jump.
+    if (d.clear_probe_budget && sample.maximum_fps != 0) {
+        const auto capture_us = 1000000ULL / sample.maximum_fps;
+        if (media_queue_us > capture_us) {
+            const auto spaced_fps = std::max(1ULL, 1000000ULL / (media_queue_us + capture_us));
+            d.budget_target_fps = std::min(d.budget_target_fps, static_cast<std::uint32_t>(spaced_fps));
+        }
+    }
     if (d.budget_probed && draining_probe_ && sample.demand.target_fps == 1) {
         // Keep the rate revision while the measurement is provisional. The
         // first clear, matched feedback can release it without another train.

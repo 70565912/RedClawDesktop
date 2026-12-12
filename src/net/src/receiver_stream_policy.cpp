@@ -169,6 +169,12 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
         && std::uint64_t{measured_candidate} * 3 / 4 <= congestion_ceiling_fps_) {
         measured_candidate = std::min(measured_candidate, congestion_ceiling_fps_);
     }
+    // A high-rate trial can fail on the same tick that control protection
+    // forces 1 FPS. Do not carry the high-rate retry delay into that first
+    // protected recovery. Actual failed low-rate retries keep their backoff.
+    if (sample.current_target_fps <= kLowFpsRecoveryCeiling && low_fps_retry_step_ == 0) {
+        trial_cooldown_ms_ = std::min(trial_cooldown_ms_, kLowFpsRetryCooldownsMs.front());
+    }
     trial_cooldown_ms_ -= std::min(trial_cooldown_ms_, sample.window_ms);
     if (trial_.baseline_fps != 0) {
         if (decision.target_fps == trial_.candidate_fps) {
@@ -186,8 +192,22 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 && sample.network_stable && rtt_clear && sample.native_send_queue_empty
                 && sample.media_queue_ms <= std::min(1000U / kBitrateFirstMinFps,
                     1000U / trial_.candidate_fps + frame_ms);
-            const bool growing_queue = fresh_matched && !transition_watch
-                && sample.media_queue_ms > std::uint64_t{trial_.initial_queue_ms} + frame_ms;
+            const bool elevated = sample.media_queue_ms > std::uint64_t{trial_.initial_queue_ms} + frame_ms;
+            // On a measured slow path a complete frame can occupy the link
+            // for longer than a capture tick. Only tolerate that delay while
+            // this rate is actually reaching the display and the queue levels off.
+            const auto candidate_ms = 1000U / trial_.candidate_fps;
+            const bool paced_delivery = trial_.budget_trial && trial_.initial_queue_ms >= frame_ms
+                && sample.network_stable && rtt_clear && sample.native_send_queue_empty
+                && sample.revision_consistent && playback_eligible && valid_delivery_slice(sample)
+                && std::min({*sample.transmitted_frames, sample.decoded_frames, sample.presented_frames})
+                    * 10000 >= std::uint64_t{trial_.candidate_fps} * sample.window_ms * 9
+                && sample.media_queue_ms <= frame_ms + std::min(candidate_ms, 1000U / kBitrateFirstMinFps)
+                && (trial_.elevated_queue_ms == 0 || sample.media_queue_ms <= trial_.elevated_queue_ms);
+            const bool growing_queue = fresh_matched && elevated && !transition_watch && !paced_delivery;
+            if (fresh_matched) {
+                trial_.elevated_queue_ms = elevated ? sample.media_queue_ms : 0;
+            }
             // A healthy, matched budget sample can survive a brief RTT rise.
             // Confirmation still waits for clear RTT within the original deadline.
             const bool healthy_rtt_watch = trial_.budget_trial
@@ -325,12 +345,14 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                     (trial_.candidate_fps < 12 && measured_candidate >= 12)
                     || (trial_.candidate_fps < 24 && measured_candidate >= 24);
                 if (trial_.budget_trial && fresh_clear_probe && reaches_recovery_milestone
+                    && sample.media_queue_ms <= frame_ms
                     && playback_eligible && sample.revision_consistent && current_sample_delivered
                     && current_delivery.tracks_sender() && sample.displayable_caught_up) {
                     // The lower trial remains provisional. Only delivery at
                     // the replacement cadence can confirm it.
                     trial_.candidate_fps = measured_candidate;
                     trial_.initial_queue_ms = sample.media_queue_ms;
+                    trial_.elevated_queue_ms = 0;
                     trial_.elapsed_ms = 0;
                     trial_.observed_rate_revision = 0;
                     trial_.delivery = {};
