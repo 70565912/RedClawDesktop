@@ -4,7 +4,7 @@ param(
     [ValidateSet('host', 'controller')]
     [string]$Role,
     [Parameter(Mandatory)]
-    [ValidateSet('Prepare', 'RunLoss', 'RunScenes')]
+    [ValidateSet('Prepare', 'RunLoss', 'RunScenes', 'RunNetwork')]
     [string]$Phase
 )
 
@@ -173,6 +173,7 @@ $receipt = [ordered]@{
 }
 $runtime = $null
 $scene = $null
+$linkFixture = $null
 try {
     $peerDirectory = Join-Path $root 'peer-key'
     $keyDeadline = [DateTimeOffset]::UtcNow.AddSeconds(90)
@@ -232,13 +233,14 @@ try {
     $options = @('--gui-auto-start','--gui-role',$Role,'--connection-credential-file',$credentialPath,
         '--session-code',$code,'--signal-transport','dht','--signal-timeout-seconds','0',
         '--run-seconds','0','--signal-dir',(Join-Path $root 'signal'),
-        '--stream-smoke','--enable-ice-tcp','--ice-udp-port','55000',
+        '--stream-smoke','--ice-udp-port','55000',
         '--ice-server','stun:stun.l.google.com:19302','--ice-server','stun:stun.cloudflare.com:3478',
         '--log-dir',$runtimeLogs,'--enable-debug-control','--debug-control-name','RedClawDesktop.CloudDebug.v1')
+    if ($Phase -ne 'RunNetwork') { $options += '--enable-ice-tcp' }
     if ($Role -eq 'host') {
         $options += @('--gui-persist-host-wait','--stream-require-capture')
         $sceneOptions = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
-        if ($Phase -eq 'RunScenes') {
+        if ($Phase -in @('RunScenes','RunNetwork')) {
             $sceneOptions += @((Join-Path $PSScriptRoot 'run-cloud-desktop-test-board.ps1'), '-Directory', $root)
         } else {
             $sceneOptions += @(
@@ -247,7 +249,7 @@ try {
                 '-ReportFile', (Join-Path $root 'motion.json'))
         }
         $scene = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru -ArgumentList $sceneOptions -RedirectStandardError (Join-Path $root 'motion-error.txt')
-        if ($Phase -eq 'RunScenes') {
+        if ($Phase -in @('RunScenes','RunNetwork')) {
             $fixtureDeadline = [DateTimeOffset]::UtcNow.AddSeconds(20)
             while (-not $scene.HasExited -and -not (Test-Path -LiteralPath (Join-Path $root 'fixture-state.json')) -and
                    [DateTimeOffset]::UtcNow -lt $fixtureDeadline) { Start-Sleep -Milliseconds 200 }
@@ -256,7 +258,7 @@ try {
                 throw 'The Host did not create the visible test board.'
             }
         }
-    } else {
+    } elseif ($Phase -ne 'RunNetwork') {
         $options += @('--stream-qa-drop-one-media-fragment','--stream-qa-incomplete-feedback-class','fresh')
     }
 
@@ -279,8 +281,8 @@ try {
     while (-not $runtime.HasExited -and [DateTimeOffset]::UtcNow -lt $deadline) {
         $now = [DateTimeOffset]::UtcNow
         $board = $null
-        if ($Phase -eq 'RunScenes' -and $Role -eq 'host') {
-            if ($activeAt -and -not $receipt.static_requested_utc -and $now -ge $activeAt.AddSeconds(50)) {
+        if ($Phase -in @('RunScenes','RunNetwork') -and $Role -eq 'host') {
+            if ($Phase -eq 'RunScenes' -and $activeAt -and -not $receipt.static_requested_utc -and $now -ge $activeAt.AddSeconds(50)) {
                 Set-Content -LiteralPath $fixturePath -Value 'static' -Encoding ascii
                 $receipt.static_requested_utc = $now.ToString('o')
             }
@@ -315,8 +317,22 @@ try {
                 $receipt.stage = if ($Phase -eq 'RunLoss') { 'observe_loss' } else { 'observe_desktop' }
                 $observationSeconds = if ($Phase -eq 'RunLoss') {
                     if ($Role -eq 'host') { 78 } else { 55 }
-                } elseif ($Role -eq 'host') { 185 } else { 70 }
+                } elseif ($Phase -eq 'RunNetwork') { 172 } elseif ($Role -eq 'host') { 185 } else { 70 }
                 $deadline = $activeAt.AddSeconds($observationSeconds)
+                if ($Phase -eq 'RunNetwork') {
+                    $linkLaunch = [Diagnostics.ProcessStartInfo]::new('powershell.exe')
+                    $linkLaunch.CreateNoWindow = $true
+                    $linkLaunch.UseShellExecute = $false
+                    $linkLaunch.RedirectStandardOutput = $true
+                    $linkLaunch.RedirectStandardError = $true
+                    $linkArguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+                        (Join-Path $PSScriptRoot 'test-cloud-desktop-link.ps1'),$Role,$executable,$status.runtime_pid,
+                        (Join-Path $evidence "link-$Role.json"),'55000')
+                    foreach ($argument in $linkArguments) { $linkLaunch.ArgumentList.Add($argument) }
+                    $linkFixture = [Diagnostics.Process]::Start($linkLaunch)
+                    $linkOutput = $linkFixture.StandardOutput.ReadToEndAsync()
+                    $linkError = $linkFixture.StandardError.ReadToEndAsync()
+                }
             }
         }
         Start-Sleep -Seconds 2
@@ -343,6 +359,25 @@ try {
             $receipt.host_scenes = Get-HostSceneEvidence
             $receipt.stage = 'host_desktop_observed'
         }
+    } elseif ($Phase -eq 'RunNetwork') {
+        $receipt.stage = 'link_observation'
+        $receipt.runtime_events = @(Get-RuntimeLines | Where-Object {
+            $_ -like "*Runtime stream adaptation stats role=$Role *" -or
+            $_ -like "*Runtime media transport feedback stats role=$Role *" -or
+            $_ -like "*Runtime desktop stream stats role=$Role *"
+        } | Sort-Object -Unique | ForEach-Object {
+            if ($_ -match '^\[(?<utc>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)\]') {
+                [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @(
+                    'captured','transmitted','received','encoded_frames_reassembled','media_fragments_received',
+                    'target_fps','applied_fps','peer_presented_total','rtt_queue_delay_ms','transport_queue_delay_ms',
+                    'transport_lost_packets_total','transport_acked_packets_total','expired_in_flight_packets',
+                    'delivery_bitrate_kbps','acked_bitrate_kbps','pacer_deadline_drops','reassembly_failures') }
+            }
+        })
+        if (-not $linkFixture.WaitForExit(5000) -or $linkFixture.ExitCode -ne 0) {
+            throw 'The scoped link policy did not complete. See the policy receipt.'
+        }
+        $receipt.stage = 'link_observation_complete'
     } else {
         $receipt.stage = 'loss_sampling_complete'
     }

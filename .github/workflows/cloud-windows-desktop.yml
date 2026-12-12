@@ -6,7 +6,7 @@ on:
       profile:
         description: Desktop verification profile
         type: choice
-        options: [scenes, loss]
+        options: [scenes, loss, network]
         default: scenes
   push:
     branches:
@@ -16,6 +16,7 @@ on:
       - scripts/service/run-cloud-desktop-peer.ps1
       - scripts/service/run-cloud-desktop-test-board.ps1
       - scripts/service/test-cloud-desktop-scenes.ps1
+      - scripts/service/test-cloud-desktop-link.ps1
       - scripts/service/invoke-cloud-test-window.ps1
 
 permissions:
@@ -245,7 +246,7 @@ jobs:
         shell: pwsh
         env:
           DESKTOP_ROLE: ${{ matrix.lane }}
-          DESKTOP_PHASE: ${{ inputs.profile == 'loss' && 'RunLoss' || 'RunScenes' }}
+          DESKTOP_PHASE: ${{ inputs.profile == 'loss' && 'RunLoss' || (inputs.profile == 'network' || github.event_name == 'push') && 'RunNetwork' || 'RunScenes' }}
           GH_TOKEN: ${{ github.token }}
         run: ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -Phase $env:DESKTOP_PHASE
 
@@ -257,6 +258,7 @@ jobs:
           path: |
             ${{ runner.temp }}/redclaw-peer-evidence/${{ matrix.lane }}.json
             ${{ runner.temp }}/redclaw-peer-evidence/scenes.json
+            ${{ runner.temp }}/redclaw-peer-evidence/link-${{ matrix.lane }}.json
             ${{ runner.temp }}/redclaw-peer-evidence/board-static.png
             ${{ runner.temp }}/redclaw-peer-evidence/board-resumed.png
           if-no-files-found: ignore
