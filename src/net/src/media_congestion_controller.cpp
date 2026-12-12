@@ -21,6 +21,7 @@ constexpr std::uint64_t kPacingFloorHoldMs = 2000;
 // envelope so new control and ICE traffic does not join the old media queue.
 constexpr std::uint32_t kControlProtectionRateKbps = 128;
 constexpr std::uint32_t kControlProtectionFeedbackStallMs = 750;
+constexpr std::uint32_t kLowFps = 3;
 constexpr std::uint64_t kBudgetProbeFreshMs = 5000;
 constexpr std::uint64_t kDrainObservationWindowMs = 3000;
 constexpr std::uint64_t kDrainMinimumSpanMs = 250;
@@ -44,7 +45,6 @@ std::uint32_t cadence_probe_ceiling(
     bool deep_cap_recovery) {
     // Preserve a fast first step on a clear path. A queue that is still draining
     // allows only a small step until the sender sees how playback responds.
-    constexpr std::uint64_t kLowFps = 3;
     constexpr std::uint64_t kClearLowFpsProbeCeiling = 14;
     const auto step = queue_draining ? (current_fps + 3) / 4 : (current_fps + 1) / 2;
     auto ceiling = current_fps + std::max<std::uint64_t>(2, step);
@@ -309,9 +309,11 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         const bool feedback_stalled = !t.feedback_fresh && t.feedback_sample_id != 0
             && t.feedback_age_ms >= kControlProtectionFeedbackStallMs
             && t.expired_in_flight_packets > observed_expired_packets_;
-        // Measured control RTT can expose the queue before media ACKs expire.
-        // Reduce the offered load while the control path can still reply.
+        // Drain the queue before media ACKs expire at an interactive cadence.
+        // At a low cadence, stall evidence distinguishes another failure from
+        // a residual queue that the existing recovery probe can measure.
         const bool severe_ping_queue = new_rtt && sample.rtt_ack_steady_ms != 0
+            && sample.demand.target_fps > kLowFps
             && sample.rtt_queue_delay_ms >= kRttRecoverySevereMs;
         observed_expired_packets_ = t.expired_in_flight_packets;
         if (sample.demand.target_fps != 0 && (severe_ping_queue || feedback_stalled)) {

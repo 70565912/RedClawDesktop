@@ -447,8 +447,8 @@ try {
                     'target_fps','applied_fps','peer_presented_total','rtt_queue_delay_ms','transport_queue_delay_ms',
                     'transport_lost_packets_total','transport_acked_packets_total','expired_in_flight_packets',
                     'delivery_bitrate_kbps','acked_bitrate_kbps','pacer_deadline_drops','reassembly_failures',
-                    'fps_before','fps_after','budget_fps','media_budget_kbps','rtt_queue_ms',
-                    'check_timeout','socket_rx_peer','pacing_bitrate_kbps','trial_confirmed',
+                    'fps_before','fps_after','budget_fps','media_budget_kbps','rtt_queue_ms','rtt_fresh','rtt_new',
+                    'check_timeout','socket_rx_peer','pacing_bitrate_kbps','pacing_kbps','rate_revision','source_revision','trial_confirmed',
                     'trial_observed_ms','trial_sent_frames','trial_delivered_frames');
                     control_protection = $_ -match '\bpacing_cap_reason=protect_control_path\b' }
             }
