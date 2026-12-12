@@ -35,14 +35,14 @@ public sealed class RedClawCloudBoard : Form {
         DoubleBuffered = true;
 
         KeyDown += (sender, args) => {
-            if (args.KeyCode == Keys.F24) {
-                Record("F24_down", Point.Empty);
+            if (args.KeyCode == Keys.F23 || args.KeyCode == Keys.F24) {
+                Record(args.KeyCode.ToString() + "_down", Point.Empty);
                 args.Handled = true;
             }
         };
         KeyUp += (sender, args) => {
-            if (args.KeyCode == Keys.F24) {
-                Record("F24_up", Point.Empty);
+            if (args.KeyCode == Keys.F23 || args.KeyCode == Keys.F24) {
+                Record(args.KeyCode.ToString() + "_up", Point.Empty);
                 args.Handled = true;
             }
         };
@@ -135,7 +135,6 @@ $timer.Add_Tick({
         if ($time -ne $script:lastModeWrite) {
             $script:lastModeWrite = $time
             $script:mode = (Get-Content -LiteralPath $modePath -Raw).Trim()
-            if ($script:mode -eq 'input' -and $primary) { $primary.Activate() }
         }
     }
     foreach ($form in $forms) { $form.Tick($script:mode) }

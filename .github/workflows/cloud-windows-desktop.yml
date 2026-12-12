@@ -240,7 +240,7 @@ jobs:
           path: ${{ runner.temp }}/redclaw-evidence/native-gui.json
           if-no-files-found: ignore
 
-      - name: Test the two-runner public DHT and ICE path
+      - name: Verify public DHT and ICE and run the desktop scenarios
         if: matrix.lane != 'loopback'
         shell: pwsh
         env:

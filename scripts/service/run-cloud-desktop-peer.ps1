@@ -56,11 +56,15 @@ function Read-NumericFields([string]$Line, [string[]]$Fields) {
     $row
 }
 
-function Get-LossCounters {
+function Get-RuntimeLines {
     $files = @(Get-ChildItem -LiteralPath $runtimeLogs -File -Filter '*.log*' -ErrorAction SilentlyContinue)
-    $lines = @($files | ForEach-Object {
+    $files | ForEach-Object {
         Get-Content -LiteralPath $_.FullName -Tail 6500 -ErrorAction SilentlyContinue
-    } | Sort-Object)
+    } | Sort-Object
+}
+
+function Get-LossCounters {
+    $lines = @(Get-RuntimeLines)
     $desktop = $lines | Where-Object { $_ -like "*Runtime desktop stream stats role=$Role *" } |
         Select-Object -Last 1
     $transport = $lines | Where-Object { $_ -like "*Runtime media transport feedback stats role=$Role *" } |
@@ -68,7 +72,7 @@ function Get-LossCounters {
     $adaptation = $lines | Where-Object { $_ -like "*Runtime stream adaptation stats role=$Role *" } |
         Select-Object -Last 1
     $incomplete = @($lines | Where-Object { $_ -match 'incomplete media frame (reported|evidence observed)' } |
-        ForEach-Object {
+        Sort-Object -Unique | ForEach-Object {
             $marker = [regex]::Match($_, '\b(?:freshness|classification)=(fresh|delayed|expired|stale_revision|unknown_frame)\b')
             $cause = [regex]::Match($_, '\breason=(incomplete_frame_superseded|fragment_reassembly_failure|incomplete_frame_expired)\b')
             [ordered]@{
@@ -91,6 +95,37 @@ function Get-LossCounters {
             'rate_revision','feedback_age_ms','feedback_fresh_total','feedback_delayed_total',
             'feedback_expired_total','feedback_stale_revision_total','feedback_unknown_frame_total')
         incomplete = $incomplete
+    }
+}
+
+function Get-BoardState {
+    try {
+        Get-Content -LiteralPath (Join-Path $root 'fixture-state.json') -Raw | ConvertFrom-Json
+    } catch {
+        $null
+    }
+}
+
+function Get-HostSceneEvidence {
+    $events = @(Get-Content -LiteralPath (Join-Path $root 'fixture-input.log') -ErrorAction SilentlyContinue |
+        ForEach-Object {
+            if ($_ -match '^(?<utc>[0-9T:.+Z-]+) (?<event>F23_down|F23_up|F24_down|F24_up|click) display=(?<display>\d+) ') {
+                [ordered]@{ utc = $Matches.utc; event = $Matches.event; display = [int]$Matches.display }
+            }
+        })
+    $lines = @(Get-RuntimeLines)
+    [ordered]@{
+        input_events = $events
+        static_refresh = @($lines | Where-Object { $_ -like '*Runtime static still refresh*' } |
+            Sort-Object -Unique | ForEach-Object {
+                Read-NumericFields $_ @('source_revision','submission_fps','held_bitrate_kbps','still_bitrate_kbps')
+            })
+        peer_pause_transitions = @($lines | Where-Object { $_ -like '*Runtime stream adaptation stats role=host *' } |
+            ForEach-Object {
+                if ($_ -match '^\[(?<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)\].* peer_playback_paused=(?<state>[01])\b') {
+                    [ordered]@{ log_time = $Matches.time; paused = [int]$Matches.state }
+                }
+            } | Select-Object -Last 120)
     }
 }
 
@@ -169,8 +204,7 @@ try {
         '--run-seconds','0','--signal-dir',(Join-Path $root 'signal'),
         '--stream-smoke','--enable-ice-tcp','--ice-udp-port','55000',
         '--ice-server','stun:stun.l.google.com:19302','--ice-server','stun:stun.cloudflare.com:3478',
-        '--log-dir',$runtimeLogs,'--enable-debug-control','--debug-control-name','RedClawDesktop.CloudDebug.v1',
-        '--enable-workspace-control','--workspace-control-name','RedClawDesktop.CloudWorkspace.v1')
+        '--log-dir',$runtimeLogs,'--enable-debug-control','--debug-control-name','RedClawDesktop.CloudDebug.v1')
     if ($Role -eq 'host') {
         $options += @('--gui-persist-host-wait','--stream-require-capture','--allow-remote-input')
         $sceneOptions = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
@@ -210,12 +244,22 @@ try {
     $receipt.stage = 'await_streaming'
     $deadline = [DateTimeOffset]::UtcNow.AddSeconds(220)
     $activeAt = $null
+    $fixturePath = Join-Path $root 'mode.txt'
     $samples = [Collections.Generic.List[object]]::new()
     while (-not $runtime.HasExited -and [DateTimeOffset]::UtcNow -lt $deadline) {
+        $now = [DateTimeOffset]::UtcNow
+        $board = $null
+        if ($Phase -eq 'RunScenes' -and $Role -eq 'host') {
+            if ($activeAt -and -not $receipt.static_requested_utc -and $now -ge $activeAt.AddSeconds(50)) {
+                Set-Content -LiteralPath $fixturePath -Value 'static' -Encoding ascii
+                $receipt.static_requested_utc = $now.ToString('o')
+            }
+            $board = Get-BoardState
+        }
         $status = Get-PeerStatus
         if ($status) {
             $samples.Add([ordered]@{
-                utc = [DateTimeOffset]::UtcNow.ToString('o')
+                utc = $now.ToString('o')
                 phase = $status.phase
                 connected = $status.connected
                 channel_open = $status.channel_open
@@ -233,18 +277,17 @@ try {
                 synthetic = $status.stream.synthetic
                 decoder_recovery_displayable_acks = $status.stream.decoder_recovery_displayable_acks_total
                 transport_path = $status.transport_path
+                board_mode = $board.mode
+                board_static_paints = $board.static_paints
             })
             if (-not $activeAt -and $status.phase -eq 'streaming' -and $status.connected -and $status.channel_open) {
                 $activeAt = [DateTimeOffset]::UtcNow
                 $receipt.stage = if ($Phase -eq 'RunLoss') { 'observe_loss' } else { 'observe_desktop' }
                 $observationSeconds = if ($Phase -eq 'RunLoss') {
                     if ($Role -eq 'host') { 78 } else { 55 }
-                } elseif ($Role -eq 'host') { 260 } else { 42 }
+                } elseif ($Role -eq 'host') { 185 } else { 70 }
                 $deadline = $activeAt.AddSeconds($observationSeconds)
             }
-        }
-        if ($Role -eq 'host' -and (Test-Path -LiteralPath (Join-Path $root 'finished.request'))) {
-            break
         }
         Start-Sleep -Seconds 2
     }
@@ -259,9 +302,15 @@ try {
     if ($Phase -eq 'RunScenes') {
         if ($Role -eq 'controller') {
             $receipt.stage = 'desktop_scenarios'
-            & (Join-Path $PSScriptRoot 'test-cloud-desktop-scenes.ps1') -Controller $runtime -RuntimeLogs $runtimeLogs -EvidenceDirectory $evidence
+            $sceneOptions = @{
+                Controller = $runtime
+                RuntimeLogs = $runtimeLogs
+                EvidenceDirectory = $evidence
+            }
+            & (Join-Path $PSScriptRoot 'test-cloud-desktop-scenes.ps1') @sceneOptions
             $receipt.stage = 'desktop_scenarios_recorded'
         } else {
+            $receipt.host_scenes = Get-HostSceneEvidence
             $receipt.stage = 'host_desktop_observed'
         }
     } else {
