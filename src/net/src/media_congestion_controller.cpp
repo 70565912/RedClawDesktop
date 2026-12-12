@@ -759,9 +759,15 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     // frame. Clear paths retain the full measured recovery jump.
     if (d.budget_probed && !pressure && sample.maximum_fps != 0) {
         const auto capture_us = 1000000ULL / sample.maximum_fps;
-        if (media_queue_us > capture_us) {
+        if (media_queue_us > capture_us && frame_wire_bytes_ != 0) {
             const auto spaced_fps = std::max(1ULL, 1000000ULL / (media_queue_us + capture_us));
-            d.budget_target_fps = std::min(d.budget_target_fps, static_cast<std::uint32_t>(spaced_fps));
+            // Reserve the same burst headroom as the pacer. A single
+            // high-rate probe can arrive between two longer frame sends.
+            const auto sustained_kbps = static_cast<std::uint32_t>(
+                std::uint64_t{media_budget_kbps_} * 100 / kMediaPacingFloorHeadroomPercent);
+            d.budget_target_fps = std::min({d.budget_target_fps,
+                static_cast<std::uint32_t>(spaced_fps),
+                frame_rate_for_budget(sustained_kbps, frame_wire_bytes_)});
         }
     }
     if (d.budget_probed && draining_probe_ && sample.demand.target_fps == 1) {

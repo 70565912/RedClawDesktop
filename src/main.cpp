@@ -9804,14 +9804,14 @@ int run_runtime_mode(
                     && admission_telemetry.rejected_wire_bytes != 0;
                 congestion_sample.media_channel_open = media_transport_stats.open;
                 congestion_sample.buffered_amount = media_transport_stats.buffered_amount;
-                const bool recovery_path_healthy = transport_estimate.feedback_fresh
+                const bool media_path_healthy = transport_estimate.feedback_fresh
                     && !recent_playback_starvation
                     && transmit_failures_delta == 0
                     && transmit_backpressure_delta == 0
                     && encoder_backpressure_delta == 0
                     && encode_budget_pressure
-                        == redclaw::net::AvailableEncodeBudgetPressure::kStable
-                    && low_rtt_sample;
+                        == redclaw::net::AvailableEncodeBudgetPressure::kStable;
+                const bool recovery_path_healthy = media_path_healthy && low_rtt_sample;
                 const bool playback_identity_changed = receiver_stats.playback_feedback_version == 1
                     && last_stream_receiver_stats_snapshot.playback_feedback_version == 1
                     && (receiver_stats.playback_session != last_stream_receiver_stats_snapshot.playback_session
@@ -9839,7 +9839,13 @@ int run_runtime_mode(
                     && receiver_dropped_delta == 0
                     && adaptation_source_snapshot.state == redclaw::session::DesktopSourceActivityState::kActive;
                 const auto congestion_decision = stream_congestion_controller.update(congestion_sample);
-                const bool receiver_decode_network_stable = recovery_path_healthy
+                // During an isolated RTT watch, healthy media can still
+                // contribute delivery evidence. Probes and confirmation
+                // continue to require their separate clear RTT gates.
+                const bool receiver_decode_network_stable = media_path_healthy
+                    && (low_rtt_sample || (rtt_sample_fresh
+                        && congestion_decision.rtt_recovery.state == redclaw::net::RttRecoveryState::kWatching
+                        && transport_estimate.loss_per_mille == 0 && !send_pressure))
                     && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable;
                 const bool queue_trial_allowed = recovery_path_healthy && !receiver_decode_network_stable
                     && (congestion_decision.draining_probe_budget

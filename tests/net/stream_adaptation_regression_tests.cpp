@@ -87,6 +87,31 @@ TEST_F(DrainingMediaProbe, ProtectedSingleFramesCanReopenOnlyAMeasuredProbe) {
     EXPECT_LE(pending.budget_target_fps, measured.budget_target_fps);
 }
 
+TEST_F(DrainingMediaProbe, DelayedPathRetainsHeadroomForVariableFrameCosts) {
+    seed();
+    sample.demand.target_fps = 30;
+    ASSERT_EQ(observe(3000, 826, 591).cap_reason, "protect_control_path");
+    sample.demand.target_fps = 1;
+    ++sample.rate_revision;
+    sample.transport.matched_packet_kbps = 750;
+    (void)observe(4000, 1, 94);
+    (void)observe(5000, 1, 77);
+    const auto start = observe(6000, 1, 74);
+    ASSERT_TRUE(start.probe);
+    sample.demand.probe_end_sequence = 16;
+    sample.transport.latest_acknowledged_sequence = 16;
+    sample.transport.probe_generation = start.recovery_probe.generation;
+    sample.transport.probe_acknowledged_bytes = 9000;
+    sample.transport.probe_delivery_bitrate_kbps = 1000;
+    sample.transport.probe_rate_valid = true;
+    const auto measured = observe(6500, 1, 52);
+    ASSERT_TRUE(measured.clear_probe_budget);
+    EXPECT_EQ(measured.budget_target_fps, 7U);
+    const auto clear = observe(6800, 1, 3);
+    ASSERT_TRUE(clear.clear_probe_budget);
+    EXPECT_EQ(clear.budget_target_fps, 9U);
+}
+
 TEST_F(DrainingMediaProbe, FailedProtectedProbeCannotRestoreDemandFloor) {
     seed();
     sample.pacing_floor_kbps = 1818;
@@ -1147,7 +1172,7 @@ TEST_F(DeliveryTrial, DeliveredNineFpsCanSettleAboveTheCapturePeriodButCannotKee
 }
 
 TEST_F(DeliveryTrial, FirstElevatedSampleCannotFinishTheTrial) {
-    for (const auto next_queue : {139U, 143U}) {
+    for (const auto next_queue : {139U, 140U, 143U}) {
         receiver.reset();
         sample.current_target_fps = 1;
         sample.probed_target_fps = 9;
@@ -1159,8 +1184,10 @@ TEST_F(DeliveryTrial, FirstElevatedSampleCannotFinishTheTrial) {
             ASSERT_TRUE(tick(9, 9).trial_active);
         }
         sample.media_queue_ms = 141;
+        sample.rtt_recovery_state = next_queue == 140 ? RttRecoveryState::kWatching : RttRecoveryState::kClear;
         EXPECT_TRUE(tick(9, 9).trial_active);
         sample.media_queue_ms = next_queue;
+        sample.rtt_recovery_state = RttRecoveryState::kClear;
         const auto decision = tick(9, 9);
         EXPECT_EQ(decision.trial_confirmed, next_queue < 141);
         EXPECT_EQ(decision.trial_rollback == FrameRateTrialRollback::kQueueGrowth, next_queue > 141);

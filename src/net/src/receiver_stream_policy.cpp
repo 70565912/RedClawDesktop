@@ -153,6 +153,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
 
     const bool playback_eligible = sample.playback_sample_valid && !sample.playback_interrupted;
     const bool rtt_clear = sample.rtt_recovery_state == RttRecoveryState::kClear;
+    const bool rtt_watching = sample.rtt_recovery_state == RttRecoveryState::kWatching;
     const bool rtt_pressure = sample.rtt_recovery_state == RttRecoveryState::kPressure;
     const bool fresh_matched = sample.matched_feedback_id > last_trial_feedback_id_;
     const bool fresh_trial = fresh_matched && sample.queue_trial_allowed;
@@ -198,7 +199,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             // this rate is actually reaching the display and the queue levels off.
             const auto candidate_ms = 1000U / trial_.candidate_fps;
             const bool paced_delivery = trial_.budget_trial && trial_.initial_queue_ms >= frame_ms
-                && sample.network_stable && rtt_clear && sample.native_send_queue_empty
+                && sample.network_stable && (rtt_clear || rtt_watching) && sample.native_send_queue_empty
                 && sample.revision_consistent && playback_eligible && valid_delivery_slice(sample)
                 && std::min({*sample.transmitted_frames, sample.decoded_frames, sample.presented_frames})
                     * 10000 >= std::uint64_t{trial_.candidate_fps} * sample.window_ms * 9
@@ -211,8 +212,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             }
             // A healthy, matched budget sample can survive a brief RTT rise.
             // Confirmation still waits for clear RTT within the original deadline.
-            const bool healthy_rtt_watch = trial_.budget_trial
-                && sample.rtt_recovery_state == RttRecoveryState::kWatching
+            const bool healthy_rtt_watch = trial_.budget_trial && rtt_watching
                 && fresh_matched && sample.network_stable
                 && !sample.hard_pressure && !sample.trial_blocked && !growing_queue;
             auto& delivery = trial_.delivery;

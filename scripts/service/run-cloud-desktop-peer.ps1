@@ -385,7 +385,9 @@ try {
                 $observationSeconds = if ($Phase -eq 'RunLoss') {
                     if ($Role -eq 'host') { 78 } else { 55 }
                 } elseif ($Phase -eq 'RunNetwork') {
-                    if ($Role -eq 'host') { 248 } else { 232 }
+                    # Leave enough common quiet time even if the Controller
+                    # enters streaming before the next Host status publication.
+                    if ($Role -eq 'host') { 268 } else { 252 }
                 } elseif ($Role -eq 'host') { 185 } else { 70 }
                 $deadline = $activeAt.AddSeconds($observationSeconds)
                 if ($Phase -eq 'RunNetwork') {
@@ -412,15 +414,19 @@ try {
             # Keep sampling the independent status file while the request runs.
             if ($traceJob -and $traceJob.State -in @('Completed','Failed','Stopped')) {
                 try {
+                    $traceStage = $request
                     $response = Receive-Job -Job $traceJob -ErrorAction Stop
                     if (-not $response.ok) { throw 'Trace request failed.' }
                     if ($receipt.trace_armed) {
+                        $traceStage = 'read_export'
                         $receipt.presentation_trace = Get-ControllerPresentationTrace $response
                     } else {
                         $receipt.trace_armed = $true
                     }
                 } catch {
                     $receipt.trace_failure_type = $_.Exception.GetType().Name
+                    $receipt.trace_failure_stage = $traceStage
+                    $receipt.trace_failure_line = $_.InvocationInfo.ScriptLineNumber
                 }
                 Remove-Job -Job $traceJob
                 $traceJob = $null
@@ -433,7 +439,7 @@ try {
                 $controlScript = Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1'
                 $traceJob = Start-ThreadJob -ScriptBlock {
                     & $using:controlScript -Action $using:request `
-                        -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -Json | ConvertFrom-Json
+                        -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -TimeoutMs 20000 -Json | ConvertFrom-Json
                 }
             }
         }
