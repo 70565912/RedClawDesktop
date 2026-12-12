@@ -25,6 +25,7 @@ constexpr std::uint32_t kRestoreGuardSamples = 5;
 constexpr std::uint64_t kInconclusiveRetryCooldownMs = 5000;
 constexpr std::uint64_t kMinimumTrialGainMillifps = 500;
 constexpr std::uint64_t kMinimumDeliveredPercent = 95;
+constexpr std::uint32_t kSubframeQueueJitterMs = 8;
 constexpr std::uint64_t kMaximumWindowFrameDelta = 100000;
 
 bool valid_delivery_slice(const ReceiverDecodeCapacitySample& sample) noexcept {
@@ -197,18 +198,31 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             // On a measured slow path a complete frame can occupy the link
             // for longer than a capture tick. Only tolerate that delay while
             // this rate is actually reaching the display and the queue levels off.
-            const auto candidate_ms = 1000U / trial_.candidate_fps;
+            const auto service_ms = std::min(1000U / trial_.candidate_fps, 1000U / kBitrateFirstMinFps);
+            const bool subframe = sample.media_queue_ms <= service_ms;
+            const auto completed = std::min({sample.transmitted_frames.value_or(0),
+                sample.decoded_frames, sample.presented_frames});
+            // A completion can straddle adjacent one-second reports. This
+            // allowance only defers rollback. Delivery credit stays exact.
+            const bool elevated_rise = trial_.elevated_queue_ms != 0
+                && sample.media_queue_ms > trial_.elevated_queue_ms;
+            const bool bounded_rise = subframe
+                && sample.media_queue_ms <= std::uint64_t{trial_.elevated_queue_min_ms} + kSubframeQueueJitterMs;
             const bool paced_delivery = trial_.budget_trial && trial_.initial_queue_ms >= frame_ms
                 && sample.network_stable && (rtt_clear || rtt_watching) && sample.native_send_queue_empty
                 && sample.revision_consistent && playback_eligible && valid_delivery_slice(sample)
-                && std::min({*sample.transmitted_frames, sample.decoded_frames, sample.presented_frames})
-                    * 10000 >= std::uint64_t{trial_.candidate_fps} * sample.window_ms * 9
-                && sample.media_queue_ms <= frame_ms + std::min(candidate_ms, 1000U / kBitrateFirstMinFps)
-                && (trial_.elevated_queue_ms == 0 || sample.media_queue_ms <= trial_.elevated_queue_ms);
+                && completed != 0 && (completed + (subframe ? 1 : 0)) * 10000
+                    >= std::uint64_t{trial_.candidate_fps} * sample.window_ms * 9
+                && sample.media_queue_ms <= frame_ms + service_ms
+                && (!elevated_rise || bounded_rise);
             const bool growing_queue = fresh_matched && elevated && !transition_watch && !paced_delivery;
-            const bool watching_growth = elevated && trial_.elevated_queue_ms == 0;
+            const bool watching_growth = elevated && (trial_.elevated_queue_ms == 0 || elevated_rise);
+            // The last value identifies a plateau. The minimum prevents a
+            // series of small increases from walking the allowance upwards.
             if (fresh_matched) {
                 trial_.elevated_queue_ms = elevated ? sample.media_queue_ms : 0;
+                trial_.elevated_queue_min_ms = trial_.elevated_queue_min_ms == 0
+                    ? trial_.elevated_queue_ms : std::min(trial_.elevated_queue_min_ms, trial_.elevated_queue_ms);
             }
             // A healthy, matched budget sample can survive a brief RTT rise.
             // Confirmation still waits for clear RTT within the original deadline.
@@ -354,6 +368,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                     trial_.candidate_fps = measured_candidate;
                     trial_.initial_queue_ms = sample.media_queue_ms;
                     trial_.elevated_queue_ms = 0;
+                    trial_.elevated_queue_min_ms = 0;
                     trial_.elapsed_ms = 0;
                     trial_.observed_rate_revision = 0;
                     trial_.delivery = {};

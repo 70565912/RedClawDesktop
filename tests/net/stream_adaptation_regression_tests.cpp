@@ -337,6 +337,75 @@ TEST(StreamAdaptationRegression, R2MatchedFeedbackCutsUsingTheSameFrameCostAsRec
     EXPECT_FALSE(network.update(s).budget_cut);
 }
 
+TEST_F(DrainingMediaProbe, SinglePacketFramesDrainOnlyOnCorroboratedQueueGrowth) {
+    for (unsigned scenario = 0; scenario < 9; ++scenario) {
+        SCOPED_TRACE(scenario);
+        controller.reset();
+        sample = {};
+        seed();
+        sample.demand.target_fps = 10;
+        sample.transport.application_limited = true;
+        sample.transport.acknowledged_bitrate_kbps = 963;
+        sample.cadence_probe_allowed = false;
+        if (scenario == 6) {
+            // The ACK bound disproves the first raw queue reading.
+            sample.transport.bounded_queue_excess_ms = 224;
+        }
+        ASSERT_FALSE(observe(3000, 11, scenario == 6 ? 4 : 228).budget_cut);
+        sample.transport.bounded_queue_excess_ms = 0;
+        if (scenario == 4) {
+            ++sample.rate_revision;
+        } else if (scenario == 5) {
+            sample.demand.resource_limited = true;
+        } else if (scenario >= 7) {
+            if (scenario == 8) {
+                // An old-source ACK arrived after the last adaptation tick.
+                auto& feedback = sample.transport;
+                ++feedback.feedback_sample_id;
+                feedback.matched_feedback_id = feedback.feedback_sample_id;
+                feedback.last_feedback_host_us = 3100000;
+                (void)controller.on_feedback(feedback, sample.demand, 3100);
+            }
+            ++sample.source_revision;
+            ASSERT_FALSE(observe(3150, 11, 228, false).budget_cut);
+        }
+        const auto result = observe(4000, scenario == 1 ? 11 : 154,
+            scenario == 2 ? 174 : 274, scenario != 3);
+        if (scenario == 0) {
+            EXPECT_TRUE(result.budget_cut);
+            EXPECT_TRUE(result.backoff);
+            EXPECT_GT(result.budget_target_fps, 1U);
+            EXPECT_LT(result.budget_target_fps, 10U);
+            EXPECT_FALSE(controller.update(sample).budget_cut);
+        } else {
+            EXPECT_FALSE(result.budget_cut);
+            EXPECT_FALSE(result.backoff);
+        }
+    }
+}
+
+TEST_F(DrainingMediaProbe, GradualQueueGrowthSurvivesInterveningPacketCallbacks) {
+    seed();
+    sample.demand.target_fps = 10;
+    sample.cadence_probe_allowed = false;
+    auto& feedback = sample.transport;
+    feedback.application_limited = true;
+    feedback.acknowledged_bitrate_kbps = 963;
+    ASSERT_FALSE(observe(3000, 11, 228).budget_cut);
+    for (unsigned i = 1; i <= 10; ++i) {
+        ++feedback.feedback_sample_id;
+        feedback.matched_feedback_id = feedback.feedback_sample_id;
+        feedback.queue_delay_ms = 228 + 46 * i / 10;
+        const auto ack_ms = 3000 + 100 * i;
+        feedback.last_feedback_host_us = ack_ms * 1000;
+        EXPECT_FALSE(controller.on_feedback(feedback, sample.demand, ack_ms).backoff);
+    }
+    const auto result = observe(4000, 154, 274, false);
+    EXPECT_TRUE(result.budget_cut);
+    EXPECT_TRUE(result.backoff);
+    EXPECT_FALSE(controller.update(sample).budget_cut);
+}
+
 TEST(StreamAdaptationRegression, CongestionReappliesBudgetWhenFrameCostRises) {
     MediaCongestionController network;
     MediaCongestionSample sample;
@@ -1168,6 +1237,50 @@ TEST_F(DeliveryTrial, DeliveredNineFpsCanSettleAboveTheCapturePeriodButCannotKee
             EXPECT_TRUE(confirmed.trial_confirmed);
             EXPECT_EQ(confirmed.trial_delivered_frames, 45U);
         }
+    }
+}
+
+TEST_F(DeliveryTrial, SubframeQueueAllowsOneCounterBoundaryButStillNeedsRealDelivery) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    sample.probed_target_fps = 9;
+    sample.media_queue_ms = 44;
+    ASSERT_EQ(tick(1, 1).target_fps, 9U);
+    sample.current_target_fps = 9;
+    ++sample.rate_revision;
+    sample.media_queue_ms = 83;
+    ASSERT_TRUE(tick(10, 8).trial_active);
+    sample.media_queue_ms = 82;
+    for (unsigned i = 0; i < 3; ++i) {
+        ASSERT_TRUE(tick(9, 9).trial_active);
+    }
+    sample.media_queue_ms = 86;
+    ASSERT_TRUE(tick(9, 9).trial_active);
+    // A plateau inside the allowance must not require a new minimum.
+    const auto settled = tick(9, 9);
+    EXPECT_TRUE(settled.trial_confirmed);
+    EXPECT_EQ(settled.trial_delivered_frames, 45U);
+}
+
+TEST_F(DeliveryTrial, SubframeQueueCannotAccumulateJitterOrHideUnderDelivery) {
+    for (const auto presented : {4U, 6U}) {
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.probed_target_fps = 6;
+        sample.media_queue_ms = 36;
+        ASSERT_EQ(tick(1, 1).target_fps, 6U);
+        sample.current_target_fps = 6;
+        ++sample.rate_revision;
+        sample.media_queue_ms = 84;
+        ASSERT_TRUE(tick(6, 6).trial_active);
+        sample.media_queue_ms = 88;
+        auto result = tick(6, presented);
+        if (presented == 6) {
+            ASSERT_TRUE(result.trial_active);
+            sample.media_queue_ms = 93;
+            result = tick(6, 6);
+        }
+        EXPECT_EQ(result.trial_rollback, FrameRateTrialRollback::kQueueGrowth);
     }
 }
 

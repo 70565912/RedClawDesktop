@@ -506,6 +506,8 @@ try {
                     'in_flight_bytes','transport_loss_per_mille','feedback_age_ms','feedback_round_trip_us',
                     'feedback_id','sent_revision','feedback_revision','send_us','recv_us','ack_host_us','log_host_us',
                     'anchor_send_us','anchor_recv_us','queue_ms','raw_queue_ms','feedback_bound_ms','handoff_to_feedback_us',
+                    'probe_phase','probe_packets_sent','probe_end_sequence','probe_feedback_generation',
+                    'probe_ack_bytes','probe_delivery_kbps','probe_rate_valid','latest_ack_sequence',
                     'budget_probed','probe_generation','cadence_probe_kbps','buffered');
                     rollback = $_ -match '\btrial_rollback=(?!none\b)\w+'
                     rollback_reason = $reason.Groups[1].Value

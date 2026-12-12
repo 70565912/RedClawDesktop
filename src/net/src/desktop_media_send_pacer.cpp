@@ -320,15 +320,19 @@ struct DesktopMediaSendPacer::Impl {
         EncodedVideoFragmentPlan plan;
         std::string error;
         std::size_t packet_bytes = 16 * 1024;
+        std::uint64_t planned_cadence_generation = 0;
         {
             std::lock_guard lock(mutex);
             if (recovery_probe.phase == MediaRecoveryProbePhase::kProbing
                 && recovery_probe.cadence_probe_kbps != 0 && telemetry.probe_end_sequence == 0
-                && frame.payload.size() <= recovery_probe.wire_budget_bytes) {
-                // A one-packet desktop delta has no measurable arrival span.
-                // Split just the probe frame; preserve the existing wire format.
-                packet_bytes = std::clamp<std::size_t>(
-                    (frame.payload.size() + 3) / 4 + kFragmentHeaderBytes, kFragmentHeaderBytes + 1, packet_bytes);
+                && frame.payload.size() >= 2 && recovery_probe.wire_budget_bytes / 2 > kFragmentHeaderBytes) {
+                // The first arrival only starts the clock. Reserve room for a
+                // second fragment even when this frame exceeds the estimate.
+                planned_cadence_generation = recovery_probe.generation;
+                packet_bytes = std::min(packet_bytes, recovery_probe.wire_budget_bytes / 2);
+                if (frame.payload.size() <= recovery_probe.wire_budget_bytes) {
+                    packet_bytes = std::min(packet_bytes, (frame.payload.size() + 3) / 4 + kFragmentHeaderBytes);
+                }
             }
         }
         if (!build_encoded_video_fragment_plan(view, packet_bytes, &plan, &error)) {
@@ -548,6 +552,9 @@ struct DesktopMediaSendPacer::Impl {
                     ? 4U * 16U * 1024U : recovery_probe.wire_budget_bytes;
                 const bool probe_packet = recovery_probe.phase == MediaRecoveryProbePhase::kProbing
                     && telemetry.probe_end_sequence == 0
+                    // A late cadence request must wait for a measurable frame.
+                    && (recovery_probe.cadence_probe_kbps == 0
+                        || recovery_probe.generation == planned_cadence_generation)
                     && telemetry.probe_wire_bytes + wire_bytes <= probe_limit;
                 probe_generation = probe_packet ? recovery_probe.generation : 0;
                 cadence_probe_kbps = probe_packet ? recovery_probe.cadence_probe_kbps : 0;
@@ -771,9 +778,12 @@ struct DesktopMediaSendPacer::Impl {
                 std::lock_guard lock(mutex);
                 telemetry.active_bytes = frame.payload.size() > payload_offset + plan.max_fragment_payload_bytes
                     ? frame.payload.size() - payload_offset - plan.max_fragment_payload_bytes : 0;
-                if (probe_generation != 0 && probe_generation == recovery_probe.generation
-                    && fragment_index + 1 == plan.fragment_count)
-                    telemetry.probe_end_sequence = transport_sequence;
+                if (probe_generation != 0 && probe_generation == recovery_probe.generation) {
+                    ++telemetry.probe_packets_sent;
+                    if (fragment_index + 1 == plan.fragment_count) {
+                        telemetry.probe_end_sequence = transport_sequence;
+                    }
+                }
             }
             const auto callback_begin_us = tracing ? steady_now_us() : 0;
             if (packet_sent_callback) {
@@ -1017,6 +1027,9 @@ void DesktopMediaSendPacer::reset(bool reset_transport_sequence) {
     impl_->telemetry.next_admission_ms = 0;
     impl_->telemetry.rejected_wire_bytes = 0;
     impl_->telemetry.budget_retry_attempt = 0;
+    impl_->telemetry.probe_wire_bytes = 0;
+    impl_->telemetry.probe_packets_sent = 0;
+    impl_->telemetry.probe_end_sequence = 0;
     impl_->recovery_probe = {};
     lock.unlock();
     impl_->notify_capacity();
@@ -1057,6 +1070,7 @@ void DesktopMediaSendPacer::update_budget(
         if (recovery_probe != nullptr && recovery_probe->generation >= impl_->recovery_probe.generation) {
             if (recovery_probe->generation != impl_->recovery_probe.generation) {
                 impl_->telemetry.probe_wire_bytes = 0;
+                impl_->telemetry.probe_packets_sent = 0;
                 impl_->telemetry.probe_end_sequence = 0;
             }
             admission_changed |= recovery_probe->phase != impl_->recovery_probe.phase;

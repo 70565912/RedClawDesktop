@@ -238,6 +238,69 @@ TEST(AdaptivePacing, ProbeBoundaryDoesNotPauseOrdinaryMedia) {
     EXPECT_EQ(telemetry.deadline_drops, 0U);
 }
 
+TEST(AdaptivePacing, LateCadenceRequestWaitsForAFullTrainWithinTheByteLimit) {
+    using namespace std::chrono_literals;
+    MediaCongestionDecision policy;
+    policy.decision_revision = 1;
+    policy.pacing_bitrate_kbps = 3200;
+    policy.in_flight_limit_bytes = 65536;
+    std::vector<SentMediaTransportPacket> sent;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::uint64_t completed = 0;
+    DesktopMediaSendPacer pacer;
+    ASSERT_TRUE(pacer.start(
+        [](std::span<const std::uint8_t>) { return MediaPacerSendResult{.accepted = true}; },
+        [&] {
+            if (policy.decision_revision == 1) {
+                // The first frame has already been packetized as a single packet.
+                ++policy.decision_revision;
+                policy.recovery_probe.generation = 7;
+                policy.recovery_probe.phase = MediaRecoveryProbePhase::kProbing;
+                policy.recovery_probe.wire_budget_bytes = 16384;
+                policy.recovery_probe.baseline_rate_kbps = 3200;
+                policy.recovery_probe.cadence_probe_kbps = 1600;
+                pacer.update_policy(policy, 10, 0);
+            }
+            return MediaPacerTransportState{.open = true};
+        },
+        [&](const SentMediaTransportPacket& packet) { sent.push_back(packet); },
+        [&](const MediaPacerFrameEvent& event) {
+            if (event.type == MediaPacerFrameEventType::kSent) {
+                std::lock_guard lock(mutex);
+                completed = event.frame_id;
+                ready.notify_one();
+            }
+        }));
+    pacer.update_policy(policy, 10, 0);
+    for (unsigned id = 1; id <= 2; ++id) {
+        PacedEncodedVideoFrame frame;
+        frame.frame_id = id;
+        frame.rate_revision = frame.codec = 1;
+        frame.width = 640;
+        frame.height = 360;
+        frame.target_fps = 5;
+        frame.target_bitrate_kbps = 3200;
+        frame.keyframe = id == 1;
+        frame.payload.resize(id == 1 ? 8000 : 18000);
+        ASSERT_TRUE(pacer.submit(std::move(frame)));
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 2s, [&] { return completed == id; }));
+        if (id == 1) {
+            EXPECT_EQ(pacer.telemetry().probe_end_sequence, 0U);
+            EXPECT_EQ(pacer.telemetry().probe_packets_sent, 0U);
+        }
+    }
+    EXPECT_EQ(pacer.telemetry().probe_packets_sent, 2U);
+    pacer.stop();
+    ASSERT_GE(sent.size(), 3U);
+    EXPECT_EQ(sent[0].probe_generation, 0U);
+    EXPECT_EQ(sent[1].probe_generation, 7U);
+    EXPECT_EQ(sent[2].probe_generation, 7U);
+    EXPECT_LE(sent[1].wire_bytes + sent[2].wire_bytes, 16384U);
+    EXPECT_EQ(sent.back().probe_generation, 0U);
+}
+
 TEST(AdaptivePacing, SmallCadenceProbeReassemblesOneRealFrameWithABoundedTrain) {
     using namespace std::chrono_literals;
     EncodedVideoFrameReassembler reassembler;
@@ -318,6 +381,7 @@ TEST(AdaptivePacing, SmallCadenceProbeReassemblesOneRealFrameWithABoundedTrain) 
     EXPECT_EQ(estimate.probe_generation, policy.recovery_probe.generation);
     EXPECT_LE(estimate.probe_delivery_bitrate_kbps, policy.recovery_probe.cadence_probe_kbps * 2);
     EXPECT_EQ(telemetry.probe_end_sequence, sent.back().transport_sequence);
+    EXPECT_EQ(telemetry.probe_packets_sent, 4U);
     EXPECT_LE(telemetry.probe_wire_bytes, policy.recovery_probe.wire_budget_bytes);
 }
 

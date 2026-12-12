@@ -99,12 +99,11 @@ MediaCongestionDecision MediaCongestionController::update(const MediaCongestionS
         && (!latest_.native_send_queue_blocked
             || (sample.transport.feedback_fresh && sample.transport.feedback_sample_id > periodic_ack_id_)
             || (sample.rtt_fresh && sample.rtt_sample_id > periodic_rtt_id_));
-    if (sample.transport.feedback_fresh)
-        periodic_ack_id_ = std::max(periodic_ack_id_, sample.transport.feedback_sample_id);
     if (sample.rtt_fresh) periodic_rtt_id_ = std::max(periodic_rtt_id_, sample.rtt_sample_id);
     update_rtt_recovery_locked(sample);
-    if (sample.source_revision != latest_.source_revision || sample.width != latest_.width
-        || sample.height != latest_.height || sample.codec != latest_.codec) {
+    const bool source_changed = sample.source_revision != latest_.source_revision || sample.width != latest_.width
+        || sample.height != latest_.height || sample.codec != latest_.codec;
+    if (source_changed) {
         frame_wire_bytes_ = media_budget_kbps_ = 0;
         budget_probe_ack_ms_ = last_presentation_ms_ = 0;
         budget_cut_pending_ = false;
@@ -119,9 +118,9 @@ MediaCongestionDecision MediaCongestionController::update(const MediaCongestionS
     if (!sample.cadence_probe_allowed || sample.rate_revision != latest_.rate_revision) {
         last_presentation_ms_ = 0;
     }
-    if (sample.rate_revision != latest_.rate_revision || sample.source_revision != latest_.source_revision
-        || sample.width != latest_.width || sample.height != latest_.height || sample.codec != latest_.codec) {
+    if (sample.rate_revision != latest_.rate_revision || source_changed) {
         media_queue_drain_ = {};
+        periodic_queue_ack_ms_ = 0;
     }
     if (sample.cadence_probe_allowed && sample.presentation_advanced) {
         last_presentation_ms_ = sample.now_steady_ms;
@@ -130,8 +129,14 @@ MediaCongestionDecision MediaCongestionController::update(const MediaCongestionS
         frame_wire_bytes_ = frame_wire_bytes_ == 0 ? sample.mean_frame_wire_bytes
             : static_cast<std::uint32_t>((3ULL * frame_wire_bytes_ + sample.mean_frame_wire_bytes + 3) / 4);
     }
+    // The last callback may have belonged to the old source even when
+    // the rate revision was unchanged. Consume its ID without seeding a slope.
+    const bool sparse_growth = !source_changed && growing_sparse_queue_locked(sample);
+    if (sample.transport.feedback_fresh) {
+        periodic_ack_id_ = std::max(periodic_ack_id_, sample.transport.feedback_sample_id);
+    }
     latest_ = sample;
-    return update_locked(latest_, queue_vote, true);
+    return update_locked(latest_, queue_vote, true, sparse_growth);
 }
 
 MediaCongestionDecision MediaCongestionController::on_feedback(
@@ -146,7 +151,7 @@ MediaCongestionDecision MediaCongestionController::on_feedback(
     const auto receiver_period = latest_.demand.receiver_frame_period_us;
     latest_.demand = demand;
     latest_.demand.receiver_frame_period_us = receiver_period;
-    return update_locked(latest_, false, false);
+    return update_locked(latest_, false, false, false);
 }
 
 void MediaCongestionController::update_rtt_recovery_locked(
@@ -264,6 +269,32 @@ void MediaCongestionController::observe_media_queue_locked(const MediaCongestion
     drain.last_queue_ms = queue_ms;
 }
 
+bool MediaCongestionController::growing_sparse_queue_locked(const MediaCongestionSample& sample) {
+    // A single-packet frame has no intra-frame delivery rate. Compare the
+    // bounded queue at successive adaptation ticks, since individual ACK
+    // callbacks can each see only a few milliseconds of a sustained rise.
+    const auto& t = sample.transport;
+    const auto ack_ms = t.last_feedback_host_us / 1000;
+    if (!sample.media_channel_open || protecting_control_path_ || sample.demand.resource_limited
+        || sample.demand.target_fps <= kLowFps || frame_wire_bytes_ == 0
+        || !t.feedback_fresh || t.rate_revision != sample.rate_revision || t.loss_per_mille != 0
+        || t.matched_feedback_id != t.feedback_sample_id || t.matched_feedback_id <= periodic_ack_id_
+        || ack_ms == 0 || ack_ms > sample.now_steady_ms || sample.now_steady_ms - ack_ms > kDrainMaxFeedbackAgeMs) {
+        periodic_queue_ack_ms_ = 0;
+        return false;
+    }
+    const bool growth = t.application_limited && periodic_queue_ack_ms_ != 0
+        && ack_ms > periodic_queue_ack_ms_ && ack_ms - periodic_queue_ack_ms_ <= kDrainMaxFeedbackAgeMs
+        && periodic_queue_ms_ * 1000ULL > queue_allowance_us_
+        && t.queue_delay_ms > std::uint64_t{periodic_queue_ms_} + kDrainQueueJitterMs;
+    periodic_queue_ack_ms_ = ack_ms;
+    periodic_queue_ms_ = t.queue_delay_ms;
+    return growth && sample.rtt_fresh && sample.rtt_queue_delay_ms >= kRttRecoveryPressureMs
+        && sample.rtt_ack_steady_ms == last_recovery_rtt_ack_ms_ && sample.rtt_sample_id == last_recovery_rtt_sample_id_
+        && last_recovery_rtt_ack_ms_ != 0 && sample.now_steady_ms >= last_recovery_rtt_ack_ms_
+        && sample.now_steady_ms - last_recovery_rtt_ack_ms_ <= kRttRecoveryFreshMs;
+}
+
 bool MediaCongestionController::protected_probe_ready_locked(const MediaCongestionSample& sample) {
     // At 1 FPS the whole packet's serialization delay can exceed the old
     // 30 FPS allowance indefinitely. Require two separate, non-growing
@@ -290,7 +321,8 @@ bool MediaCongestionController::protected_probe_ready_locked(const MediaCongesti
 MediaCongestionDecision MediaCongestionController::update_locked(
     const MediaCongestionSample& sample,
     bool native_queue_vote,
-    bool periodic) {
+    bool periodic,
+    bool sparse_growth) {
     auto& d = decision_;
     ++d.decision_revision;
     d.probe = d.backoff = d.reduce_fps = d.isolated_loss = false;
@@ -414,8 +446,6 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         ? std::min<std::uint32_t>(2, rtt_pressure_rounds_ + 1) : 0;
     const bool delivery_pressure = usable_rate
         && t.delivery_bitrate_kbps + variation < confirmed_rate_kbps_;
-    const bool confirmed_media_pressure = media_queue_pressure_rounds_ >= 2
-        && delivery_pressure;
     d.isolated_loss = new_feedback && t.loss_per_mille != 0 && !pressure;
 
     observe_media_queue_locked(sample);
@@ -423,6 +453,8 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     const bool matched_queue_recent = drain.feedback_id != 0 && t.feedback_fresh
         && sample.now_steady_ms >= drain.last_ms
         && sample.now_steady_ms - drain.last_ms <= kDrainMaxFeedbackAgeMs;
+    const bool confirmed_media_pressure = (media_queue_pressure_rounds_ >= 2 && delivery_pressure)
+        || sparse_growth;
     const bool drain_safe = matched_queue_recent && sample.rtt_fresh
         && d.rtt_recovery.state == RttRecoveryState::kClear
         && sample.now_steady_ms >= last_recovery_rtt_ack_ms_
@@ -546,7 +578,8 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     const bool media_pressure_vote = confirmed_media_pressure
         && !draining_probe_eligible && !draining_probe_safe;
     const bool new_network_evidence
-        = (new_feedback && (media_pressure_vote || sustained_loss))
+        = ((new_feedback || sparse_growth) && media_pressure_vote)
+        || (new_feedback && sustained_loss)
         || (new_rtt && rtt_pressure_rounds_ >= 2);
     const bool new_pressure_evidence = sample.local_backpressure || native_queue_vote || new_network_evidence;
     if (!pressure) {
@@ -832,6 +865,7 @@ void MediaCongestionController::reset() {
     draining_probe_used_ = draining_probe_ = false;
     draining_probe_queue_floor_ms_ = 0;
     periodic_ack_id_ = periodic_rtt_id_ = 0;
+    periodic_queue_ack_ms_ = periodic_queue_ms_ = 0;
     recovery_probe_ = {};
     recovery_probe_started_ms_ = last_backoff_sample_ms_ = last_network_drain_ms_ = 0;
     recovery_probe_original_rate_ = 0;

@@ -258,6 +258,7 @@ private:
         bool budget_trial = false;
         std::uint32_t initial_queue_ms = 0;
         std::uint32_t elevated_queue_ms = 0;
+        std::uint32_t elevated_queue_min_ms = 0;
         std::uint64_t source_revision = 0;
         std::uint64_t baseline_millifps = 0;
         std::uint64_t elapsed_ms = 0;
@@ -615,11 +616,13 @@ public:
 private:
     void update_rtt_recovery_locked(const MediaCongestionSample& sample);
     void observe_media_queue_locked(const MediaCongestionSample& sample);
+    bool growing_sparse_queue_locked(const MediaCongestionSample& sample);
     bool protected_probe_ready_locked(const MediaCongestionSample& sample);
     MediaCongestionDecision update_locked(
         const MediaCongestionSample& sample,
         bool native_queue_vote,
-        bool periodic);
+        bool periodic,
+        bool sparse_growth);
     std::mutex mutex_;
     MediaCongestionSample latest_;
     MediaCongestionDecision decision_;
@@ -636,6 +639,8 @@ private:
     std::uint64_t probe_count_ = 0;
     std::uint64_t backoff_count_ = 0;
     std::uint64_t periodic_ack_id_ = 0, periodic_rtt_id_ = 0;
+    std::uint64_t periodic_queue_ack_ms_ = 0;
+    std::uint32_t periodic_queue_ms_ = 0;
     std::uint64_t last_transport_feedback_sample_id_ = 0;
     std::uint64_t last_rtt_sample_id_ = 0;
 
@@ -817,6 +822,8 @@ struct MediaPacerTelemetry {
     std::uint64_t next_admission_ms = 0;
     std::uint64_t rejected_wire_bytes = 0;
     std::uint64_t probe_wire_bytes = 0;
+    // Accepted sends in this probe generation, independent of receiver ACKs.
+    std::uint32_t probe_packets_sent = 0;
     std::uint64_t budget_retry_attempt = 0;
     std::size_t pending_bytes = 0;
     std::size_t active_bytes = 0;

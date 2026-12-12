@@ -10009,6 +10009,14 @@ int run_runtime_mode(
                               << " budget_fps=" << congestion_decision.budget_target_fps
                               << " budget_cut=" << congestion_decision.budget_cut
                               << " probe_generation=" << congestion_decision.recovery_probe.generation
+                              << " probe_phase=" << static_cast<int>(congestion_decision.recovery_probe.phase)
+                              << " probe_packets_sent=" << pacer_telemetry.probe_packets_sent
+                              << " probe_end_sequence=" << pacer_telemetry.probe_end_sequence
+                              << " probe_feedback_generation=" << transport_estimate.probe_generation
+                              << " probe_ack_bytes=" << transport_estimate.probe_acknowledged_bytes
+                              << " probe_delivery_kbps=" << transport_estimate.probe_delivery_bitrate_kbps
+                              << " probe_rate_valid=" << transport_estimate.probe_rate_valid
+                              << " latest_ack_sequence=" << transport_estimate.latest_acknowledged_sequence
                               << " budget_probed=" << congestion_decision.budget_probed
                               << " clear_probe_budget=" << congestion_decision.clear_probe_budget
                               << " cadence_probe_kbps=" << congestion_decision.recovery_probe.cadence_probe_kbps
