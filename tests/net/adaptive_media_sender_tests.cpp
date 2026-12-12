@@ -882,6 +882,74 @@ TEST(AdaptiveController, NetworkCongestionStillDrainsBelowFloorAndFloorRestoresA
     EXPECT_EQ(d.cap_reason, "demand_floor_restored");
 }
 
+TEST(AdaptivePacing, ProtectedFrameSharesThePathWithoutSpendingAProbe) {
+    using namespace std::chrono_literals;
+    MediaCongestionController controller;
+    auto sample = hevc_application_limited_sample(3000);
+    sample.media_channel_open = true;
+    sample.demand.target_fps = 8;
+    sample.transport.feedback_sample_id = 10;
+    sample.transport.feedback_fresh = false;
+    sample.transport.feedback_age_ms = 800;
+    sample.transport.expired_in_flight_packets = 1;
+    const auto protection = controller.update(sample);
+    ASSERT_EQ(protection.pacing_bitrate_kbps, 128U);
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<SentMediaTransportPacket> sent;
+    std::uint64_t completed = 0;
+    DesktopMediaSendPacer pacer;
+    ASSERT_TRUE(pacer.start(
+        [](std::span<const std::uint8_t>) { return MediaPacerSendResult{.accepted = true}; },
+        [] { return MediaPacerTransportState{.open = true}; },
+        [&](const SentMediaTransportPacket& packet) { sent.push_back(packet); },
+        [&](const MediaPacerFrameEvent& event) {
+            if (event.type == MediaPacerFrameEventType::kSent) {
+                std::lock_guard lock(mutex);
+                completed = event.frame_id;
+                ready.notify_one();
+            }
+        }));
+    pacer.update_policy(protection, 10, 0);
+    for (unsigned id = 1; id <= 2; ++id) {
+        PacedEncodedVideoFrame frame;
+        frame.frame_id = id;
+        frame.rate_revision = frame.codec = 1;
+        frame.width = 640;
+        frame.height = 360;
+        frame.target_fps = id == 1 ? 30 : 1;
+        frame.target_bitrate_kbps = 1455;
+        frame.keyframe = id == 1;
+        frame.payload.resize(id == 1 ? 1024 : 8800);
+        ASSERT_TRUE(pacer.submit(std::move(frame)));
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 2s, [&] { return completed == id; }));
+    }
+    EXPECT_EQ(pacer.telemetry().probe_packets_sent, 0U);
+    pacer.stop();
+    ASSERT_EQ(sent.size(), 5U);
+    EXPECT_EQ(sent[0].frame_id, 1U);
+    EXPECT_EQ(sent[1].frame_id, 2U);
+    for (std::size_t i = 2; i < sent.size(); ++i) {
+        EXPECT_EQ(sent[i].probe_generation, 0U);
+        const auto minimum_us = sent[i - 1].wire_bytes * 8000ULL / protection.protected_burst_kbps;
+        EXPECT_GE(sent[i].send_begin_us - sent[i - 1].send_begin_us, minimum_us);
+    }
+    MediaTransportEstimator estimator;
+    MediaTransportFeedbackBatch feedback{11, 1, {}};
+    for (const auto& packet : sent) {
+        ASSERT_TRUE(estimator.record_sent(packet));
+        feedback.arrivals.push_back({packet.transport_sequence, packet.steady_send_us + 30000});
+    }
+    const auto ack_us = sent.back().steady_send_us + 65000;
+    ASSERT_TRUE(estimator.apply_feedback(feedback, ack_us, 1));
+    const auto estimate = estimator.snapshot(ack_us, 65);
+    EXPECT_LT(estimate.matched_packet_kbps, kAdaptiveStreamBitrateFloorKbps);
+    EXPECT_TRUE(estimate.delivery_rate_valid);
+    EXPECT_FALSE(estimate.application_limited);
+    EXPECT_FALSE(estimate.probe_rate_valid);
+}
+
 TEST(AdaptiveController, SevereQueueAndAckStallReserveMediaHeadroomForControl) {
     MediaCongestionController controller;
     auto sample = hevc_application_limited_sample(3000);

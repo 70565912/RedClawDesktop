@@ -321,6 +321,7 @@ struct DesktopMediaSendPacer::Impl {
         std::string error;
         std::size_t packet_bytes = 16 * 1024;
         std::uint64_t planned_cadence_generation = 0;
+        std::uint32_t protected_burst_kbps = 0;
         {
             std::lock_guard lock(mutex);
             if (recovery_probe.phase == MediaRecoveryProbePhase::kProbing
@@ -333,6 +334,13 @@ struct DesktopMediaSendPacer::Impl {
                 if (frame.payload.size() <= recovery_probe.wire_budget_bytes) {
                     packet_bytes = std::min(packet_bytes, (frame.payload.size() + 3) / 4 + kFragmentHeaderBytes);
                 }
+            } else if (policy.protected_burst_kbps != 0 && frame.target_fps == 1
+                && !frame.recovery_frame && !frame.optional_quality_refresh && !frame.quality_still_refresh
+                && frame.payload.size() >= 4 * 1024 && frame.payload.size() <= packet_bytes - 4 * kFragmentHeaderBytes) {
+                // A whole low-cadence frame can otherwise block the next ping.
+                // Bound the extra headers to three and keep one flight sufficient.
+                packet_bytes = (frame.payload.size() + 3) / 4 + kFragmentHeaderBytes;
+                protected_burst_kbps = policy.protected_burst_kbps;
             }
         }
         if (!build_encoded_video_fragment_plan(view, packet_bytes, &plan, &error)) {
@@ -431,7 +439,7 @@ struct DesktopMediaSendPacer::Impl {
         packet.reserve(16 * 1024);
         std::uint16_t sent_fragments = 0;
         std::uint64_t paced_probe_generation = 0;
-        std::uint64_t next_probe_packet_us = 0;
+        std::uint64_t next_spaced_packet_us = 0;
         std::string deadline_reason = "pacer_token_deadline";
         for (std::uint16_t fragment_index = 0;
              fragment_index < plan.fragment_count;
@@ -442,7 +450,7 @@ struct DesktopMediaSendPacer::Impl {
                 frame.payload.size() - payload_offset,
                 plan.max_fragment_payload_bytes);
             std::uint64_t transport_sequence = 0;
-            std::uint32_t cadence_probe_kbps = 0;
+            std::uint32_t spacing_kbps = 0;
             std::optional<std::uint64_t> refreshed_writable_revision;
             std::uint64_t next_expiry_refresh_us = 0;
             while (true) {
@@ -557,7 +565,7 @@ struct DesktopMediaSendPacer::Impl {
                         || recovery_probe.generation == planned_cadence_generation)
                     && telemetry.probe_wire_bytes + wire_bytes <= probe_limit;
                 probe_generation = probe_packet ? recovery_probe.generation : 0;
-                cadence_probe_kbps = probe_packet ? recovery_probe.cadence_probe_kbps : 0;
+                spacing_kbps = probe_packet ? recovery_probe.cadence_probe_kbps : protected_burst_kbps;
                 const auto effective_rate_kbps = probe_packet
                     ? (recovery_probe.cadence_probe_kbps != 0
                         ? recovery_probe.cadence_probe_kbps : telemetry.pacing_bitrate_kbps)
@@ -566,12 +574,12 @@ struct DesktopMediaSendPacer::Impl {
                         ? recovery_probe.baseline_rate_kbps : telemetry.pacing_bitrate_kbps);
                 budget.update_rate(effective_rate_kbps, now_us);
                 const auto token_delay_us = budget.delay_until_available_us(wire_bytes, now_us);
-                // A full token bucket still permits bursts. Space cadence probe
-                // packets from the last transport handoff to measure the test rate.
-                const auto probe_delay_us = cadence_probe_kbps != 0
-                    && probe_generation == paced_probe_generation && next_probe_packet_us > now_us
-                    ? next_probe_packet_us - now_us : 0;
-                const auto delay_us = std::max(token_delay_us, probe_delay_us);
+                // A full token bucket still permits bursts. Packet spacing
+                // can only delay a handoff beyond the ordinary token check.
+                const auto spacing_delay_us = spacing_kbps != 0
+                    && probe_generation == paced_probe_generation && next_spaced_packet_us > now_us
+                    ? next_spaced_packet_us - now_us : 0;
+                const auto delay_us = std::max(token_delay_us, spacing_delay_us);
                 const bool in_flight_available = telemetry.in_flight_bytes + wire_bytes
                     <= telemetry.in_flight_limit_bytes;
                 const bool buffered_available = transport_state.open
@@ -714,10 +722,10 @@ struct DesktopMediaSendPacer::Impl {
                 }
             }
             const auto send_begin_us = steady_now_us();
-            if (cadence_probe_kbps != 0) {
+            if (spacing_kbps != 0) {
                 paced_probe_generation = probe_generation;
-                next_probe_packet_us = send_begin_us
-                    + (wire_bytes * 8000ULL + cadence_probe_kbps - 1) / cadence_probe_kbps;
+                next_spaced_packet_us = send_begin_us
+                    + (wire_bytes * 8000ULL + spacing_kbps - 1) / spacing_kbps;
             }
             if (tracing && trace.first_send_us == 0) trace.first_send_us = send_begin_us;
             if (send_callback) {

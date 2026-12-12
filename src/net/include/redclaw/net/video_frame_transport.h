@@ -567,6 +567,8 @@ struct MediaCongestionDecision {
     std::uint64_t decision_revision = 0;
     MediaNetworkPressure pressure = MediaNetworkPressure::kStable;
     std::uint32_t pacing_bitrate_kbps = 0;
+    // Limit a protected frame's packet burst without adding any byte credit.
+    std::uint32_t protected_burst_kbps = 0;
     bool probe = false;
     bool backoff = false;
     bool isolated_loss = false;

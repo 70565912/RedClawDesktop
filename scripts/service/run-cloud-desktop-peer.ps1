@@ -60,7 +60,17 @@ if ($Role -eq 'host' -and $Phase -eq 'RunScenes') {
 
 function Get-PeerStatus {
     try {
-        Get-Content -LiteralPath (Join-Path $runtimeLogs 'status.json') -Raw | ConvertFrom-Json
+        # QSaveFile replaces status.json while this peer is sampling it.
+        # Keep the old snapshot readable without blocking the next commit.
+        $path = Join-Path $runtimeLogs 'status.json'
+        $stream = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+            ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $reader = [IO.StreamReader]::new($stream)
+            try { $snapshot = $reader.ReadToEnd() }
+            finally { $reader.Dispose() }
+        } finally { $stream.Dispose() }
+        $snapshot | ConvertFrom-Json
     } catch {
         $null
     }
@@ -415,8 +425,17 @@ try {
             if ($traceJob -and $traceJob.State -in @('Completed','Failed','Stopped')) {
                 try {
                     $traceStage = $request
-                    $response = Receive-Job -Job $traceJob -ErrorAction Stop
-                    if (-not $response.ok) { throw 'Trace request failed.' }
+                    $response = Receive-Job -Job $traceJob -Wait -ErrorAction Stop
+                    if (-not $response.ok) {
+                        $receipt.trace_failure_code = if ($null -eq $response) { 'missing_response' }
+                            elseif ($response.error_code -eq 'diagnostic_barrier_failed') { 'diagnostic_barrier_failed' }
+                            else { 'request_rejected' }
+                        if ($response.status.diagnostic_writer) {
+                            $receipt.trace_writer_failures = [long]$response.status.diagnostic_writer.failures
+                            $receipt.trace_writer_dropped = [long]$response.status.diagnostic_writer.log_dropped
+                        }
+                        throw 'Trace request failed.'
+                    }
                     if ($receipt.trace_armed) {
                         $traceStage = 'read_export'
                         $receipt.presentation_trace = Get-ControllerPresentationTrace $response

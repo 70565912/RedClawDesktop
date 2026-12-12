@@ -300,6 +300,11 @@ bool MediaCongestionController::protected_probe_ready_locked(const MediaCongesti
     // 30 FPS allowance indefinitely. Require two separate, non-growing
     // observations before letting the bounded cadence probe measure capacity.
     const auto& t = sample.transport;
+    // On a spaced frame, the last small fragment pays the full ACK latency.
+    // A valid non-idle delivery span can also justify measuring capacity.
+    // Neither observation grants a rate increase.
+    const bool delivered_span = t.matched_packet_kbps != 0 && t.delivery_rate_valid && !t.application_limited
+        && std::uint64_t{t.delivery_bitrate_kbps} * 90 >= kAdaptiveStreamBitrateFloorKbps * 100ULL;
     if (sample.demand.target_fps != 1 || !sample.cadence_probe_allowed
         || !sample.presentation_advanced || sample.demand.resource_limited
         || sample.recovery_budget_blocked || sample.local_backpressure || sample.native_send_queue_blocked
@@ -307,7 +312,8 @@ bool MediaCongestionController::protected_probe_ready_locked(const MediaCongesti
         || sample.buffered_amount != 0 || t.in_flight_bytes > kPacketBytes
         || !t.feedback_fresh || t.feedback_age_ms > kDrainMaxFeedbackAgeMs || t.loss_per_mille != 0
         || t.matched_feedback_id == 0 || t.matched_feedback_id != t.feedback_sample_id
-        || t.rate_revision != sample.rate_revision || t.matched_packet_kbps < kAdaptiveStreamBitrateFloorKbps
+        || t.rate_revision != sample.rate_revision
+        || (t.matched_packet_kbps < kAdaptiveStreamBitrateFloorKbps && !delivered_span)
         || (std::uint64_t{t.queue_delay_ms} + t.bounded_queue_excess_ms) * 1000 > kInteractiveFrameUs) {
         media_queue_drain_ = {};
         return false;
@@ -325,6 +331,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     bool sparse_growth) {
     auto& d = decision_;
     ++d.decision_revision;
+    d.protected_burst_kbps = 0;
     d.probe = d.backoff = d.reduce_fps = d.isolated_loss = false;
     d.budget_cut = d.budget_probed = d.draining_probe_budget = false;
     d.clear_probe_budget = false;
@@ -406,6 +413,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         budget_probe_ack_ms_ = 0;
         budget_cut_pending_ = false;
         d.reason = d.cap_reason = "protect_control_path";
+        d.protected_burst_kbps = kAdaptiveStreamBitrateFloorKbps * kMediaPacingFloorHeadroomPercent / 100;
         d.pressure = MediaNetworkPressure::kSevere;
         d.reduce_fps = true;
         d.budget_cut = periodic && sample.demand.target_fps > 1;

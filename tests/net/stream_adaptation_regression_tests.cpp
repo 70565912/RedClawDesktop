@@ -87,6 +87,30 @@ TEST_F(DrainingMediaProbe, ProtectedSingleFramesCanReopenOnlyAMeasuredProbe) {
     EXPECT_LE(pending.budget_target_fps, measured.budget_target_fps);
 }
 
+TEST_F(DrainingMediaProbe, ProtectedPacketSpacingCanOnlyReopenAProbe) {
+    seed();
+    sample.demand.target_fps = 30;
+    ASSERT_EQ(observe(3000, 826, 591).cap_reason, "protect_control_path");
+    sample.demand.target_fps = 1;
+    ++sample.rate_revision;
+    sample.transport.matched_packet_kbps = 276; // 2280 bytes and a 65 ms ACK.
+    sample.transport.delivery_bitrate_kbps = 495;
+    sample.transport.delivery_rate_valid = true;
+    sample.transport.application_limited = true;
+    EXPECT_FALSE(observe(4000, 1, 84).probe);
+    EXPECT_FALSE(observe(5000, 1, 82).probe);
+    EXPECT_FALSE(observe(6000, 1, 81).probe);
+    sample.transport.application_limited = false;
+    sample.transport.delivery_bitrate_kbps = 260;
+    EXPECT_FALSE(observe(7000, 1, 80).probe);
+    sample.transport.delivery_bitrate_kbps = 495;
+    EXPECT_FALSE(observe(8000, 1, 78).probe);
+    const auto decision = observe(9000, 1, 75);
+    EXPECT_TRUE(decision.probe);
+    EXPECT_FALSE(decision.budget_probed);
+    EXPECT_EQ(decision.recovery_probe.baseline_rate_kbps, 128U);
+}
+
 TEST_F(DrainingMediaProbe, DelayedPathRetainsHeadroomForVariableFrameCosts) {
     seed();
     sample.demand.target_fps = 30;
