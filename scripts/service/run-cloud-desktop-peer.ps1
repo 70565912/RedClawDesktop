@@ -436,6 +436,7 @@ try {
         $receipt.runtime_events = @(Get-RuntimeLines | Where-Object {
             $_ -like "*Runtime stream adaptation stats role=$Role *" -or
             $_ -like "*Runtime media transport feedback stats role=$Role *" -or
+            $_ -like '*Runtime media transport timing role=host v=1 *' -or
             $_ -like "*Runtime desktop stream stats role=$Role *" -or
             $_ -like '*Runtime stream adaptation decision *' -or
             $_ -like '*Runtime ICE check stats *'
@@ -449,7 +450,10 @@ try {
                     'delivery_bitrate_kbps','acked_bitrate_kbps','pacer_deadline_drops','reassembly_failures',
                     'fps_before','fps_after','budget_fps','media_budget_kbps','rtt_queue_ms','rtt_fresh','rtt_new',
                     'check_timeout','socket_rx_peer','pacing_bitrate_kbps','pacing_kbps','rate_revision','source_revision','trial_confirmed',
-                    'trial_observed_ms','trial_sent_frames','trial_delivered_frames');
+                    'trial_observed_ms','trial_sent_frames','trial_delivered_frames','transport_feedback_sample_id',
+                    'in_flight_bytes','transport_loss_per_mille','feedback_age_ms','feedback_round_trip_us',
+                    'feedback_id','sent_revision','feedback_revision','send_us','recv_us','ack_host_us',
+                    'anchor_send_us','anchor_recv_us','queue_ms','raw_queue_ms','feedback_bound_ms');
                     control_protection = $_ -match '\bpacing_cap_reason=protect_control_path\b' }
             }
         })
