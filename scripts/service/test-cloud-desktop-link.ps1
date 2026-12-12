@@ -5,7 +5,8 @@ param(
     [Parameter(Mandatory)][int]$WorkerId,
     [Parameter(Mandatory)][string]$EvidencePath,
     [Parameter(Mandatory)][ValidateRange(1024,65535)][int]$LocalPort,
-    [switch]$InjectExternalLoss
+    [switch]$InjectExternalLoss,
+    [switch]$Varying
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,6 +48,10 @@ try {
         }
         $rates = @(630784,262144)
         $durationSeconds = @(22,46)
+        if ($Varying) {
+            $rates = @(1100000,840000,1000000)
+            $durationSeconds = @(22,22,22)
+        }
         New-NetQosPolicy @filters -ThrottleRateActionBitsPerSecond $rates[0] | Out-Null
         for ($index = 0; $index -lt $rates.Count; $index++) {
             $rate = $rates[$index]

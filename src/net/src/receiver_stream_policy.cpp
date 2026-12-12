@@ -27,6 +27,14 @@ constexpr std::uint64_t kMinimumTrialGainMillifps = 500;
 constexpr std::uint64_t kMinimumDeliveredPercent = 95;
 constexpr std::uint64_t kMaximumWindowFrameDelta = 100000;
 
+bool valid_delivery_slice(const ReceiverDecodeCapacitySample& sample) noexcept {
+    return sample.transmitted_frames.has_value()
+        && sample.window_ms > 0 && sample.window_ms <= 10000
+        && *sample.transmitted_frames <= kMaximumWindowFrameDelta
+        && sample.decoded_frames <= kMaximumWindowFrameDelta
+        && sample.presented_frames <= kMaximumWindowFrameDelta;
+}
+
 }  // namespace
 
 ReceiverAssemblyQuality evaluate_receiver_assembly_quality(
@@ -83,10 +91,7 @@ std::string_view frame_rate_trial_rollback_name(FrameRateTrialRollback reason) n
 
 void ReceiverDecodeCapacityController::DeliveryWindow::observe(
     const ReceiverDecodeCapacitySample& sample) noexcept {
-    if (!sample.transmitted_frames.has_value() || sample.window_ms == 0
-        || sample.window_ms > 10000 || *sample.transmitted_frames > kMaximumWindowFrameDelta
-        || sample.decoded_frames > kMaximumWindowFrameDelta
-        || sample.presented_frames > kMaximumWindowFrameDelta) {
+    if (!valid_delivery_slice(sample)) {
         return;
     }
     elapsed_ms += sample.window_ms;
@@ -106,12 +111,7 @@ bool ReceiverDecodeCapacityController::DeliveryWindow::tracks_sender() const noe
 
 void ReceiverDecodeCapacityController::SlidingDeliveryWindow::observe(
     const ReceiverDecodeCapacitySample& sample) noexcept {
-    if (!sample.transmitted_frames.has_value() || sample.window_ms == 0
-        || sample.window_ms > 10000 || *sample.transmitted_frames > kMaximumWindowFrameDelta
-        || sample.decoded_frames > kMaximumWindowFrameDelta
-        || sample.presented_frames > kMaximumWindowFrameDelta) {
-        return;
-    }
+    // The caller checks the slice before updating both trial windows.
     slices[head] = {
         sample.window_ms,
         *sample.transmitted_frames,
@@ -164,7 +164,8 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     trial_cooldown_ms_ -= std::min(trial_cooldown_ms_, sample.window_ms);
     if (trial_.baseline_fps != 0) {
         if (decision.target_fps == trial_.candidate_fps) {
-            trial_.elapsed_ms += std::min(sample.window_ms, kFrameRateTrialDeadlineMs);
+            trial_.elapsed_ms += std::min(sample.window_ms, kFrameRateTrialDeadlineMs + 1);
+            const bool within_deadline = trial_.elapsed_ms <= kFrameRateTrialDeadlineMs;
             const bool playback_interrupted = sample.playback_interrupted || !sample.source_active
                 || sample.source_revision != trial_.source_revision;
             const bool growing_queue = fresh_matched && sample.media_queue_ms > trial_.initial_queue_ms
@@ -176,19 +177,22 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 && fresh_matched && sample.network_stable
                 && !sample.hard_pressure && !sample.trial_blocked && !growing_queue;
             auto& delivery = trial_.delivery;
-            if ((rtt_clear || healthy_rtt_watch) && !playback_interrupted
-                && playback_eligible && sample.revision_consistent) {
-                if (trial_.observed_rate_revision != sample.rate_revision) {
-                    delivery = {};
-                    trial_.sliding = {};
-                    trial_.observed_rate_revision = sample.rate_revision;
-                }
+            const bool eligible_slice = (rtt_clear || healthy_rtt_watch) && !playback_interrupted
+                && playback_eligible && sample.revision_consistent && valid_delivery_slice(sample);
+            // Neither confirmation nor a lower landing may splice samples
+            // across a gap. The trial clock continues through the gap.
+            if (!eligible_slice || trial_.observed_rate_revision != sample.rate_revision) {
+                delivery = {};
+                trial_.sliding = {};
+                trial_.observed_rate_revision = sample.rate_revision;
+            }
+            if (within_deadline && eligible_slice) {
                 delivery.observe(sample);
                 trial_.sliding.observe(sample);
             }
-            const bool confirmation_eligible = rtt_clear && playback_eligible
-                && sample.revision_consistent && fresh_matched
+            const bool clear_feedback = eligible_slice && rtt_clear && fresh_matched
                 && (fresh_trial || sample.network_stable);
+            const bool confirmation_eligible = within_deadline && clear_feedback;
             auto required_millifps = trial_.baseline_millifps + kMinimumTrialGainMillifps;
             if (trial_.budget_trial) {
                 // A 24+ FPS budget trial requires 24.0 FPS actual delivered playback;
@@ -232,7 +236,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                        && trial_.elapsed_ms >= kFrameRateTrialDeadlineMs) {
                 if (sender_exercised_trial && !delivery_improved) {
                     decision.trial_rollback = FrameRateTrialRollback::kConfirmationTimeout;
-                } else if (trial_.budget_trial && confirmation_eligible && !sender_exercised_trial
+                } else if (trial_.budget_trial && clear_feedback && !sender_exercised_trial
                     && evidence.elapsed_ms >= kMinimumDecodeWindowMs
                     && evidence.sent != 0 && evidence.tracks_sender()) {
                     decision.trial_rollback = FrameRateTrialRollback::kSenderUnderfilled;

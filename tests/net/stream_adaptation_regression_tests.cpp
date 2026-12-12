@@ -937,6 +937,91 @@ TEST(StreamAdaptationRegression, BudgetTrialCarriesHealthyDeliveryAcrossMildRttW
     }
 }
 
+class DeliveryTrial : public testing::Test {
+protected:
+    void SetUp() override {
+        sample.current_target_fps = 17;
+        sample.maximum_target_fps = 30;
+        sample.probed_target_fps = 25;
+        sample.wire_bytes_per_frame = 2333;
+        sample.window_ms = 1000;
+        sample.source_revision = 1;
+        sample.rate_revision = 1;
+        sample.revision_consistent = true;
+        sample.source_active = true;
+        sample.network_stable = true;
+        sample.presentation_feedback_available = true;
+        sample.displayable_caught_up = true;
+        ASSERT_EQ(tick(17, 17).target_fps, 25U);
+        sample.current_target_fps = 25;
+        ++sample.rate_revision;
+        sample.probed_target_fps = 0;
+    }
+
+    ReceiverDecodeCapacityDecision tick(unsigned sent, unsigned presented) {
+        ++sample.matched_feedback_id;
+        sample.transmitted_frames = sent;
+        sample.reassembled_frames = sent;
+        sample.decoded_frames = sent;
+        sample.presented_frames = presented;
+        return receiver.update(sample);
+    }
+
+    ReceiverDecodeCapacityController receiver;
+    ReceiverDecodeCapacitySample sample;
+};
+
+TEST_F(DeliveryTrial, UnhealthyWatchBreaksTheContiguousDeliveryWindow) {
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(tick(25, 25).trial_active);
+    }
+    sample.rtt_recovery_state = RttRecoveryState::kWatching;
+    sample.network_stable = false;
+    ASSERT_TRUE(tick(25, 9).trial_active);
+    sample.network_stable = true;
+    ASSERT_TRUE(tick(25, 25).trial_active);
+    sample.rtt_recovery_state = RttRecoveryState::kClear;
+    // At second six the last five seconds contain only 109 presentations.
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(tick(25, 25).trial_active);
+    }
+    const auto result = tick(25, 25);
+    EXPECT_TRUE(result.trial_confirmed);
+    EXPECT_EQ(result.trial_observed_ms, 5000U);
+    EXPECT_EQ(result.trial_delivered_frames, 125U);
+}
+
+TEST_F(DeliveryTrial, MissingSenderCountsBreakTheWindow) {
+    for (int i = 0; i < 4; ++i) {
+        ASSERT_TRUE(tick(25, 25).trial_active);
+    }
+    sample.transmitted_frames.reset();
+    ++sample.matched_feedback_id;
+    ASSERT_TRUE(receiver.update(sample).trial_active);
+    ASSERT_TRUE(tick(25, 25).trial_active);
+}
+
+TEST_F(DeliveryTrial, LateDeliveryCannotConfirmOrLandAfterDeadline) {
+    sample.window_ms = 1500;
+    ASSERT_TRUE(tick(37, 15).trial_active);
+    sample.window_ms = 1000;
+    for (int i = 2; i <= 14; ++i) {
+        ASSERT_TRUE(tick(25, i <= 10 ? 15 : 25).trial_active);
+    }
+    const auto late = tick(25, 25);
+    EXPECT_FALSE(late.trial_confirmed);
+    EXPECT_FALSE(late.trial_landed);
+    EXPECT_EQ(late.target_fps, 17U);
+    EXPECT_NE(late.trial_rollback, FrameRateTrialRollback::kNone);
+}
+
+TEST_F(DeliveryTrial, DeliveryAtExactDeadlineStillCounts) {
+    for (int i = 1; i <= 14; ++i) {
+        ASSERT_TRUE(tick(25, i <= 10 ? 15 : 25).trial_active);
+    }
+    EXPECT_TRUE(tick(25, 25).trial_confirmed);
+}
+
 TEST(StreamAdaptationRegression, DisconnectedSendQueueDrainsWithoutTenFrameRateCuts) {
     MediaCongestionController controller;
     MediaCongestionSample sample;

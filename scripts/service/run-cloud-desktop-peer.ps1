@@ -4,22 +4,27 @@ param(
     [ValidateSet('host', 'controller')]
     [string]$Role,
     [Parameter(Mandatory)]
-    [ValidateSet('Prepare', 'RunLoss', 'RunScenes', 'RunNetwork')]
-    [string]$Phase,
-    [switch]$InjectExternalLoss
+    [ValidateSet('cap','varying','network','loss','scenes')]
+    [string]$ProfileName,
+    [switch]$Prepare
 )
 
 $ErrorActionPreference = 'Stop'
 $peerRole = if ($Role -eq 'host') { 'controller' } else { 'host' }
-$root = Join-Path $env:RUNNER_TEMP 'redclaw-cloud-peer'
+$Phase = switch ($ProfileName) {
+    'loss' { 'RunLoss' }
+    'scenes' { 'RunScenes' }
+    default { 'RunNetwork' }
+}
+$root = Join-Path $env:RUNNER_TEMP "redclaw-cloud-peer/$ProfileName"
 $privatePath = Join-Path $root 'handshake-private.dpapi'
 $keyPath = Join-Path $root 'handshake-public.bin'
 $runtimeLogs = Join-Path $root 'runtime'
-$evidence = Join-Path $env:RUNNER_TEMP 'redclaw-peer-evidence'
-$context = "$($env:GITHUB_REPOSITORY)/$($env:GITHUB_RUN_ID)/$($env:GITHUB_RUN_ATTEMPT)"
+$evidence = Join-Path $env:RUNNER_TEMP "redclaw-peer-evidence/$ProfileName"
+$context = "$($env:GITHUB_REPOSITORY)/$($env:GITHUB_RUN_ID)/$($env:GITHUB_RUN_ATTEMPT)/$ProfileName"
 New-Item -ItemType Directory -Force -Path $root, $evidence | Out-Null
 
-if ($Phase -eq 'Prepare') {
+if ($Prepare) {
     Add-Type -AssemblyName System.Security
     $parameters = [Security.Cryptography.CngKeyCreationParameters]::new()
     $parameters.ExportPolicy = [Security.Cryptography.CngExportPolicies]::AllowPlaintextExport
@@ -204,6 +209,9 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Security
 $receipt = [ordered]@{
     commit = $env:GITHUB_SHA
+    profile = $ProfileName
+    run_id = $env:GITHUB_RUN_ID
+    attempt = $env:GITHUB_RUN_ATTEMPT
     role = $Role
     topology = 'independent_github_windows_runners'
     runner_public_key_sha256 = (Get-FileHash -LiteralPath $keyPath).Hash
@@ -240,7 +248,12 @@ try {
             [Security.Cryptography.DataProtectionScope]::CurrentUser)
         $localKey = [Security.Cryptography.CngKey]::Import(
             $rawPrivate, [Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
-        $peerPublic = [IO.File]::ReadAllBytes((Join-Path $peerDirectory 'handshake-public.bin'))
+        $peerPublicPath = Join-Path $peerDirectory "$ProfileName/handshake-public.bin"
+        if (-not (Test-Path -LiteralPath $peerPublicPath)) {
+            # Single-file artifacts may omit the root directory.
+            $peerPublicPath = Join-Path $peerDirectory 'handshake-public.bin'
+        }
+        $peerPublic = [IO.File]::ReadAllBytes($peerPublicPath)
         $peerKey = [Security.Cryptography.CngKey]::Import(
             $peerPublic, [Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
         if ($peerKey.Algorithm -ne [Security.Cryptography.CngAlgorithm]::ECDiffieHellmanP256) {
@@ -346,6 +359,7 @@ try {
                 fetch_hits = $status.dht.fetch_hits
                 remote_revision_present = [long]$status.dht.remote_revision -gt 0
                 generation = $status.ice_checks.peer_generation
+                worker_id = $status.runtime_pid
                 gui_presented = $status.stream.gui_presented
                 gui_present_failures = $status.stream.gui_present_failures
                 gui_decode_failures = $status.stream.gui_decode_failures
@@ -375,7 +389,8 @@ try {
                     $linkArguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
                         (Join-Path $PSScriptRoot 'test-cloud-desktop-link.ps1'),$Role,$executable,$status.runtime_pid,
                         (Join-Path $evidence "link-$Role.json"),'55000')
-                    if ($InjectExternalLoss) { $linkArguments += '-InjectExternalLoss' }
+                    if ($ProfileName -in @('network','varying')) { $linkArguments += '-InjectExternalLoss' }
+                    if ($ProfileName -eq 'varying') { $linkArguments += '-Varying' }
                     foreach ($argument in $linkArguments) { $linkLaunch.ArgumentList.Add($argument) }
                     $linkFixture = [Diagnostics.Process]::Start($linkLaunch)
                     $linkOutput = $linkFixture.StandardOutput.ReadToEndAsync()
@@ -384,7 +399,7 @@ try {
             }
         }
         if ($Phase -eq 'RunNetwork' -and $Role -eq 'controller' -and $activeAt) {
-            if (-not $receipt.Contains('trace_armed') -and $now -ge $activeAt.AddSeconds(91)) {
+            if (-not $receipt.Contains('trace_armed') -and $now -ge $activeAt.AddSeconds(4)) {
                 try {
                     $arm = & (Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1') -Action measurement_arm `
                         -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -Json | ConvertFrom-Json
@@ -395,7 +410,7 @@ try {
                 }
             }
             if ($receipt.trace_armed -and -not $receipt.Contains('presentation_trace') -and
-                -not $receipt.Contains('trace_failure_type') -and $now -ge $activeAt.AddSeconds(163)) {
+                -not $receipt.Contains('trace_failure_type') -and $now -ge $activeAt.AddSeconds(190)) {
                 try {
                     $receipt.presentation_trace = Get-ControllerPresentationTrace
                 } catch {
@@ -453,24 +468,35 @@ try {
                     'delivery_bitrate_kbps','acked_bitrate_kbps','pacer_deadline_drops','reassembly_failures',
                     'fps_before','fps_after','budget_fps','media_budget_kbps','rtt_queue_ms','rtt_fresh','rtt_new',
                     'check_timeout','socket_rx_peer','pacing_bitrate_kbps','pacing_kbps','rate_revision','source_revision','trial_confirmed',
-                    'trial_observed_ms','trial_sent_frames','trial_delivered_frames','transport_feedback_sample_id',
+                    'trial_observed_ms','trial_sent_frames','trial_delivered_frames','trial_landed','transport_feedback_sample_id',
                     'in_flight_bytes','transport_loss_per_mille','feedback_age_ms','feedback_round_trip_us',
                     'feedback_id','sent_revision','feedback_revision','send_us','recv_us','ack_host_us','log_host_us',
                     'anchor_send_us','anchor_recv_us','queue_ms','raw_queue_ms','feedback_bound_ms','handoff_to_feedback_us',
                     'budget_probed','probe_generation','cadence_probe_kbps','buffered');
+                    rollback = $_ -match '\btrial_rollback=(?!none\b)\w+'
                     control_protection = $_ -match '\bpacing_cap_reason=protect_control_path\b' }
             }
         })
         if (-not $linkFixture.WaitForExit(5000) -or $linkFixture.ExitCode -ne 0) {
             throw 'The scoped link policy did not complete. See the policy receipt.'
         }
+        if ($Role -eq 'controller' -and (-not $receipt.presentation_trace -or $receipt.presentation_trace.overflow)) {
+            throw 'Missing or incomplete Controller GUI presentation trace.'
+        }
         $receipt.stage = 'link_observation_complete'
     } else {
+        if ($Role -eq 'host') { $receipt.host_scenes = Get-HostSceneEvidence }
         $receipt.stage = 'loss_sampling_complete'
     }
 } finally {
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }
     $receipt | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $evidence "$Role.json") -Encoding utf8
-    if ($runtime -and -not $runtime.HasExited) { $runtime.Kill($true) }
-    if ($scene -and -not $scene.HasExited) { $scene.Kill() }
+    if ($runtime -and -not $runtime.HasExited) {
+        $runtime.Kill($true)
+        $runtime.WaitForExit()
+    }
+    if ($scene -and -not $scene.HasExited) {
+        $scene.Kill()
+        $scene.WaitForExit()
+    }
 }
