@@ -1,0 +1,316 @@
+name: Cloud Windows desktop validation
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Desktop verification profile
+        type: choice
+        options: [regression, scenes, loss, network, cap, curve, varying]
+        default: regression
+  push:
+    branches:
+      - cursor/cloud-agent-1796806557052-06f09
+    paths:
+      - .github/workflows/cloud-windows-desktop.yml
+      - scripts/service/run-cloud-desktop-peer.ps1
+      - scripts/service/check_cloud_desktop.py
+      - scripts/service/test_check_cloud_desktop.py
+      - src/net/src/receiver_stream_policy.cpp
+      - src/net/src/media_congestion_controller.cpp
+      - src/net/src/media_transport_feedback.cpp
+      - src/net/src/desktop_media_send_pacer.cpp
+      - scripts/service/run-cloud-desktop-test-board.ps1
+      - scripts/service/test-cloud-desktop-scenes.ps1
+      - scripts/service/test-cloud-desktop-link.ps1
+      - scripts/service/cloud-link-wfp-drop.cpp
+      - scripts/service/invoke-cloud-test-window.ps1
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # Each reference and each replay gets a fresh peer session on the same two builds.
+  DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'cap ref1100 ref840 ref1000 curve curve2 curve3 varying scenes' || inputs.profile }}
+
+jobs:
+  desktop-probe:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Probe interactive desktop and pixel capture
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $displays = @([Windows.Forms.Screen]::AllScreens)
+          $receipt = [ordered]@{
+            session_id = [Diagnostics.Process]::GetCurrentProcess().SessionId
+            user_interactive = [Environment]::UserInteractive
+            display_count = $displays.Count
+            displays = @($displays | ForEach-Object {
+              @{ primary = $_.Primary; width = $_.Bounds.Width; height = $_.Bounds.Height }
+            })
+            test_window_captured = $false
+            outcome = 'unavailable'
+          }
+          if ($receipt.session_id -ne 0 -and $receipt.user_interactive -and $displays.Count -gt 0) {
+            $window = [Windows.Forms.Form]::new()
+            $window.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
+            $window.ClientSize = [Drawing.Size]::new(360, 240)
+            $window.FormBorderStyle = [Windows.Forms.FormBorderStyle]::None
+            $window.TopMost = $true
+            $window.BackColor = [Drawing.Color]::Fuchsia
+            $bitmap = [Drawing.Bitmap]::new(1, 1)
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try {
+              $window.Show()
+              $window.Refresh()
+              $center = $window.PointToScreen([Drawing.Point]::new(180, 120))
+              for ($attempt = 0; $attempt -lt 8 -and -not $receipt.test_window_captured; ++$attempt) {
+                [Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 250
+                $graphics.CopyFromScreen($center.X, $center.Y, 0, 0, [Drawing.Size]::new(1, 1))
+                $receipt.test_window_captured = $bitmap.GetPixel(0, 0).ToArgb() -eq $window.BackColor.ToArgb()
+              }
+              $receipt.outcome = if ($receipt.test_window_captured) { 'test_pixel_verified' } else { 'test_pixel_missing' }
+            } catch {
+              $receipt.outcome = $_.Exception.GetType().Name
+            } finally {
+              $graphics.Dispose()
+              $bitmap.Dispose()
+              $window.Dispose()
+            }
+          }
+          $receipt | ConvertTo-Json -Depth 4 | Tee-Object -FilePath "$env:RUNNER_TEMP/desktop-probe.json"
+
+      - name: Upload display counts and capture receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop-probe
+          path: ${{ runner.temp }}/desktop-probe.json
+
+  candidate:
+    name: ${{ matrix.lane }}
+    runs-on: windows-2022
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: ${{ fromJSON(inputs.profile == 'loss' && '["loopback","host","controller"]' || '["host","controller"]') }}
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build\vcpkg-binary-cache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install the Qt Widgets runtime and development files
+        uses: jurplel/install-qt-action@b344308e4483fc892e0d27b3cd1b173ebdd95f06 # v4.5.0
+        with:
+          version: '6.2.4'
+          host: windows
+          target: desktop
+          arch: win64_msvc2019_64
+          archives: qtbase qttools
+          cache: true
+          cache-key-prefix: redclaw-qt-base-and-tools
+
+      - name: Set up pinned vcpkg
+        id: vcpkg
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg "$env:GITHUB_WORKSPACE/vcpkg"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C "$env:GITHUB_WORKSPACE/vcpkg" checkout --detach $baseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:GITHUB_WORKSPACE/vcpkg/bootstrap-vcpkg.bat"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          "VCPKG_ROOT=$env:GITHUB_WORKSPACE\vcpkg" >> $env:GITHUB_ENV
+          "commit=$baseline" >> $env:GITHUB_OUTPUT
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/vcpkg-binary-cache
+          key: ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Configure the pinned SDK and GUI build
+        shell: pwsh
+        run: |
+          $qtDir = Join-Path $env:QT_ROOT_DIR 'lib/cmake/Qt6'
+          if (-not (Test-Path -LiteralPath (Join-Path $qtDir 'Qt6Config.cmake'))) {
+            throw 'The Qt GUI toolchain was not installed.'
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:QT_ROOT_DIR 'bin/windeployqt.exe'))) {
+            throw 'The Qt deployment tool was not installed.'
+          }
+          cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" -DREDCLAW_P2P_DOWNLOAD=ON -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
+          exit $LASTEXITCODE
+
+      - name: Save configured dependencies
+        if: steps.vcpkg_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/vcpkg-binary-cache
+          key: ${{ steps.vcpkg_cache.outputs.cache-primary-key }}
+
+      - name: Build and stage the Debug candidate
+        shell: pwsh
+        run: |
+          .\build.ps1 -SkipConfigure -Configuration Debug -Target redclaw_desktop -DebugBuildPreset debug -Parallel 4
+          exit $LASTEXITCODE
+
+      - name: Run real capture, presentation, and media recovery
+        if: matrix.lane == 'loopback'
+        shell: pwsh
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP 'redclaw-evidence'
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          $runtime = (Resolve-Path -LiteralPath 'release/Debug/redclaw_desktop.exe').Path
+          $harness = (Resolve-Path 'scripts/service/run-local-dual-gui-integration-test.ps1').Path
+          $scene = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+            (Resolve-Path 'scripts/capture/run-local-high-motion-scene.ps1').Path,
+            '-Width', '640', '-Height', '480', '-DurationSeconds', '600',
+            '-ReportFile', "$env:RUNNER_TEMP/redclaw-motion.json"
+          ) -RedirectStandardError "$env:RUNNER_TEMP/redclaw-motion-error.txt"
+          try {
+            $cases = @(
+              @{ name = 'native-dht'; signal = 'dht'; loss = $false },
+              @{ name = 'native-dht-fragment-loss'; signal = 'dht'; loss = $true }
+            )
+            $rows = foreach ($case in $cases) {
+              $report = Join-Path $env:RUNNER_TEMP ("redclaw-" + $case.name)
+              $args = @('-NoProfile', '-File', $harness, '-SkipBuild', '-ShowWindows',
+                '-RuntimeExe', $runtime, '-SignalTransport', $case.signal, '-HostLeadSeconds', '8',
+                '-StableSeconds', '8', '-RunSeconds', '125', '-ReportRoot', $report)
+              if ($case.loss) { $args += '-DropOneMediaFragment' }
+              & pwsh @args *> "$report.txt"
+              $exitCode = $LASTEXITCODE
+              $resultFile = Get-ChildItem -LiteralPath $report -Filter result.json -Recurse -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              $result = if ($resultFile) { Get-Content -LiteralPath $resultFile.FullName -Raw | ConvertFrom-Json }
+              $numbers = [ordered]@{}
+              foreach ($field in @('host_stats_line','controller_stats_line','host_adaptation_line','host_transport_feedback_line')) {
+                $safeFields = 'qa_media_fragment_drops|qa_media_loss_frame_id|qa_media_recovery_keyframe_id|reassembly_failures|incomplete_frames_dropped|incomplete_frame_feedback_sent_total|incomplete_frame_feedback_received_total|feedback_age_ms|feedback_fresh_total|feedback_delayed_total|feedback_expired_total|feedback_stale_revision_total|feedback_unknown_frame_total|transport_lost_packets_total'
+                $numbers[$field] = [ordered]@{}
+                foreach ($match in [regex]::Matches([string]$result.$field, "\b($safeFields)=(\d+)\b")) {
+                  $numbers[$field][$match.Groups[1].Value] = [long]$match.Groups[2].Value
+                }
+              }
+              [pscustomobject]@{
+                case = $case.name
+                signal = $case.signal
+                injected_fragment_loss = $case.loss
+                exit_code = $exitCode
+                result_available = $null -ne $result
+                passed = $exitCode -eq 0 -and [bool]$result.overall_passed
+                failed_checks = @($result.failed_checks | Where-Object { $_ -match '^[a-z0-9_]+$' })
+                failure_classification = if ($result.failure_classification -match '^[a-z0-9_]+$') { $result.failure_classification }
+                screenshot_verified = [bool]$result.screenshot_sha256
+                counters = $numbers
+              }
+            }
+            [ordered]@{
+              commit = $env:GITHUB_SHA
+              runtime_sha256 = (Get-FileHash -LiteralPath $runtime).Hash
+              topology = 'one_windows_vm_two_gui_processes'
+              cases = @($rows)
+            } | ConvertTo-Json -Depth 5 | Tee-Object -FilePath "$evidence/native-gui.json"
+            if (@($rows | Where-Object { -not $_.passed }).Count) { exit 1 }
+          } finally {
+            if (-not $scene.HasExited) { Stop-Process -Id $scene.Id }
+          }
+
+      - name: Upload the allowlisted native test receipt
+        if: always() && matrix.lane == 'loopback'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-candidate-receipt
+          path: ${{ runner.temp }}/redclaw-evidence/native-gui.json
+          if-no-files-found: ignore
+
+      - name: Create ephemeral public key for this built runner
+        if: matrix.lane != 'loopback'
+        shell: pwsh
+        env:
+          DESKTOP_ROLE: ${{ matrix.lane }}
+        run: |
+          foreach ($profileName in $env:DESKTOP_PROFILES.Split(' ')) {
+            ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName -Prepare
+          }
+
+      - name: Share only the ephemeral public key
+        if: matrix.lane != 'loopback'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-key-${{ github.run_attempt }}-${{ matrix.lane }}
+          path: ${{ runner.temp }}/redclaw-cloud-peer/*/handshake-public.bin
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Verify public DHT and ICE and run the desktop scenarios
+        if: matrix.lane != 'loopback'
+        shell: pwsh
+        env:
+          DESKTOP_ROLE: ${{ matrix.lane }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $failed = @()
+          foreach ($profileName in $env:DESKTOP_PROFILES.Split(' ')) {
+            Write-Host "Running $profileName on $env:DESKTOP_ROLE"
+            pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName
+            if ($LASTEXITCODE) { $failed += $profileName }
+          }
+          if ($failed) { throw "Failed desktop scenarios $failed" }
+
+      - name: Upload allowlisted cross-runner counters
+        if: always() && matrix.lane != 'loopback'
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-independent-${{ matrix.lane }}
+          path: |
+            ${{ runner.temp }}/redclaw-peer-evidence/*/${{ matrix.lane }}.json
+            ${{ runner.temp }}/redclaw-peer-evidence/*/scenes.json
+            ${{ runner.temp }}/redclaw-peer-evidence/*/link-${{ matrix.lane }}.json
+            ${{ runner.temp }}/redclaw-peer-evidence/*/board-static.png
+            ${{ runner.temp }}/redclaw-peer-evidence/*/board-resumed.png
+          if-no-files-found: error
+
+  acceptance:
+    needs: candidate
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: windows-independent-*
+          path: evidence
+      - name: Check acceptance boundaries
+        run: python3 scripts/service/test_check_cloud_desktop.py
+      - name: Check both peers and score actual playback
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILD_RESULT: ${{ needs.candidate.result }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
+            --jq '[.jobs[] | select(.name=="host" or .name=="controller") | {name,runner_id,head_sha}]' > evidence/jobs.json
+          python3 scripts/service/check_cloud_desktop.py evidence "$GITHUB_SHA" $DESKTOP_PROFILES
+          test "$BUILD_RESULT" = success
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: desktop-acceptance
+          path: evidence/acceptance.json
+          if-no-files-found: error

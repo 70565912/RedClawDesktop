@@ -167,6 +167,7 @@
 #include "ui/playback_window_fullscreen_controller.h"
 #include "ui/playback_window_geometry_controller.h"
 #include "ui/remote_input_capture.h"
+#include "ui/playback/controller_input_intent.h"
 #include "ui/stun_server_policy.h"
 
 namespace redclaw::ui {
@@ -2342,6 +2343,7 @@ bool launch_gui_shell(
   });
   std::uint64_t gui_control_message_id = 0;
   std::uint64_t source_activity_revision = 0;
+  std::uint64_t observed_capture_generation = 0;
   std::uint64_t source_reference_keyframe_id = 0;
   bool media_budget_waiting = false;
   redclaw::ui::CapturePlaybackState capture_playback_state;
@@ -2356,7 +2358,9 @@ bool launch_gui_shell(
   bool remote_input_supported = false;
   bool remote_input_authorized = false;
   bool remote_input_frame_ready = false;
-  bool remote_input_request_pending = false;
+  redclaw::ui::ControllerInputIntent remote_input_intent;
+  auto* remote_input_recovery_timer = new QTimer(session_page);
+  remote_input_recovery_timer->setInterval(2000);
   auto remote_input_state = redclaw::protocol::RemoteInputControlStateV1::kUnavailable;
   auto remote_input_reason = redclaw::protocol::RemoteInputStatusReasonV1::kNone;
   qint64 last_remote_input_metrics_log_ms = 0;
@@ -2383,6 +2387,7 @@ bool launch_gui_shell(
     stats.message_id = ++gui_control_message_id;
     stats.sent_at_ms = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
     playback_progress.stamp_feedback(stats, source_activity_revision, receiver_decoded_frames, receiver_rendered_frames);
+    stats.capture_generation = observed_capture_generation;
 #if defined(_WIN32)
     const auto playback = direct_frame_pipe_server.playback_state();
     if (!playback.valid || playback.paused || playback.resynchronizing) return false;
@@ -2446,6 +2451,13 @@ bool launch_gui_shell(
   };
   auto refresh_remote_control_ui = [&]() {
     refresh_audio_ui();
+    if (remote_input_intent.can_request_recovery() && controller.is_running()) {
+      if (!remote_input_recovery_timer->isActive()) {
+        remote_input_recovery_timer->start();
+      }
+    } else {
+      remote_input_recovery_timer->stop();
+    }
     if (remote_input_capture->active()) {
       remote_control_button->setText("Stop Control");
       remote_control_button->setEnabled(true);
@@ -2466,6 +2478,14 @@ bool launch_gui_shell(
       }
       return;
     }
+    if (remote_input_intent.requested()) {
+      remote_control_button->setText("Stop Control");
+      remote_control_button->setEnabled(true);
+      remote_control_status->setText(remote_input_intent.recovering()
+          ? "Control requested. Input is paused until the Host confirms recovery."
+          : "Requesting control from Host…");
+      return;
+    }
     remote_control_button->setText("Start Control");
     remote_control_button->setEnabled(
         role_combo->currentText() == "controller"
@@ -2474,7 +2494,6 @@ bool launch_gui_shell(
         && remote_input_authorized
         && remote_input_frame_ready
         && !control_waiting_for_capture()
-        && !remote_input_request_pending
         && !file_transfer_panel->busy());
     if (!remote_input_supported) {
       remote_control_status->setText("View only — the peer has not advertised remote input support.");
@@ -2484,8 +2503,6 @@ bool launch_gui_shell(
       remote_control_status->setText("Control available after the first real desktop frame is displayed.");
     } else if (control_waiting_for_capture()) {
       remote_control_status->setText(QString::fromUtf8("正在等待新画面和显示区域确认。"));
-    } else if (remote_input_request_pending) {
-      remote_control_status->setText("Requesting control from Host…");
     } else {
       remote_control_status->setText(
           "Control available. Activate this playback window, then click Start Control; mouse input stays inside the displayed desktop.");
@@ -2516,7 +2533,13 @@ bool launch_gui_shell(
         .arg(event.geometry_revision)
         .arg(event.pending_region_request));
     file_transfer_panel->cancel_clipboard_paste();
-    remote_input_request_pending = false;
+    if (qstrcmp(event.source, "ack_window_full") == 0
+        || qstrcmp(event.source, "input_queue_overflow") == 0
+        || qstrcmp(event.source, "transport_link") == 0) {
+      remote_input_intent.suspend_for_transport();
+    } else if (qstrcmp(event.source, "host_input_status") != 0) {
+      remote_input_intent.cancel();
+    }
     playback_control_hint->hide_control_hint();
     append_log(QString("Remote input capture paused: %1").arg(reason));
     refresh_remote_control_ui();
@@ -2526,37 +2549,54 @@ bool launch_gui_shell(
     refresh_remote_control_ui();
   });
   remote_input_capture->set_blocked_click_callback([&]() {
-    playback_control_hint->show_hint(
-        remote_input_supported && remote_input_authorized && remote_input_frame_ready
+    playback_control_hint->show_hint(remote_input_intent.recovering()
+        ? QString::fromUtf8("控制请求已保留，正在等待链路恢复")
+        : remote_input_supported && remote_input_authorized && remote_input_frame_ready
         ? QString::fromUtf8("未开始控制，请点击 Start Control")
         : QString::fromUtf8("当前为仅观看模式"));
   });
-  auto send_input_control_request = [&](bool active) {
+  auto send_input_control_request = [&](bool active,
+                                        std::string_view recovery_token = {},
+                                        std::string_view expected_peer_epoch = {}) {
     redclaw::protocol::StreamControlMessageV1 request;
     request.type = redclaw::protocol::StreamControlMessageTypeV1::kInputControlRequest;
     request.session_epoch = "local";
     request.message_id = ++gui_control_message_id;
     request.sent_at_ms = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
     request.input_requested_active = active;
+    request.request_id = recovery_token;
+    request.payload = expected_peer_epoch;
     QString send_error;
     if (!controller.send_control_message(request, &send_error)) {
-      remote_input_request_pending = false;
       append_log(QString("Remote input control request failed: %1").arg(send_error));
-      refresh_remote_control_ui();
       return false;
     }
     return true;
   };
+  QObject::connect(remote_input_recovery_timer, &QTimer::timeout, [&]() {
+    if (remote_input_intent.can_request_recovery() && controller.is_running()
+        && debug_status.connected && debug_status.channel_open
+        && remote_input_supported && remote_input_authorized && remote_input_frame_ready
+        && !control_waiting_for_capture() && capture_playback_state.control_allowed()
+        && !file_transfer_panel->busy()) {
+      if (send_input_control_request(
+              true, remote_input_intent.recovery_token(), remote_input_intent.peer_epoch())) {
+        remote_input_intent.note_recovery_request_sent();
+      }
+    }
+  });
   QObject::connect(remote_control_button, &QPushButton::clicked, [&]() {
-    if (remote_input_capture->active()) {
+    if (remote_input_intent.requested()) {
+      remote_input_intent.cancel();
       remote_input_capture->pause(true, "Paused by Controller user.", "user_stop");
       (void)send_input_control_request(false);
+      refresh_remote_control_ui();
       return;
     }
     if (control_waiting_for_capture() || !capture_playback_state.request_control()) { return; }
-    remote_input_request_pending = true;
+    remote_input_intent.request();
     if (!send_input_control_request(true)) {
-      return;
+      remote_input_intent.cancel();
     }
     refresh_remote_control_ui();
   });
@@ -2585,7 +2625,11 @@ bool launch_gui_shell(
     refresh_audio_ui();
   });
   QObject::connect(role_combo, &QComboBox::currentTextChanged, &window, [&](const QString&) {
-    refresh_audio_ui();
+    if (role_combo->currentText() != "controller") {
+      remote_input_intent.cancel();
+      remote_input_capture->pause(true, "Controller role changed.", "role_changed");
+    }
+    refresh_remote_control_ui();
   });
   refresh_audio_ui();
   QObject::connect(retry_capture_button, &QPushButton::clicked, [&]() {
@@ -3620,7 +3664,7 @@ bool launch_gui_shell(
     remote_input_state = redclaw::protocol::RemoteInputControlStateV1::kUnavailable;
     remote_input_reason = redclaw::protocol::RemoteInputStatusReasonV1::kDisconnected;
     remote_input_frame_ready = false;
-    remote_input_request_pending = false;
+    remote_input_intent.cancel();
     remote_input_capture->set_remote_frame_size({});
     remote_input_capture->set_desktop_geometry_revision(0);
     refresh_remote_control_ui();
@@ -3744,11 +3788,11 @@ bool launch_gui_shell(
     direct_frame_present_call_max_us =
         (std::max)(direct_frame_present_call_max_us, present_call_us);
     const auto on_draw = [&, generation = direct_frame.playback_generation,
-        frame_id = direct_frame.frame_id, timestamp = direct_frame.timestamp_ms, revision = direct_frame.capture_region_revision,
+        frame_id = direct_frame.frame_id, keyframe = direct_frame.keyframe, timestamp = direct_frame.timestamp_ms, revision = direct_frame.capture_region_revision,
         width = direct_frame.width, height = direct_frame.height,
         remote_frame_size = QSize(direct_frame.content_rect_width ? direct_frame.content_rect_width : direct_frame.width,
                                   direct_frame.content_rect_height ? direct_frame.content_rect_height : direct_frame.height)] {
-      const auto draw = playback_progress.record_draw(generation, frame_id);
+      const auto draw = playback_progress.record_draw(generation, frame_id, keyframe);
       if (draw == PlaybackFrameProgress::Draw::kRetired) return;
       if (draw == PlaybackFrameProgress::Draw::kNewFrame) {
         ++direct_frame_presented_frames;
@@ -4327,6 +4371,7 @@ bool launch_gui_shell(
 #endif
               capture_playback_state = {};
               remote_input_frame_ready = false;
+              remote_input_intent.cancel();
               remote_input_capture->pause(true, "Host session changed; waiting for a new frame.", "session_changed");
             }
             const bool was_waiting = capture_playback_state.waiting();
@@ -4336,7 +4381,7 @@ bool launch_gui_shell(
               if (capture_playback_state.rearm_required()) {
                 remote_input_capture->pause(true, "Host capture unavailable.", "host_capture_state");
                 remote_input_frame_ready = false;
-                remote_input_request_pending = false;
+                remote_input_intent.cancel();
                 set_playback_status_text(QString::fromUtf8("画面已暂停。恢复后请重新点击 Start Control 开启控制。"));
               } else {
                 set_playback_status_text(QString::fromUtf8("正在切换桌面，等待新画面。"));
@@ -4352,6 +4397,9 @@ bool launch_gui_shell(
             }
             refresh_remote_control_ui();
             source_activity_revision = control.source_activity_revision;
+            if (control.capture_generation != 0) {
+              observed_capture_generation = control.capture_generation;
+            }
             source_reference_keyframe_id = control.reference_keyframe_id;
             media_budget_waiting = control.media_budget_waiting;
             if (media_budget_waiting && !capture_playback_state.waiting()) {
@@ -4384,7 +4432,6 @@ bool launch_gui_shell(
 #endif
             remote_input_capture->confirm_capture_region_change(
                 redclaw::protocol::capture_region_request_token(control), control.capture_region_revision);
-            remote_input_request_pending = false;
             refresh_remote_control_ui();
             return;
           }
@@ -4402,6 +4449,9 @@ bool launch_gui_shell(
 #if defined(_WIN32) && !defined(NDEBUG)
             if (qa_input_probe) qa_input_probe->set_geometry(control);
 #endif
+            if (remote_input_intent.observe_peer_epoch(control.session_epoch)) {
+              remote_input_capture->pause(false, "The Host input session changed.", "session_changed");
+            }
             remote_input_supported = control.input_supported;
             remote_input_authorized = control.input_authorized;
             remote_input_state = control.input_state;
@@ -4410,7 +4460,8 @@ bool launch_gui_shell(
                 control.desktop_geometry_revision);
             desktop_navigation_panel->observe_capture_region_revision(
                 control.desktop_geometry_revision);
-            if (!remote_input_authorized && remote_input_capture->active()) {
+            if (!remote_input_supported || !remote_input_authorized) {
+              remote_input_intent.cancel();
               remote_input_capture->pause(false, "Host authorization was revoked.", "host_authorization");
             }
             append_log(
@@ -4422,6 +4473,11 @@ bool launch_gui_shell(
             return;
           }
           if (control.type == redclaw::protocol::StreamControlMessageTypeV1::kInputControlStatus) {
+            const bool local_backpressure =
+                control.payload == redclaw::runtime::kLocalInputBackpressureNotice;
+            if (!local_backpressure && remote_input_intent.observe_peer_epoch(control.session_epoch)) {
+              remote_input_capture->pause(false, "The Host input session changed.", "session_changed");
+            }
             const auto consumed_us = gui_monotonic_us();
             const bool status_changed = control.input_state != remote_input_state
                 || control.input_reason != remote_input_reason
@@ -4431,7 +4487,6 @@ bool launch_gui_shell(
             remote_input_authorized = control.input_authorized;
             remote_input_state = control.input_state;
             remote_input_reason = control.input_reason;
-            remote_input_request_pending = false;
             const auto ack_now_ms = static_cast<std::uint64_t>(
                 QDateTime::currentMSecsSinceEpoch());
             const bool input_ack = remote_input_capture->acknowledge_input_sequence(
@@ -4446,22 +4501,46 @@ bool launch_gui_shell(
             const QString input_reason_text = QString::fromLatin1(
                 input_reason_name.data(), static_cast<qsizetype>(input_reason_name.size()));
             if (control.input_state == redclaw::protocol::RemoteInputControlStateV1::kActive
-                && capture_playback_state.rearm_required()) {
-              remote_input_capture->pause(false, "Capture recovery requires a new user control request.", "capture_rearm");
-              (void)send_input_control_request(false);
-            } else if (control.input_state == redclaw::protocol::RemoteInputControlStateV1::kActive) {
-              QString activation_error;
-              if (!remote_input_capture->activate(&activation_error)) {
-                append_log(
-                    QString("Remote input capture could not start: %1").arg(activation_error));
+                && remote_input_supported && remote_input_authorized) {
+              if (capture_playback_state.rearm_required() && remote_input_intent.requested()) {
+                remote_input_intent.cancel();
+                remote_input_capture->pause(
+                    false, "Capture recovery requires a new user control request.", "capture_rearm");
                 (void)send_input_control_request(false);
-              } else {
-                playback_control_hint->hide_control_hint();
+              } else if (remote_input_capture->active()
+                         || (remote_input_frame_ready && !control_waiting_for_capture()
+                             && !file_transfer_panel->busy())) {
+                using Activation = redclaw::ui::ControllerInputActivation;
+                const auto activation = remote_input_intent.confirm_active(control.request_id);
+                if (activation != Activation::kNone) {
+                  QString activation_error;
+                  if (!remote_input_capture->activate(&activation_error, activation == Activation::kUserRequest)) {
+                    remote_input_intent.cancel();
+                    append_log(QString("Remote input capture could not start: %1").arg(activation_error));
+                    (void)send_input_control_request(false);
+                  } else {
+                    playback_control_hint->hide_control_hint();
+                    if (activation == Activation::kRecovery) {
+                      append_log("Remote input recovered without a new user request.");
+                    }
+                  }
+                }
               }
-            } else if (remote_input_capture->active()) {
-              remote_input_capture->pause(
-                  false,
-                  QString("Host input state changed: %1").arg(input_reason_text), "host_input_status");
+            } else {
+              if (local_backpressure && remote_input_supported && remote_input_authorized) {
+                remote_input_intent.suspend_for_transport();
+              } else {
+                remote_input_intent.observe_pause(
+                    control.input_state,
+                    control.input_reason,
+                    remote_input_supported && remote_input_authorized,
+                    control.request_id);
+              }
+              if (remote_input_capture->active()) {
+                remote_input_capture->pause(
+                    false,
+                    QString("Host input state changed: %1").arg(input_reason_text), "host_input_status");
+              }
             }
             if (status_changed
                 || static_cast<qint64>(ack_now_ms) - last_remote_input_metrics_log_ms >= 1000) {
@@ -4626,7 +4705,10 @@ bool launch_gui_shell(
             set_handshake_state(remote_description_applied);
             set_live_link_state(connected);
             if (!connected) {
+              remote_input_intent.suspend_for_transport();
+              remote_input_capture->pause(false, "Connection is not active.", "transport_link");
               show_frozen_connection_hint();
+              refresh_remote_control_ui();
             }
             if (connected) {
               if (capture_playback_state.waiting()) {
@@ -4641,11 +4723,9 @@ bool launch_gui_shell(
               set_link_status(remote_input_frame_ready ? "Connected. Remote desktop live."
                   : "Connected. Waiting for the first remote desktop frame.", "good");
             } else if (remote_description_applied) {
-              remote_input_capture->pause(true, "Connection is not active.", "connection_inactive");
               set_runtime_banner("Secure pairing completed. Finalizing the live connection.", "info");
               set_link_status("Connecting: secure offer/answer applied; establishing the ICE path.", "warn");
             } else {
-              remote_input_capture->pause(true, "Connection is not active.", "connection_inactive");
               set_runtime_banner("Exchanging secure pairing details.", "warn");
               set_link_status("Connecting: waiting for secure offer/answer exchange.", "warn");
             }
@@ -4796,8 +4876,8 @@ bool launch_gui_shell(
 
 
         if (trimmed.startsWith("Runtime rebuilding signaling session") && file_preview.directory().isEmpty()) {
+          remote_input_intent.cancel();
           remote_input_capture->pause(true, "Connection is reconnecting.", "reconnect");
-          remote_input_request_pending = false;
           refresh_remote_control_ui();
 #if defined(_WIN32)
           playback_progress = {};
@@ -4805,7 +4885,7 @@ bool launch_gui_shell(
           navigation_frame_pipe_server.request_session_reset();
           desktop_navigation_panel->set_transport_available(false);
           capture_playback_state = {};
-          source_activity_revision = source_reference_keyframe_id = 0;
+          source_activity_revision = source_reference_keyframe_id = observed_capture_generation = 0;
 #endif
           reset_playback_surface(
               "Waiting for the reconnected desktop stream",
@@ -4820,6 +4900,7 @@ bool launch_gui_shell(
   auto* runtime_stdio_reader = new RuntimeStdioReader(controller.process(), handle_runtime_control,
       handle_runtime_diagnostic, [&](const QString& error, bool control_failed) {
         if (control_failed) {
+          remote_input_intent.cancel();
           if (!file_preview.directory().isEmpty()) playback_window_canvas->clear_frame();
           file_preview.stop();
           playback_timer->stop();
@@ -5952,10 +6033,10 @@ bool launch_gui_shell(
                 (void)SetForegroundWindow(
                     reinterpret_cast<HWND>(window.winId()));
 #endif
-                remote_control_button->click();
-                result.insert("request_pending", remote_input_request_pending);
+                if (!remote_input_intent.requested()) remote_control_button->click();
+                result.insert("request_pending", remote_input_intent.request_pending());
                 result.insert("active", remote_input_capture->active());
-                ok = remote_input_request_pending || remote_input_capture->active();
+                ok = remote_input_intent.requested() || remote_input_capture->active();
                 if (!ok) {
                   fail("remote_control_start_failed", remote_control_status->text());
                 }
@@ -6211,7 +6292,7 @@ bool launch_gui_shell(
             remote_input_result.insert("supported", remote_input_supported);
             remote_input_result.insert("authorized", remote_input_authorized);
             remote_input_result.insert("frame_ready", remote_input_frame_ready);
-            remote_input_result.insert("request_pending", remote_input_request_pending);
+            remote_input_result.insert("request_pending", remote_input_intent.request_pending());
             remote_input_result.insert("active", remote_input_capture->active());
             remote_input_result.insert("control_enabled", remote_input_capture->control_enabled());
             remote_input_result.insert("input_forwarding", remote_input_capture->input_forwarding());

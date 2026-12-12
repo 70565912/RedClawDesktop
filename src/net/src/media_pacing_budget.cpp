@@ -121,7 +121,8 @@ MediaPacerFrameBudget resolve_media_pacer_frame_budget(
     std::size_t wire_bytes,
     std::uint32_t pacing_bitrate_kbps,
     std::uint32_t smoothed_rtt_ms,
-    bool recovery_frame) {
+    bool recovery_frame,
+    bool still_reference) {
     MediaPacerFrameBudget budget;
     if (wire_bytes == 0 || pacing_bitrate_kbps == 0) {
         return budget;
@@ -137,8 +138,11 @@ MediaPacerFrameBudget resolve_media_pacer_frame_budget(
         static_cast<std::uint64_t>(smoothed_rtt_ms) * 2ULL + 100ULL,
         250ULL,
         2000ULL);
-    const std::uint64_t maximum_deadline_ms = recovery_frame
-        ? kMediaPacerRecoveryFrameDeadlineMs : kMediaPacerMaximumFrameDeadlineMs;
+    const std::uint64_t maximum_deadline_ms = still_reference
+        ? kMediaPacerStillFrameDeadlineMs
+        : (recovery_frame
+            ? kMediaPacerRecoveryFrameDeadlineMs
+            : kMediaPacerMaximumFrameDeadlineMs);
     const std::uint64_t maximum_pacing_ms = maximum_deadline_ms - budget.guard_duration_ms;
     const std::uint64_t maximum_wire_bytes =
         bytes_per_second * maximum_pacing_ms / 1000ULL;

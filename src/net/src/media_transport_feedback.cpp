@@ -22,6 +22,7 @@ constexpr std::uint64_t kTransportFeedbackIntervalUs = 100000;
 constexpr std::size_t kTransportFeedbackPacketTrigger = 32;
 constexpr std::size_t kTransportFeedbackPacketLimit = 64;
 constexpr std::uint64_t kTransportEstimateWindowUs = 500000;
+constexpr std::uint64_t kQueueBoundMaxGapUs = 5000000;
 
 // A fixed clock offset cancels in transit deltas; a clock *rate* difference
 // does not. Estimate that slow trend from the lower envelope, not the latest
@@ -208,12 +209,12 @@ struct MediaTransportEstimator::Impl {
     std::uint64_t anchor_arrival_us = 0;
     double smoothed_relative_transit_us = 0.0;
     double minimum_smoothed_relative_transit_us = 0.0;
-    // Smoothed with the transit filter's weights. One ACK batch is one vote,
-    // including when it acknowledges a whole frame of fragments.
-    double feedback_bound_us = 0.0;
-    unsigned bound_batches = 0;
-    std::uint64_t last_bound_vote = 0;
-    bool bound_initialized = false;
+    struct FeedbackBound {
+        std::uint64_t upper_us = 0;
+        std::uint64_t send_us = 0;
+        std::uint64_t revision = 0;
+        bool filter_above_bound = false;
+    } previous_feedback_bound;
     TransitClockRate clock_rate;
     std::uint64_t last_transit_send_us = 0;
     std::uint32_t acknowledged_bitrate_kbps = 0;
@@ -257,39 +258,34 @@ struct MediaTransportEstimator::Impl {
     std::optional<SentMediaTransportPacket> previous_delivery;
     std::uint64_t previous_arrival_us = 0;
 
-    void bound_queue(const SentMediaTransportPacket& packet, const MediaTransportArrival& arrival,
-                     const MediaTransportFeedbackBatch& batch, std::uint64_t ack_us) {
-        const auto& prev = timing_sample;
-        const bool ordered = packet.steady_send_us >= prev.steady_send_us
-            && arrival.receiver_steady_us >= prev.receiver_steady_us && ack_us >= prev.feedback_host_us;
-        if (!ordered || packet.send_begin_us == 0 || packet.send_begin_us > packet.steady_send_us
-            || ack_us < packet.send_begin_us || packet.rate_revision != batch.observed_rate_revision) {
-            bound_initialized = false;
-            bound_batches = 0;
-            feedback_bound_us = 0;
+    void bound_queue(std::uint64_t upper_us) {
+        const auto previous = previous_feedback_bound;
+        const bool filter_above_bound = upper_us != 0 && queue_delay_ms * 1000ULL > upper_us;
+        previous_feedback_bound = {
+            upper_us, timing_sample.steady_send_us, timing_sample.sent_rate_revision, filter_above_bound};
+        if (!filter_above_bound || !previous.filter_above_bound || previous.revision != timing_sample.sent_rate_revision
+            || timing_sample.steady_send_us < previous.send_us
+            || timing_sample.steady_send_us - previous.send_us > kQueueBoundMaxGapUs) {
             return;
         }
-        // The Host clock brackets handoff, forward path, batching and return.
-        // The extra millisecond covers the peer's timestamp quantization.
-        const double upper_us = static_cast<double>(ack_us - packet.send_begin_us) + 1000.0;
-        if (packet.rate_revision != prev.sent_rate_revision) bound_batches = 0;
-        if (!bound_initialized || packet.steady_send_us - prev.steady_send_us > 5000000) {
-            feedback_bound_us = std::max(upper_us, queue_delay_ms * 1000.0);
-            bound_batches = 0;
-            bound_initialized = true;
-        } else {
-            feedback_bound_us = 0.9 * feedback_bound_us + 0.1 * upper_us;
+
+        // Two separate batches bracket the new queue on the Host clock. Use
+        // the larger bound so a single quick ACK never clears a real queue.
+        // Smoothing the bounds by packet count would retain the same old queue
+        // as the transit filter at the one-frame-per-second protection rate.
+        const auto bound_us = std::max(previous.upper_us, upper_us);
+        const auto bound_ms = static_cast<std::uint32_t>(std::min<std::uint64_t>(120000, (bound_us + 999) / 1000));
+        timing_sample.feedback_bound_ms = bound_ms;
+        if (queue_delay_ms <= bound_ms) return;
+
+        queue_delay_ms = bound_ms;
+        timing_sample.queue_delay_ms = bound_ms;
+        const auto bounded_transit_us = minimum_smoothed_relative_transit_us + static_cast<double>(bound_us);
+        if (timing_sample.relative_transit_us <= bounded_transit_us) {
+            // The current forward sample agrees that the excess is filter
+            // memory. Remove that memory without moving the clock baseline.
+            smoothed_relative_transit_us = std::min(smoothed_relative_transit_us, bounded_transit_us);
         }
-        const auto bound_ms = static_cast<std::uint32_t>(std::min(120000.0, feedback_bound_us / 1000.0));
-        if (queue_delay_ms <= bound_ms) {
-            bound_batches = 0;
-            return;
-        }
-        if (last_bound_vote != batch.feedback_id) {
-            last_bound_vote = batch.feedback_id;
-            bound_batches = std::min(2U, bound_batches + 1);
-        }
-        if (bound_batches >= 2) queue_delay_ms = bound_ms;
     }
 
     void abandon_probe_packet(const SentMediaTransportPacket& packet) {
@@ -464,6 +460,8 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
     std::uint64_t delivered_span_us = 0;
     std::size_t delivered_span_bytes = 0;
     std::size_t batch_bytes = 0;
+    std::uint64_t batch_feedback_bound_us = 0;
+    std::size_t last_packet_bytes = 0;
     bool app_limited = true;
 
     for (const auto& arrival : feedback.arrivals) {
@@ -559,8 +557,18 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
                 impl_->queue_delay_ms = static_cast<std::uint32_t>(
                     std::min<double>(queue_us / 1000.0, 120000.0));
             }
-            const auto raw_queue_ms = impl_->queue_delay_ms;
-            impl_->bound_queue(sent, arrival, feedback, host_steady_us);
+            const auto& previous = impl_->timing_sample;
+            const bool exact_timing = sent.rate_revision == feedback.observed_rate_revision
+                && sent.send_begin_us != 0 && sent.send_begin_us <= sent.steady_send_us
+                && host_steady_us >= sent.send_begin_us && host_steady_us >= previous.feedback_host_us
+                && sent.steady_send_us >= previous.steady_send_us
+                && arrival.receiver_steady_us >= previous.receiver_steady_us;
+            // The measured interval includes handoff, the forward path and the
+            // ACK's batching/return. Include the peer's 1 ms clock quantization.
+            const auto handoff_to_feedback_us = exact_timing ? host_steady_us - sent.send_begin_us : 0;
+            batch_feedback_bound_us = exact_timing
+                ? std::min<std::uint64_t>(120000000, handoff_to_feedback_us) + 1000 : 0;
+            last_packet_bytes = handoff_to_feedback_us != 0 ? sent.wire_bytes : 0;
             impl_->clock_rate.observe(sent.steady_send_us, relative_transit_us);
             impl_->last_transit_send_us = sent.steady_send_us;
             // Fixed-size overwrite under the existing lock: no allocation or
@@ -584,9 +592,8 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
                 .queue_delay_ms = impl_->queue_delay_ms,
                 .clock_rate_ppm = impl_->clock_rate.rate() * 1000000.0,
                 .clock_rate_ready = impl_->clock_rate.ready(),
-                .raw_queue_ms = raw_queue_ms,
-                .feedback_bound_ms = static_cast<std::uint32_t>(
-                    std::min(120000.0, impl_->feedback_bound_us / 1000.0)),
+                .raw_queue_ms = impl_->queue_delay_ms,
+                .handoff_to_feedback_us = handoff_to_feedback_us,
             };
         }
         if (!blocked_by_newer_revision) {
@@ -605,6 +612,7 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
         ++impl_->ignored_feedback;
         return false;
     }
+    impl_->bound_queue(batch_feedback_bound_us);
     impl_->last_feedback_rate_revision = current_rate_revision;
     if (batch_bytes != 0 && impl_->last_feedback_host_us != 0
         && host_steady_us > impl_->last_feedback_host_us) {
@@ -617,6 +625,9 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
             delivered_span_bytes * 8000ULL / delivered_span_us,
             std::numeric_limits<std::uint32_t>::max()));
     impl_->delivery.acknowledged_batch_bytes = batch_bytes;
+    // Never credit other packets in a batched ACK to the last packet's interval.
+    impl_->delivery.matched_packet_kbps = batch_feedback_bound_us == 0 ? 0
+        : static_cast<std::uint32_t>(last_packet_bytes * 8000ULL / batch_feedback_bound_us);
     impl_->delivery.feedback_interval_us = static_cast<std::uint64_t>(impl_->feedback_intervals.quantile(0.5));
     impl_->delivery.feedback_jitter_us = static_cast<std::uint64_t>(std::max(0.0,
         impl_->feedback_intervals.quantile(0.95) - impl_->feedback_intervals.quantile(0.5)));
@@ -641,6 +652,8 @@ MediaTransportEstimate MediaTransportEstimator::snapshot(
         && impl_->timing_sample.sent_rate_revision == impl_->last_feedback_rate_revision) {
         result.matched_feedback_id = result.feedback_sample_id;
         result.bounded_queue_excess_ms = impl_->timing_sample.raw_queue_ms - impl_->queue_delay_ms;
+    } else {
+        result.matched_packet_kbps = 0;
     }
     result.rate_revision = impl_->last_feedback_rate_revision;
     result.acknowledged_bitrate_kbps = impl_->acknowledged_bitrate_kbps;
@@ -701,7 +714,8 @@ std::string format_media_transport_timing_sample(
          << " clock_ppm=" << sample.clock_rate_ppm
          << " clock_ready=" << (sample.clock_rate_ready ? 1 : 0)
          << " raw_queue_ms=" << sample.raw_queue_ms
-         << " feedback_bound_ms=" << sample.feedback_bound_ms;
+         << " feedback_bound_ms=" << sample.feedback_bound_ms
+         << " handoff_to_feedback_us=" << sample.handoff_to_feedback_us;
     return line.str();
 }
 
@@ -732,10 +746,7 @@ void MediaTransportEstimator::reset() {
     impl_->smoothed_relative_transit_us = 0.0;
     impl_->minimum_smoothed_relative_transit_us = 0.0;
     impl_->clock_rate = {};
-    impl_->bound_batches = 0;
-    impl_->last_bound_vote = 0;
-    impl_->bound_initialized = false;
-    impl_->feedback_bound_us = 0.0;
+    impl_->previous_feedback_bound = {};
     impl_->last_transit_send_us = 0;
     impl_->acknowledged_bitrate_kbps = 0;
     impl_->loss_per_mille = 0;

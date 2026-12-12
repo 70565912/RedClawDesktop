@@ -644,7 +644,11 @@ bool RemoteInputSession::enqueue_batch(
         if (error) *error = "workspace_transfer_busy";
         return false;
     }
+    (void)expire_lease(now_ms);
     if (state_ != RemoteInputSessionState::kActive || !authorized_) {
+        if (authorized_ && pause_reason_ == RemoteInputPauseReason::kLeaseExpired) {
+            last_received_sequence_ = (std::max)(last_received_sequence_, sequence);
+        }
         ++stats_.rejected_batches;
         if (error != nullptr) {
             *error = "remote input session is not active";

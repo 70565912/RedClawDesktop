@@ -14,6 +14,7 @@ Applies to `docs/**`.
 - `docs/runtime/MODULE_KANBAN.md` is the single source for module task status.
 - `docs/runtime/MODULE_PLAYBOOKS/<module>.md` stores module-specific acceptance criteria and tests.
 - `docs/logs/DEVLOG.md` stores phase-level summaries and handoff notes.
+- Root `PROGRESS.md` stores the date and a short summary. The entry body is the linked file in `docs/progress/`.
 
 ## Documentation Change Rules
 

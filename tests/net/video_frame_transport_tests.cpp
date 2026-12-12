@@ -527,6 +527,20 @@ bool test_pacer_deadline_accounts_for_whole_frame_pacing() {
             && infeasible_budget.deadline_ms
                 == redclaw::net::kMediaPacerMaximumFrameDeadlineMs,
         "a frame that cannot finish inside the bounded window must fail preflight") && ok;
+    const auto slow_still = redclaw::net::resolve_media_pacer_frame_budget(
+        400000, 256, 8, true, true);
+    const auto slow_recovery = redclaw::net::resolve_media_pacer_frame_budget(
+        400000, 256, 8, true, false);
+    ok = expect_true(
+        slow_still.feasible
+            && slow_still.pacing_duration_ms == 12500
+            && slow_still.deadline_ms == 12750,
+        "one settled-desktop IDR may use the longer still deadline") && ok;
+    ok = expect_true(
+        !slow_recovery.feasible
+            && slow_recovery.deadline_ms
+                == redclaw::net::kMediaPacerRecoveryFrameDeadlineMs,
+        "the same slow IDR stays infeasible on the live recovery deadline") && ok;
     ok = expect_true(
         redclaw::net::kEncodedVideoReassemblyTimeoutMs
             > redclaw::net::kMediaPacerMaximumFrameDeadlineMs,

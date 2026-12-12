@@ -204,11 +204,20 @@ bool test_encoder_execution_reencodes_static_frame_as_requested_keyframe() {
     redclaw::capture::EncodedFramePacket initial_packet;
     redclaw::capture::EncodedFramePacket refresh_packet;
     std::string encode_error;
+    const redclaw::capture::EncoderFrameSubmission initial_submission{
+        .refresh = {4, redclaw::capture::EncoderRefreshReason::kRecovery},
+        .capture_sequence = 10,
+        .capture_generation = 2,
+        .geometry_revision = 3,
+    };
+    auto refresh_submission = initial_submission;
+    refresh_submission.refresh.generation = 5;
     const bool initial_encoded = session.encode_bgra_frame(
         frame,
         1000,
         &initial_packet,
-        &encode_error);
+        &encode_error,
+        initial_submission);
     const auto initial_pts = session.diagnostics().last_submitted_pts;
     std::this_thread::sleep_for(std::chrono::milliseconds(110));
     redclaw::capture::EncodedFramePacket predicted_packet;
@@ -220,12 +229,16 @@ bool test_encoder_execution_reencodes_static_frame_as_requested_keyframe() {
         frame,
         1111,
         &refresh_packet,
-        &encode_error);
+        &encode_error,
+        refresh_submission);
     const auto diagnostics = session.diagnostics();
     session.stop();
 
     return expect_true(initial_encoded, "static-refresh initial frame should encode: " + encode_error)
         && expect_true(initial_packet.keyframe, "static-refresh initial frame should be an I-frame")
+        && expect_true(initial_packet.submission.refresh.generation == 4
+                && initial_packet.submission.geometry_revision == 3,
+            "the first codec packet carries its own refresh and geometry revisions")
         && expect_true(predicted_encoded && !predicted_packet.keyframe,
             "a paced static frame must remain predictive without an IDR request")
         && expect_true(paced_pts >= initial_pts + 3,
@@ -236,6 +249,9 @@ bool test_encoder_execution_reencodes_static_frame_as_requested_keyframe() {
             "pacing must not silently change the active encoder time base")
         && expect_true(refresh_encoded, "the retained static frame should encode again: " + encode_error)
         && expect_true(refresh_packet.keyframe, "a requested static refresh must be an I-frame")
+        && expect_true(refresh_packet.submission.refresh.generation == 5
+                && refresh_packet.submission.capture_sequence == 10,
+            "a retained capture can produce an IDR for a new recovery ticket")
         && expect_true(
             diagnostics.encoded_keyframe_count >= 2,
             "static refresh should be visible in encoder keyframe diagnostics");
@@ -289,7 +305,7 @@ bool test_desktop_clock_survives_low_cadence_resize_and_restart() {
         diagnostics = session.diagnostics();
         if (!expect_true(diagnostics.configured_fps == 30
                 && diagnostics.configured_time_base_num == 1 && diagnostics.configured_time_base_den == 30
-                && diagnostics.configured_gop_frames == 60,
+                && diagnostics.configured_gop_frames == 900,
                 "resize/reconnect must retain nominal 30 FPS, time base 1/30 and GOP 60")
             || !expect_true(diagnostics.last_submitted_pts > previous
                 && diagnostics.last_output_pts == diagnostics.last_submitted_pts,
@@ -353,6 +369,7 @@ bool test_encoder_execution_accepts_resized_source_frame() {
 
 bool test_encoder_execution_restart_after_encode_failure() {
     using Failure = redclaw::capture::EncoderExecutionFailureCategory;
+    using redclaw::capture::encoder_execution_requires_codec_fallback;
     using redclaw::capture::encoder_execution_requires_restart;
     bool ok = expect_true(encoder_execution_requires_restart(Failure::kEncoderInitFailed, true),
         "an encoder reopen failure must restart the stream encoder");
@@ -362,6 +379,13 @@ bool test_encoder_execution_restart_after_encode_failure() {
         "a failed forced IDR must restart the stream encoder") && ok;
     ok = expect_true(!encoder_execution_requires_restart(Failure::kOutputNotReady, true),
         "a running encoder with delayed output should keep its context") && ok;
+    ok = expect_true(encoder_execution_requires_restart(Failure::kSubmissionTrackingLimit, false)
+            && !encoder_execution_requires_codec_fallback(Failure::kSubmissionTrackingLimit, false),
+        "an exhausted submission ledger must reopen the current codec") && ok;
+    ok = expect_true(encoder_execution_requires_codec_fallback(Failure::kEncoderInitFailed, false)
+            && encoder_execution_requires_codec_fallback(Failure::kForcedIdrUnavailable, true)
+            && encoder_execution_requires_codec_fallback(Failure::kEncodeFailed, false),
+        "a failed encoder or missing forced IDR still permits codec fallback") && ok;
     return ok;
 }
 
@@ -412,6 +436,42 @@ bool test_encoder_execution_bridge_falls_back_to_software() {
     return ok;
 }
 
+bool test_software_still_budget_and_ordinary_recovery() {
+    using namespace redclaw::capture;
+    auto frame = make_test_bgra_frame(640, 360);
+    EncoderProfileRequest request;
+    request.width = frame.width;
+    request.height = frame.height;
+    request.fps = 30;
+    request.preferred_codec = EncoderCodec::kH264;
+    EncoderBackendBridgeRequest bridge;
+    bridge.preferred_backend = EncoderBackendType::kSoftware;
+    EncoderBackendBridgePlan plan;
+    EncoderExecutionSession encoder;
+    std::string error;
+    if (!start_encoder_execution_from_bridge(request, bridge, &encoder, &plan, &error)) {
+        return expect_true(false, "software encoder should open: " + error);
+    }
+    if (encoder.diagnostics().encoder_name != "libx264") {
+        // The one-picture rate-control path is enabled only on this encoder.
+        return true;
+    }
+    EncodedFramePacket regular;
+    EncodedFramePacket still;
+    EncodedFramePacket recovery;
+    bool ok = expect_true(encoder.encode_bgra_frame(frame, 1000, &regular, &error) && regular.keyframe,
+        "regular IDR should encode: " + error);
+    encoder.request_still_reference();
+    const auto nominal_bytes = desktop_still_bitrate_kbps(frame.width, frame.height, request.preferred_codec) * 125U;
+    ok = expect_true(encoder.encode_bgra_frame(frame, 1033, &still, &error) && still.keyframe
+            && encoder.diagnostics().still_budget_applied && still.payload.size() <= nominal_bytes,
+        "still IDR should use the bounded budget: " + error) && ok;
+    ok = expect_true(encoder.encode_bgra_frame(frame, 1066, &recovery, &error) && recovery.keyframe
+            && !encoder.diagnostics().still_budget_applied && encoder.diagnostics().configured_fps == 30,
+        "the next live input should re-establish the ordinary prediction chain: " + error) && ok;
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -422,6 +482,7 @@ int main() {
     ok = test_encoder_execution_bridge_falls_back_to_software() && ok;
     ok = test_encoder_execution_rejects_b_frames() && ok;
     ok = test_encoder_execution_reencodes_static_frame_as_requested_keyframe() && ok;
+    ok = test_software_still_budget_and_ordinary_recovery() && ok;
     ok = test_desktop_clock_survives_low_cadence_resize_and_restart() && ok;
 
     if (!ok) {

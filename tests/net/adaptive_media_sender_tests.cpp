@@ -105,6 +105,84 @@ TEST(AdaptivePacing, RationalCadenceDoesNotAccumulateMillisecondRounding) {
     }
 }
 
+TEST(AdaptivePacing, CaptureCadenceCapsReadyFramesAndAllowsAnImmediateRestart) {
+    redclaw::session::FrameCadence cadence;
+    std::uint32_t captured = 0;
+    for (std::uint64_t now_ms = 1000; now_ms < 3000; ++now_ms) {
+        if (now_ms >= cadence.due_ms()) {
+            ++captured;
+            cadence.advance(now_ms, 30);
+        }
+    }
+    EXPECT_EQ(captured, 60U);
+    ASSERT_GT(cadence.due_ms(), 2999U);
+
+    // A recovery or geometry change can take the first frame of a new cadence immediately.
+    cadence.reset();
+    EXPECT_EQ(cadence.due_ms(), 0U);
+    cadence.advance(2999, 30);
+    EXPECT_EQ(cadence.due_ms(), 3033U);
+}
+
+TEST(AdaptivePacing, EncodeUpshiftReplacesTheOldDeadlineWithoutSendingInABurst) {
+    redclaw::session::FrameCadence cadence;
+    cadence.advance(4614, 1);
+    EXPECT_EQ(cadence.due_ms(1), 5614U);
+    EXPECT_EQ(cadence.due_ms(13), 4691U);
+
+    cadence.advance(4860, 13);
+    EXPECT_EQ(cadence.due_ms(13), 4937U);
+    EXPECT_EQ(cadence.due_ms(1), 4937U);
+    EXPECT_EQ(cadence.due_ms(26), 4899U);
+}
+
+TEST(AdaptivePacing, MediaUpshiftDoesNotWaitForThePreviousOneFpsSlot) {
+    using namespace std::chrono_literals;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<std::uint64_t> send_times;
+    DesktopMediaSendPacer pacer;
+    ASSERT_TRUE(pacer.start(
+        [](std::span<const std::uint8_t>) { return MediaPacerSendResult{.accepted = true}; },
+        [] { return MediaPacerTransportState{.open = true}; },
+        [&](const SentMediaTransportPacket& packet) {
+            {
+                std::lock_guard lock(mutex);
+                send_times.push_back(packet.steady_send_us);
+            }
+            ready.notify_one();
+        }, {}));
+    MediaCongestionDecision policy;
+    policy.decision_revision = 1;
+    policy.pacing_bitrate_kbps = 12000;
+    policy.in_flight_limit_bytes = 16 * 1024;
+    pacer.update_policy(policy, 10, 0);
+    const auto submit_frame = [&](std::uint64_t id, std::uint32_t fps) {
+        PacedEncodedVideoFrame frame;
+        frame.frame_id = frame.rate_revision = id;
+        frame.codec = 1;
+        frame.width = 640;
+        frame.height = 360;
+        frame.target_fps = fps;
+        frame.target_bitrate_kbps = 1000;
+        frame.keyframe = true;
+        frame.payload.resize(320);
+        return pacer.submit(std::move(frame));
+    };
+    ASSERT_TRUE(submit_frame(1, 1));
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 1500ms, [&] { return send_times.size() == 1; }));
+    }
+    ASSERT_TRUE(submit_frame(2, 18));
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 1500ms, [&] { return send_times.size() == 2; }));
+        EXPECT_GE(send_times[1] - send_times[0], 50000U);
+        EXPECT_LT(send_times[1] - send_times[0], 800000U);
+    }
+}
+
 TEST(AdaptivePacing, ProbeBoundaryDoesNotPauseOrdinaryMedia) {
     using namespace std::chrono_literals;
     DesktopMediaSendPacer pacer;
@@ -158,6 +236,153 @@ TEST(AdaptivePacing, ProbeBoundaryDoesNotPauseOrdinaryMedia) {
     EXPECT_GT(packets.load(), 2U);
     EXPECT_GT(telemetry.probe_end_sequence, 0U);
     EXPECT_EQ(telemetry.deadline_drops, 0U);
+}
+
+TEST(AdaptivePacing, LateCadenceRequestWaitsForAFullTrainWithinTheByteLimit) {
+    using namespace std::chrono_literals;
+    MediaCongestionDecision policy;
+    policy.decision_revision = 1;
+    policy.pacing_bitrate_kbps = 3200;
+    policy.in_flight_limit_bytes = 65536;
+    std::vector<SentMediaTransportPacket> sent;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::uint64_t completed = 0;
+    DesktopMediaSendPacer pacer;
+    ASSERT_TRUE(pacer.start(
+        [](std::span<const std::uint8_t>) { return MediaPacerSendResult{.accepted = true}; },
+        [&] {
+            if (policy.decision_revision == 1) {
+                // The first frame has already been packetized as a single packet.
+                ++policy.decision_revision;
+                policy.recovery_probe.generation = 7;
+                policy.recovery_probe.phase = MediaRecoveryProbePhase::kProbing;
+                policy.recovery_probe.wire_budget_bytes = 16384;
+                policy.recovery_probe.baseline_rate_kbps = 3200;
+                policy.recovery_probe.cadence_probe_kbps = 1600;
+                pacer.update_policy(policy, 10, 0);
+            }
+            return MediaPacerTransportState{.open = true};
+        },
+        [&](const SentMediaTransportPacket& packet) { sent.push_back(packet); },
+        [&](const MediaPacerFrameEvent& event) {
+            if (event.type == MediaPacerFrameEventType::kSent) {
+                std::lock_guard lock(mutex);
+                completed = event.frame_id;
+                ready.notify_one();
+            }
+        }));
+    pacer.update_policy(policy, 10, 0);
+    for (unsigned id = 1; id <= 2; ++id) {
+        PacedEncodedVideoFrame frame;
+        frame.frame_id = id;
+        frame.rate_revision = frame.codec = 1;
+        frame.width = 640;
+        frame.height = 360;
+        frame.target_fps = 5;
+        frame.target_bitrate_kbps = 3200;
+        frame.keyframe = id == 1;
+        frame.payload.resize(id == 1 ? 8000 : 18000);
+        ASSERT_TRUE(pacer.submit(std::move(frame)));
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 2s, [&] { return completed == id; }));
+        if (id == 1) {
+            EXPECT_EQ(pacer.telemetry().probe_end_sequence, 0U);
+            EXPECT_EQ(pacer.telemetry().probe_packets_sent, 0U);
+        }
+    }
+    EXPECT_EQ(pacer.telemetry().probe_packets_sent, 2U);
+    pacer.stop();
+    ASSERT_GE(sent.size(), 3U);
+    EXPECT_EQ(sent[0].probe_generation, 0U);
+    EXPECT_EQ(sent[1].probe_generation, 7U);
+    EXPECT_EQ(sent[2].probe_generation, 7U);
+    EXPECT_LE(sent[1].wire_bytes + sent[2].wire_bytes, 16384U);
+    EXPECT_EQ(sent.back().probe_generation, 0U);
+}
+
+TEST(AdaptivePacing, SmallCadenceProbeReassemblesOneRealFrameWithABoundedTrain) {
+    using namespace std::chrono_literals;
+    EncodedVideoFrameReassembler reassembler;
+    std::vector<std::uint8_t> assembled;
+    std::vector<SentMediaTransportPacket> sent;
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool complete = false;
+    DesktopMediaSendPacer pacer;
+    ASSERT_TRUE(pacer.start(
+        [&](std::span<const std::uint8_t> bytes) {
+            EncodedVideoFragmentView fragment;
+            if (!parse_encoded_video_fragment(bytes, &fragment)) {
+                return MediaPacerSendResult{};
+            }
+            auto result = reassembler.push(fragment, fragment.transport_sequence);
+            if (result.status == EncodedVideoReassemblyStatus::kComplete) {
+                assembled = std::move(result.frame.payload);
+            }
+            return MediaPacerSendResult{.accepted = true};
+        },
+        [] { return MediaPacerTransportState{.open = true}; },
+        [&](const SentMediaTransportPacket& p) { sent.push_back(p); },
+        [&](const MediaPacerFrameEvent& e) {
+            if (e.type == MediaPacerFrameEventType::kSent) {
+                std::lock_guard lock(mutex);
+                complete = true;
+                ready.notify_one();
+            }
+        }));
+    MediaCongestionDecision policy;
+    policy.decision_revision = 1;
+    policy.pacing_bitrate_kbps = 3196;
+    policy.in_flight_limit_bytes = 16384;
+    policy.recovery_probe.generation = 4;
+    policy.recovery_probe.phase = MediaRecoveryProbePhase::kProbing;
+    policy.recovery_probe.wire_budget_bytes = 16384;
+    policy.recovery_probe.baseline_rate_kbps = 200;
+    policy.recovery_probe.recovery = false;
+    policy.recovery_probe.cadence_probe_kbps = 125;
+    pacer.update_policy(policy, 10, 0);
+    PacedEncodedVideoFrame frame;
+    frame.frame_id = frame.rate_revision = frame.codec = 1;
+    frame.width = 640;
+    frame.height = 360;
+    frame.target_fps = 1;
+    frame.target_bitrate_kbps = 3196;
+    frame.keyframe = true;
+    const std::vector<std::uint8_t> payload(320, 0x6d);
+    frame.payload = payload;
+    ASSERT_TRUE(pacer.submit(std::move(frame)));
+    {
+        std::unique_lock lock(mutex);
+        EXPECT_TRUE(ready.wait_for(lock, 2s, [&] { return complete; }));
+    }
+    const auto telemetry = pacer.telemetry();
+    pacer.stop();
+    EXPECT_EQ(assembled, payload);
+    ASSERT_EQ(sent.size(), 4U);
+    for (const auto& packet : sent) {
+        EXPECT_EQ(packet.probe_generation, policy.recovery_probe.generation);
+    }
+    MediaTransportEstimator estimator;
+    MediaTransportFeedbackBatch feedback{1, 1, {}};
+    for (std::size_t i = 0; i < sent.size(); ++i) {
+        if (i != 0) {
+            const auto gap_us = (sent[i - 1].wire_bytes * 8000ULL
+                + policy.recovery_probe.cadence_probe_kbps - 1) / policy.recovery_probe.cadence_probe_kbps;
+            EXPECT_GE(sent[i].send_begin_us, sent[i - 1].send_begin_us + gap_us);
+        }
+        ASSERT_TRUE(estimator.record_sent(sent[i]));
+        feedback.arrivals.push_back({sent[i].transport_sequence, sent[i].send_begin_us + 8000000});
+    }
+    const auto feedback_us = sent.back().steady_send_us + 10000;
+    ASSERT_TRUE(estimator.apply_feedback(feedback, feedback_us, 1));
+    const auto estimate = estimator.snapshot(feedback_us, 10);
+    EXPECT_TRUE(estimate.probe_rate_valid);
+    EXPECT_EQ(estimate.probe_generation, policy.recovery_probe.generation);
+    EXPECT_LE(estimate.probe_delivery_bitrate_kbps, policy.recovery_probe.cadence_probe_kbps * 2);
+    EXPECT_EQ(telemetry.probe_end_sequence, sent.back().transport_sequence);
+    EXPECT_EQ(telemetry.probe_packets_sent, 4U);
+    EXPECT_LE(telemetry.probe_wire_bytes, policy.recovery_probe.wire_budget_bytes);
 }
 
 TEST(AdaptivePacing, KeyframeHistoryAndReceiverEchoDoNotBuildLatency) {
@@ -655,6 +880,67 @@ TEST(AdaptiveController, NetworkCongestionStillDrainsBelowFloorAndFloorRestoresA
     d = controller.update(s);
     EXPECT_EQ(d.pacing_bitrate_kbps, floor_kbps);
     EXPECT_EQ(d.cap_reason, "demand_floor_restored");
+}
+
+TEST(AdaptiveController, SevereQueueAndAckStallReserveMediaHeadroomForControl) {
+    MediaCongestionController controller;
+    auto sample = hevc_application_limited_sample(3000);
+    sample.media_channel_open = true;
+    sample.demand.target_fps = 8;
+    sample.transport.feedback_sample_id = 10;
+    (void)controller.update(sample);
+
+    sample.now_steady_ms += 800;
+    sample.transport.feedback_fresh = false;
+    sample.transport.feedback_age_ms = 800;
+    sample.transport.expired_in_flight_packets = 12;
+    const auto drain = controller.update(sample);
+    EXPECT_EQ(drain.cap_reason, "protect_control_path");
+    EXPECT_EQ(drain.pacing_bitrate_kbps, 128U);
+    EXPECT_EQ(drain.budget_target_fps, 1U);
+    EXPECT_TRUE(drain.budget_cut);
+    EXPECT_FALSE(drain.probe);
+
+    sample.now_steady_ms += 200;
+    sample.transport.feedback_fresh = true;
+    sample.transport.feedback_sample_id += 1;
+    const auto without_ping = controller.on_feedback(sample.transport, sample.demand, sample.now_steady_ms);
+    EXPECT_EQ(without_ping.pacing_bitrate_kbps, 128U);
+
+    sample.demand.target_fps = 1;
+    sample.transport.feedback_age_ms = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        sample.now_steady_ms += 1000;
+        ++sample.rtt_sample_id;
+        sample.rtt_ack_steady_ms = sample.now_steady_ms;
+        ++sample.transport.feedback_sample_id;
+        (void)controller.update(sample);
+    }
+    sample.now_steady_ms += 2500;
+    ++sample.rtt_sample_id;
+    sample.rtt_ack_steady_ms = sample.now_steady_ms;
+    EXPECT_GT(controller.update(sample).pacing_bitrate_kbps, 128U);
+}
+
+TEST(AdaptiveController, FreshSevereControlRttReservesCapacityBeforeMediaFeedbackStalls) {
+    MediaCongestionController controller;
+    auto sample = hevc_application_limited_sample(2400);
+    sample.media_channel_open = true;
+    sample.demand.target_fps = 30;
+    sample.rtt_ack_steady_ms = sample.now_steady_ms;
+    (void)controller.update(sample);
+
+    sample.now_steady_ms += 1000;
+    ++sample.rtt_sample_id;
+    sample.rtt_ack_steady_ms = sample.now_steady_ms;
+    sample.rtt_queue_delay_ms = 355;
+    const auto decision = controller.update(sample);
+    EXPECT_EQ(decision.cap_reason, "protect_control_path");
+    EXPECT_EQ(decision.pacing_bitrate_kbps, 128U);
+    EXPECT_EQ(decision.in_flight_limit_bytes, 16U * 1024U);
+    EXPECT_EQ(decision.budget_target_fps, 1U);
+    EXPECT_TRUE(decision.budget_cut);
+    EXPECT_FALSE(decision.probe);
 }
 
 TEST(AdaptiveController, ConfirmedRttPressureEscalatesLatchedLocalBackpressure) {

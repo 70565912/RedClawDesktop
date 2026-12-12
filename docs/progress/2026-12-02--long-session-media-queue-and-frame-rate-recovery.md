@@ -1,0 +1,23 @@
+[返回进度索引](../../PROGRESS.md)
+
+## 2026-12-02 — Long-session media queue and frame-rate recovery
+
+
+A subsequent physical run on the merged build reproduced a separate disconnect case. The last media ACK stayed the same while the native send queue reached 356,758 bytes. Ten one-second decisions took the target from 30 to 1 FPS. After the Controller reconnected, the same Host process kept that target even with fresh feedback and an empty send queue. One later ten-second window captured 60 FPS and sent 3 FPS. The reconnect fix resets the peer cadence and playback pressure and retains the running encoder profile. The Host also logs the decoded and presented totals reported by the Controller so both connection windows can be measured.
+
+The revised Windows Debug candidate passed four focused CTest suites, including the ten queue readings with interleaved stale callbacks. Replaying those readings against compiled congestion controllers from the merged revision and the candidate yielded 1 and 27 FPS respectively. After deployment the physical Controller reported 558 additional presentations over 19.99 seconds (27.9 FPS) during its first connection.
+
+The physical Controller then reconnected to the same running Host. The Host observed the original connection close and DHT generation 2 enter streaming. Its target returned from 26 FPS before the disconnect to 30 FPS in the new session. Between 15:10:05 and 15:10:15 the Controller reported 280 additional decoded and presented frames in 10.015 seconds (28.0 FPS). The Host reported zero encoding and send failures in that window. At 15:10:25 the Controller reported playback paused, and its presentation counter held at 657 while the Host continued sending. The Controller Agent subsequently confirmed that the playback window was minimized with another window in the foreground. No additional 20-second visible interval was measured.
+
+The previous estimator reported 215 ms of queue both for a 216 ms clock offset across a two-hour feedback gap and for 216 ms of real forward queuing. The Host now compares transit with matched feedback bounds. Sparse media can use an available feedback slot immediately. For peers that batch acknowledgements, a one-FPS trial can use the confirmed pacing budget when other transport and playback observations are healthy. A failed trial rolls back and waits before retrying. Physical cross-site long-session qualification remains open.
+
+Windows Debug built and four focused CTest suites passed. The first test run exposed a capture-reset scheduling regression when an arrival timestamp predates the last feedback flush. The recorder now also bounds the deadline from that arrival. In a modeled replay using the 290-second field sample and healthy active playback, the raw signal and the feedback bound alone both held at 1 FPS. With verified one-step trials the target reached 2 FPS at second 4, 4 at second 24 and 30 at second 284. The deterministic tests preserve real 216 ms forward queues, exercise rollback when the additional frames do not reach presentation, and preserve conservative behavior for ambiguous older-peer timing.
+
+An isolated local DHT GUI pair used the initial candidate Host and the previous Controller. After exposing the test playback window and refreshing display activity, the strict desktop capture run passed. It recorded zero synthetic frames, HEVC hardware decode, 331 GUI presentations and zero GUI decode or present failures. The laptop switched from Controller to the tested Host package. The new Host published its current DHT generation. Remote visual and overnight acceptance remain open.
+
+During a subsequent physical two-machine session the laptop Host reported streaming, with transmitted frames advancing from 3,368 to 4,466. The applied target was 30 FPS. Receiver decode samples reached 27–28 FPS and the Host reported zero encoding and transmission failures. This sample covers active streaming; overnight behavior and the operator's picture-quality comparison remain open.
+
+PR #21 review reproduced two additional Host-side timing cases. Presentation-aware peers now confirm each recovery increase even when a prompt ACK makes the network stable. One bounded feedback batch can wait for the serial sender to register its in-progress handoff, preserving the original ACK time and batch identity. Feedback predating handoff cannot acknowledge a future packet, and reconnect discards pending feedback.
+
+The Controller publishes GUI progress every 250 ms. A frame-ID gap at one sample can coexist with full delivery. Recovery trials now use decoded and presented throughput over the observation window, including when testing with delayed ACKs.
+

@@ -1,7 +1,8 @@
 # Module Kanban
 
+Updated: 2026-12-11
 
-Updated: 2026-12-08
+M06-T01 is in progress. The December 11 fix for the retained 5 FPS ceiling passed the Debug build, the residual-queue regression and the dual-machine motion baseline. Physical impairment and input recovery remain pending after cancellation of the elevation request. The earlier R6 merge and temporary SDK 0.2.1 pin are recorded in the [merge handoff](../progress/2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff.md#2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff).
 
 This board tracks public project status. Detailed machine-specific evidence stays outside the repository. The v0.1.9 Developer Preview is published from `8c1c1d0`, with Release build, final coverage of 126 automatic suites after targeted test-fixture repairs, verified GitHub assets and passing cloud package smoke. Local Debug is updated and reconnected with a verified rollback bundle. The original source CI stopped before compilation on an AMD AMF archive hash mismatch; the verified dependency overlay below repairs that download while retaining integrity checks. The preceding v0.1.8 checkpoint has verified Release build, all 125 automatic CTest suites and local/GitHub package smoke. v0.1.7 remains the preceding navigation/input repair; v0.1.6 remains the optimization release and v0.1.5 the audio release. v0.1.4 remains the 2026-09-22 package. v0.1.3 remains the 2026-09-20 combined package; the operator selected current main and superseded the separate v0.1.2-first plan on 2026-09-20.
 
@@ -17,7 +18,9 @@ Validation routing follows the [automated-only release matrix](../testing/test-m
 
 ## M01 Capture
 
-Updated: 2026-10-18
+Updated: 2026-12-08
+
+Host full-frame capture runs at up to 30 FPS ahead of texture copy and readback. Local Debug, four focused suites and a matched physical A/B passed. Native texture copies dropped from 55.02 to 30.02 per second with Controller presentation near 29.9 FPS. See [fixed-scene A/B evidence](../progress/2026-12-08--host-full-frame-capture-budget-m01.md#2026-12-08--host-full-frame-capture-budget-m01).
 
 FFmpeg source-CI compatibility (2026-10-18): use the public pixel-format capability query on FFmpeg 8+ and retain the legacy branch for older supported headers, fixing the FFmpeg 9 compile failure. Format preference and fallback remain unchanged. The existing encoder-execution regression and the repair commit's Windows `ci-unit-tests` check are the acceptance gates; see the development log.
 
@@ -30,17 +33,17 @@ FFmpeg source-CI compatibility (2026-10-18): use the public pixel-format capabil
 
 Updated: 2026-12-01
 
-M02-T03 follow-up: Intel QSV HEVC capture and GPU color conversion implemented locally. See [progress](../../PROGRESS.md#2026-12-01--qsv-hevc-desktop-gpu-input).
+M02-T03 follow-up: Intel QSV HEVC capture and GPU color conversion implemented locally. See [progress](../progress/2026-12-01--qsv-hevc-desktop-gpu-input.md#2026-12-01--qsv-hevc-desktop-gpu-input).
 
-Host HEVC target and floor now use 80% of the H.264 budget. See [progress](../../PROGRESS.md#2026-12-01--hevc-bitrate-budget).
+Host HEVC target and floor now use 80% of the H.264 budget. See [progress](../progress/2026-12-01--hevc-bitrate-budget.md#2026-12-01--hevc-bitrate-budget).
 
 - `M02-T01` H.264/HEVC encode/decode pipeline with hardware selection — done.
 - `M02-T02` Broader hardware/driver compatibility matrix — in-progress.
 - `M02-T03` HEVC preferred with negotiated H.264 fallback ([D10](../../DECISIONS.md#d10--hevc-is-preferred-when-both-peers-have-hardware-hevc-h264-stays-the-fallback)) — in-review. Implementation and automated tests are on branch `cursor/hevc-preferred-codec-5649`. The pacing fix passed Ryan's retest. The Controller decode/present decoupling, the HEVC decode-overload fallback, the display-adapter-only HEVC probe, the HD 530 shared-texture bind-flag fix, and the fixes for the seven Codex review findings (2026-11-12) are on the branch but have not run on his laptop yet. On-device checks and the [bitrate measurement](../testing/hevc-bitrate-measurement.md) are still pending.
 
-Local pause-decode follow-up for M02-T03 — implemented, local Debug build + 8 focused CTest suites + 2 receiver/visibility cases passed. Native-window teardown regression fixed: final Debug product/UI builds, all 12 D3D11 UI cases and 10 repetitions of the crash case plus both visibility cases passed; device evaluation pending. Review P1 1–6, optional capacity validity, deferred 4.4 hook and one conservative HEVC trial remain intact. See [PROGRESS](../../PROGRESS.md#2026-11-12--pause-controller-decode-while-presentation-is-paused-m02-t03) and [PR #10 checklist](../testing/hevc-bitrate-measurement.md#pr-10-playback-pause-acceptance-checklist).
+Local pause-decode follow-up for M02-T03 — implemented, local Debug build + 8 focused CTest suites + 2 receiver/visibility cases passed. Native-window teardown regression fixed: final Debug product/UI builds, all 12 D3D11 UI cases and 10 repetitions of the crash case plus both visibility cases passed; device evaluation pending. Review P1 1–6, optional capacity validity, deferred 4.4 hook and one conservative HEVC trial remain intact. See [PROGRESS](../progress/2026-11-12--pause-controller-decode-while-presentation-is-paused-m02-t03.md#2026-11-12--pause-controller-decode-while-presentation-is-paused-m02-t03) and [PR #10 checklist](../testing/hevc-bitrate-measurement.md#pr-10-playback-pause-acceptance-checklist).
 
-Local PR #10 review fixes for M02-T03 cover static-desktop recovery, D3D11 coverage and adapter eligibility, codec restart, and pacing. The second re-review fixes add last-picture resume for old Hosts, recovery identity checks, strict HEVC IDR validation, current capability stamping and complete bitrate evidence. D11 and on-device verification remain pending. See [PROGRESS](../../PROGRESS.md#pr-10-second-round-re-review-fixes-m02-t03).
+Local PR #10 review fixes for M02-T03 cover static-desktop recovery, D3D11 coverage and adapter eligibility, codec restart, and pacing. The second re-review fixes add last-picture resume for old Hosts, recovery identity checks, strict HEVC IDR validation, current capability stamping and complete bitrate evidence. D11 and on-device verification remain pending. See [PROGRESS](../progress/2026-11-12--pause-controller-decode-while-presentation-is-paused-m02-t03.md#pr-10-second-round-re-review-fixes-m02-t03).
 
 ## M03 Security
 
@@ -54,11 +57,13 @@ Local PR #10 review fixes for M02-T03 cover static-desktop recovery, D3D11 cover
 
 ## M05 Input
 
-Updated: 2026-11-18
+Updated: 2026-12-08
 
-Planned display switch and control readiness (2026-11-18, M05-T01) — preserve control during the first-frame wait and refresh the button after presentation. Both endpoints record the first pause for the separate idle-exit investigation. See [progress](../../PROGRESS.md#2026-11-18--display-switch-and-control-readiness-m05-t01).
+Network pause recovery (2026-12-08, M05-T01) passed local build and focused recovery checks. A controlled pause in Controller lease renewals expired the lease on the upgraded physical pair. The Controller kept Start intent and resumed input forwarding after Host confirmation in the same session. See [validation and live test conditions](../progress/2026-12-08--remote-input-recovery-after-transport-pauses-m05-t01.md#2026-12-08--remote-input-recovery-after-transport-pauses-m05-t01).
 
-Recovery prompt input stall (2026-11-09, M05-T03) — fixed the prompt's modal caption path and added a user-triggered close request for the original window. Local Debug validation passes. The broader historical input incident remains open. See [progress and validation](../../PROGRESS.md#2026-11-09--host-input-recovery-prompt-m05-t03).
+Planned display switch and control readiness (2026-11-18, M05-T01) — preserve control during the first-frame wait and refresh the button after presentation. Both endpoints record the first pause for the separate idle-exit investigation. See [progress](../progress/2026-11-18--display-switch-and-control-readiness-m05-t01.md#2026-11-18--display-switch-and-control-readiness-m05-t01).
+
+Recovery prompt input stall (2026-11-09, M05-T03) — fixed the prompt's modal caption path and added a user-triggered close request for the original window. Local Debug validation passes. The broader historical input incident remains open. See [progress and validation](../progress/2026-11-09--host-input-recovery-prompt-m05-t03.md#2026-11-09--host-input-recovery-prompt-m05-t03).
 
 Controller interruption repair (2026-10-29, M05) — scoped repair, build, regression and rolling deployment complete; planned continuity validation cancelled by the operator. Historical Host counters isolate the 64-message ingress inbox, with session queue peak 17 and unchanged rejects. Coalesce consecutive same-epoch/geometry absolute motion or empty syncs; retain critical ordering and overflow fail-closed behavior. Suspend periodic syncs during shared transfers after one release, fixing reproduced ACK exhaustion; emit its actual cause. Preserve an existing pause reason across the later recovered DDA-to-WGC transition instead of overwriting it with `no_video`. Baseline burst/150-second transfer regressions fail before and pass after; 31 runtime cases, input-session/capture recovery suites and 149 GUI cases pass, including a normal-user private-context rerun. Separate 331-file Host and 345-file Controller candidates are installed through independently owned maintenance workers; complete serving/rollback manifests pass and both one-shot tasks are removed. Fresh Host publication, actual old-Controller/new-Host input/media and final-pair real media reconnect pass. New Host metrics record inbox peak 3, coalesced 113, overflow/rejects 0 and maximum pending 595 ms; this is a later observation, not a reconstructed historical scheduling delay. The operator cancels continuity validation; the temporary receiver closes with no automated clicks/keys sent, so continuous-control acceptance is not claimed. Exact historical consumer delay remains unmeasured; new inbox telemetry records depth/coalescing/overflow/pending time. No protocol change. Evidence: `input-control-pause-20261029`; see the development log. This is not attributed to the older foreground-filtering incident.
 
@@ -94,18 +99,24 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 
 ## M06 Session
 
-Updated: 2026-12-03
+Updated: 2026-12-11
 
-The independent SDK passed its two-site installed-C echo gate. Both desktop roles now use the installed SDK. Mixed-version desktop pairs passed local authentication and frame transfer. Cross-site desktop acceptance is tracked in PROGRESS.md. See [progress](../../PROGRESS.md#2026-12-03--independent-p2p-sdk).
+The M06-T01 static still IDR review follow-up passed the local Debug build and seven focused suites. The December 11 inbound cap run missed the motion recovery gate. The subsequent Grok review follow-up passed the local Debug build and two focused suites. Commit `afa16db` is now connected on both machines. Before any cap, the idle 1584×990 picture stayed on 15–21 KB ordinary IDRs. The later same-session 77/62/32 KiB/s cap reached 1 FPS without the earlier large upward jumps, but 10-second presentation was 1.88 FPS and no Host transmit window reached 24 FPS within 30 seconds. Pause, loss, display-switch recovery and single-frame backend validation remain open. See [the cap retest](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--afa16db-入站限速复测).
 
-Long-session 1 FPS recovery passed the initial local regression gate. A physical Controller disconnect exposed a separate stale send-queue and reconnect cadence issue. See [progress](../../PROGRESS.md#2026-12-02--long-session-media-queue-and-frame-rate-recovery).
+The independent SDK passed its two-site installed-C echo gate. Both desktop roles now use the installed SDK. Mixed-version desktop pairs passed local authentication and frame transfer. Cross-site desktop acceptance is tracked in PROGRESS.md. See [progress](../progress/2026-12-03--independent-p2p-sdk.md#2026-12-03--independent-p2p-sdk).
+
+Long-session 1 FPS recovery passed the initial local regression gate. A physical Controller disconnect exposed a separate stale send-queue and reconnect cadence issue. See [progress](../progress/2026-12-02--long-session-media-queue-and-frame-rate-recovery.md#2026-12-02--long-session-media-queue-and-frame-rate-recovery).
+
+The M06-T01 low-FPS recovery follow-up passed its focused local suites. During that preflight the serving Host had no reversible in-session media fault control, and the observed WAN target stayed at 21–22 FPS. See [the December 8 preflight](../progress/2026-12-08--cross-site-low-fps-recovery-candidate-m06-t01.md#same-session-recovery-preflight-and-sdk-source-sync).
+
+The M06-T01 RTT recovery follow-up passed the local Debug build, focused replay and a cross-site recovery trial from 1 FPS to the 24 FPS baseline without reconnecting. The candidate with actual delivery confirmation then passed the same recovery milestone in a new dual-machine trial. It confirmed 24 FPS in 7 minutes 3 seconds with one confirmation timeout. An earlier impairment attempt lost its connection and is recorded separately. See [RTT recovery validation](../progress/2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01.md#2026-12-08--rtt-trend-in-host-frame-rate-recovery-m06-t01).
 
 - `M06-T01` Host/Controller lifecycle, reconnect, and latest-frame semantics — baseline done; 2026-10-16 incident follow-up in-progress. Local automatic reconnect publishes requests successfully but receives only expired authoritative Host records, leaving the new runtime before ICE with no valid remote revision. Initial close cause and missing fresh Host publication remain unresolved; same-session Agent is disconnected and Host-local evidence is required. No runtime/network changes or build in this read-only phase; see the development log.
 - `M06-T02` Long-duration cross-site stability — planned.
 
 ## M07 Service
 
-Debug launcher build environment (2026-11-17) — repaired configured MSVC environment selection; standard Debug build, publication, startup freshness and mismatched-environment compile checks passed. See [progress](../../PROGRESS.md#2026-11-17--match-msvc-environment-during-debug-builds).
+Debug launcher build environment (2026-11-17) — repaired configured MSVC environment selection; standard Debug build, publication, startup freshness and mismatched-environment compile checks passed. See [progress](../progress/2026-11-17--match-msvc-environment-during-debug-builds.md#2026-11-17--match-msvc-environment-during-debug-builds).
 
 - `M07-T01` Windows service and pre-login handoff scaffolding — in-progress.
 - `M07-T02` Signed unattended installer and upgrade — planned.
@@ -134,19 +145,21 @@ Retained playback layout repair (2026-10-18, M09-T01 / M10-T01): the operator's 
 
 ## M10 UI
 
-Updated: 2026-11-26
+Updated: 2026-12-04
 
-Private Debug Controller profile for one-machine playback — the operator observed nonactivating idle and a subsequent occlusion stall. The foreground placement and private hint repairs built locally. Isolated first-show fixtures and focused tests passed. Live painting with the rebuilt presenter is pending. [Progress](../../PROGRESS.md#2026-11-26--isolated-debug-gui-for-one-machine-controller-testing)
+The local 0.3.0 Controller passed cross-site playback and input with the 0.2.1 Host. After the reported Host upgrade, automatic reconnect and frame presentation passed, but Start Control stayed disabled after capture retry. A manual Controller reconnect restored acknowledged input on the same Host capture generation. The first failing capture-status or presentation-feedback message remains unidentified. See the [two-sided reconnect timeline](../progress/2026-12-04--sdk-030-controller-connected-to-the-remote-host.md#2026-12-04--sdk-030-controller-connected-to-the-remote-host).
 
-Desktop-video defaults for explicit sessions (updated 2026-11-25) — second review's launcher opt-out, draw-confirmation and preview-retirement findings repaired locally; fresh full-diff review and two-machine playback evidence still pending. See [progress](../../PROGRESS.md#2026-11-25--desktop-video-without-a-smoke-flag).
+Private Debug Controller profile for one-machine playback — the operator observed nonactivating idle and a subsequent occlusion stall. The foreground placement and private hint repairs built locally. Isolated first-show fixtures and focused tests passed. Live painting with the rebuilt presenter is pending. [Progress](../progress/2026-11-26--isolated-debug-gui-for-one-machine-controller-testing.md#2026-11-26--isolated-debug-gui-for-one-machine-controller-testing)
 
-Clipboard image format normalization (2026-11-24, M10-T03) — done. Final Debug build and four focused CTest suites / 39 cases passed, including bidirectional native data-object reads, image/file selection and confirmation isolation. Independent file receiver tests and final production-code review passed; isolated Windows clipboard fixture skipped on access denial, Qt workbench deployment failed querying qmake. On 2026-11-25 Ryan accepted the live session: a locally copied image pasted into the edit box, and text and file paste transfer both succeeded. See [PROGRESS](../../PROGRESS.md#2026-11-25--clipboard-candidate-rollout-blocked-before-handoff-m10-t03).
+Desktop-video defaults for explicit sessions (updated 2026-11-25) — second review's launcher opt-out, draw-confirmation and preview-retirement findings repaired locally; fresh full-diff review and two-machine playback evidence still pending. See [progress](../progress/2026-11-25--desktop-video-without-a-smoke-flag.md#2026-11-25--desktop-video-without-a-smoke-flag).
 
-Clipboard paste transaction ownership (2026-11-20, M10-T03) — done; final Windows Debug build and 74 affected automated cases passed, four focused UI cases pass, one foreground case skipped. Both 331-file candidates verified. Actual bidirectional text, repeated Ctrl+V and Shift+Insert, native right-click paste, and confirmation-gated small-file transfer passed on the desktop Host and laptop Controller. Seven operation IDs are correlated with successful Host logs; the laptop reconnected. See [progress](../../PROGRESS.md#2026-11-20--clipboard-paste-transaction-ownership-m10-t03).
+Clipboard image format normalization (2026-11-24, M10-T03) — done. Final Debug build and four focused CTest suites / 39 cases passed, including bidirectional native data-object reads, image/file selection and confirmation isolation. Independent file receiver tests and final production-code review passed; isolated Windows clipboard fixture skipped on access denial, Qt workbench deployment failed querying qmake. On 2026-11-25 Ryan accepted the live session: a locally copied image pasted into the edit box, and text and file paste transfer both succeeded. See [PROGRESS](../progress/2026-11-25--clipboard-candidate-rollout-blocked-before-handoff-m10-t03.md#2026-11-25--clipboard-candidate-rollout-blocked-before-handoff-m10-t03).
 
-Clipboard feedback during reconnect (2026-11-16, M10-T03) — preserves File/Clipboard visibility during session cleanup and shows connected paste failures over playback. See [local validation](../../PROGRESS.md#2026-11-16--clipboard-feedback-during-reconnect-m10-t03).
+Clipboard paste transaction ownership (2026-11-20, M10-T03) — done; final Windows Debug build and 74 affected automated cases passed, four focused UI cases pass, one foreground case skipped. Both 331-file candidates verified. Actual bidirectional text, repeated Ctrl+V and Shift+Insert, native right-click paste, and confirmation-gated small-file transfer passed on the desktop Host and laptop Controller. Seven operation IDs are correlated with successful Host logs; the laptop reconnected. See [progress](../progress/2026-11-20--clipboard-paste-transaction-ownership-m10-t03.md#2026-11-20--clipboard-paste-transaction-ownership-m10-t03).
 
-Runtime log display removal (2026-11-10, M10-T02) — remove the remaining connection-page and diagnostic log displays. Keep connection status, error messages, and file logging. See [local validation](../../PROGRESS.md#2026-11-10--runtime-logs-go-to-files-m10-t02).
+Clipboard feedback during reconnect (2026-11-16, M10-T03) — preserves File/Clipboard visibility during session cleanup and shows connected paste failures over playback. See [local validation](../progress/2026-11-16--clipboard-feedback-during-reconnect-m10-t03.md#2026-11-16--clipboard-feedback-during-reconnect-m10-t03).
+
+Runtime log display removal (2026-11-10, M10-T02) — remove the remaining connection-page and diagnostic log displays. Keep connection status, error messages, and file logging. See [local validation](../progress/2026-11-10--runtime-logs-go-to-files-m10-t02.md#2026-11-10--runtime-logs-go-to-files-m10-t02).
 
 Controller-to-Host clipboard paste liveness (2026-11-06, M10-T03) — on main as `c8ec2a2` (PR #5). Ryan confirmed bidirectional clipboard paste on live two-machine Debug builds of `ce0990fd`. PR #5 CI `build-and-test`, `hint`, and `docs-guard` passed. Root cause: the capability-5 Host shortcut paste went through the transfer-gated `paste_verified_clipboard`, so every Host Ctrl+V failed with `clipboard_input_revoked`. It now uses the revision-bound `paste_shortcut_clipboard`. Stale or unserviceable demands and invokes are cancelled. An unanswered text/image reservation is released after 15 s, and a shortcut wait after 5 s. The native port retries capture, install and listener registration, and restarts with backoff after it stops. The Controller UI shows every refusal. Clipboard diagnostics carry no payload. `redclaw_clipboard_demand_liveness_tests` (11 cases) and one `RemoteInputSessionTests` case were added. All pass on Linux with a capability shim. The v0.1.12 Windows Release package is produced by the later publish step. Decision D7 in root `DECISIONS.md`. See [v0.1.12 release notes](../releases/v0.1.12.md).
 

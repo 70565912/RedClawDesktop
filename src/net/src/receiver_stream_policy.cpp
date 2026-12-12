@@ -19,6 +19,22 @@ constexpr std::array<std::uint64_t, 4> kLowFpsRetryCooldownsMs{5000, 10000, 2000
 constexpr std::uint32_t kDecodeProgressSamplesPerWindow = 3;
 constexpr std::uint64_t kMinimumDecodeWindowMs = 5000;
 constexpr std::uint64_t kMaximumDecodeWindowMs = 30000;
+constexpr std::uint64_t kFrameRateTrialDeadlineMs = 15000;
+constexpr std::uint64_t kHealthyLandingWindowMs = 8000;
+constexpr std::uint32_t kRestoreGuardSamples = 5;
+constexpr std::uint64_t kInconclusiveRetryCooldownMs = 5000;
+constexpr std::uint64_t kMinimumTrialGainMillifps = 500;
+constexpr std::uint64_t kMinimumDeliveredPercent = 95;
+constexpr std::uint32_t kSubframeQueueJitterMs = 8;
+constexpr std::uint64_t kMaximumWindowFrameDelta = 100000;
+
+bool valid_delivery_slice(const ReceiverDecodeCapacitySample& sample) noexcept {
+    return sample.transmitted_frames.has_value()
+        && sample.window_ms > 0 && sample.window_ms <= 10000
+        && *sample.transmitted_frames <= kMaximumWindowFrameDelta
+        && sample.decoded_frames <= kMaximumWindowFrameDelta
+        && sample.presented_frames <= kMaximumWindowFrameDelta;
+}
 
 }  // namespace
 
@@ -52,6 +68,81 @@ ReceiverAssemblyQuality evaluate_receiver_assembly_quality(
     return quality;
 }
 
+std::string_view frame_rate_trial_rollback_name(FrameRateTrialRollback reason) noexcept {
+    switch (reason) {
+    case FrameRateTrialRollback::kNone:
+        return "none";
+    case FrameRateTrialRollback::kPlaybackInterrupted:
+        return "playback_interrupted";
+    case FrameRateTrialRollback::kTransportPressure:
+        return "transport_pressure";
+    case FrameRateTrialRollback::kRttPressure:
+        return "rtt_pressure";
+    case FrameRateTrialRollback::kQueueGrowth:
+        return "media_queue_growth";
+    case FrameRateTrialRollback::kConfirmationTimeout:
+        return "confirmation_timeout";
+    case FrameRateTrialRollback::kInsufficientEvidence:
+        return "insufficient_evidence";
+    case FrameRateTrialRollback::kSenderUnderfilled:
+        return "sender_underfilled";
+    }
+    return "unknown";
+}
+
+void ReceiverDecodeCapacityController::DeliveryWindow::observe(
+    const ReceiverDecodeCapacitySample& sample) noexcept {
+    if (!valid_delivery_slice(sample)) {
+        return;
+    }
+    elapsed_ms += sample.window_ms;
+    sent += *sample.transmitted_frames;
+    decoded += sample.decoded_frames;
+    presented += sample.presented_frames;
+}
+
+std::uint64_t ReceiverDecodeCapacityController::DeliveryWindow::delivered() const noexcept {
+    return std::min({sent, decoded, presented});
+}
+
+bool ReceiverDecodeCapacityController::DeliveryWindow::tracks_sender() const noexcept {
+    // Frame completions and presentation counters cross sampling boundaries independently.
+    return sent != 0 && (delivered() + 1) * 100 >= sent * kMinimumDeliveredPercent;
+}
+
+void ReceiverDecodeCapacityController::SlidingDeliveryWindow::observe(
+    const ReceiverDecodeCapacitySample& sample) noexcept {
+    // The caller checks the slice before updating both trial windows.
+    slices[head] = {
+        sample.window_ms,
+        *sample.transmitted_frames,
+        sample.decoded_frames,
+        sample.presented_frames,
+    };
+    head = (head + 1) % kCapacity;
+    if (count < kCapacity) {
+        ++count;
+    }
+}
+
+ReceiverDecodeCapacityController::DeliveryWindow
+ReceiverDecodeCapacityController::SlidingDeliveryWindow::tail_window(
+    std::uint64_t min_window_ms) const noexcept {
+    DeliveryWindow result;
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t index = (head + kCapacity - 1 - i) % kCapacity;
+        const auto& slice = slices[index];
+        result.elapsed_ms += slice.window_ms;
+        result.sent += slice.sent;
+        result.decoded += slice.decoded;
+        result.presented += slice.presented;
+        if (result.elapsed_ms >= min_window_ms) {
+            break;
+        }
+    }
+    return result;
+}
+
 ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     const ReceiverDecodeCapacitySample& sample) {
     std::lock_guard lock(mutex_);
@@ -59,54 +150,273 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     decision.target_fps = std::max<std::uint32_t>(1, sample.current_target_fps);
     decision.decrease_total = decrease_total_;
     decision.increase_total = increase_total_;
+    decision.congestion_ceiling_fps = congestion_ceiling_fps_;
 
     const bool playback_eligible = sample.playback_sample_valid && !sample.playback_interrupted;
+    const bool rtt_clear = sample.rtt_recovery_state == RttRecoveryState::kClear;
+    const bool rtt_watching = sample.rtt_recovery_state == RttRecoveryState::kWatching;
+    const bool rtt_pressure = sample.rtt_recovery_state == RttRecoveryState::kPressure;
     const bool fresh_matched = sample.matched_feedback_id > last_trial_feedback_id_;
     const bool fresh_trial = fresh_matched && sample.queue_trial_allowed;
     if (fresh_matched) last_trial_feedback_id_ = sample.matched_feedback_id;
+    const bool fresh_clear_probe = sample.clear_probe_generation > last_clear_trial_probe_generation_
+        && rtt_clear && fresh_matched && sample.network_stable && sample.native_send_queue_empty
+        && !sample.hard_pressure && !sample.trial_blocked;
+    auto measured_candidate = std::min(sample.maximum_target_fps, sample.probed_target_fps);
+    // Keep the intermediate ceiling through replacements of an unconfirmed
+    // trial. A genuinely larger budget can still jump ahead after uncapping.
+    const auto baseline = trial_.baseline_fps != 0 ? trial_.baseline_fps : decision.target_fps;
+    if (baseline <= kLowFpsRecoveryCeiling && congestion_ceiling_fps_ > baseline
+        && congestion_ceiling_source_revision_ == sample.source_revision
+        && std::uint64_t{measured_candidate} * 3 / 4 <= congestion_ceiling_fps_) {
+        measured_candidate = std::min(measured_candidate, congestion_ceiling_fps_);
+    }
+    // A high-rate trial can fail on the same tick that control protection
+    // forces 1 FPS. Do not carry the high-rate retry delay into that first
+    // protected recovery. Actual failed low-rate retries keep their backoff.
+    if (sample.current_target_fps <= kLowFpsRecoveryCeiling && low_fps_retry_step_ == 0) {
+        trial_cooldown_ms_ = std::min(trial_cooldown_ms_, kLowFpsRetryCooldownsMs.front());
+    }
     trial_cooldown_ms_ -= std::min(trial_cooldown_ms_, sample.window_ms);
     if (trial_.baseline_fps != 0) {
-        if (decision.target_fps == trial_.baseline_fps + 1) {
-            trial_.elapsed_ms += std::min<std::uint64_t>(sample.window_ms, 15000);
+        if (decision.target_fps == trial_.candidate_fps) {
+            decision.trial_initial_queue_ms = trial_.initial_queue_ms;
+            trial_.elapsed_ms += std::min(sample.window_ms, kFrameRateTrialDeadlineMs + 1);
+            const bool within_deadline = trial_.elapsed_ms <= kFrameRateTrialDeadlineMs;
             const bool playback_interrupted = sample.playback_interrupted || !sample.source_active
                 || sample.source_revision != trial_.source_revision;
-            const bool growing_queue = fresh_matched && sample.media_queue_ms > trial_.initial_queue_ms
-                + 1000U / std::max(1U, sample.maximum_target_fps);
-            if (!playback_interrupted && playback_eligible && sample.revision_consistent
-                && sample.window_ms <= 10000) {
-                trial_.observed_ms += sample.window_ms;
-                trial_.presented += std::min<std::uint64_t>(sample.presented_frames, 100000);
-                trial_.decoded += std::min<std::uint64_t>(sample.decoded_frames, 100000);
+            // The first cross-revision interval cannot show delivery at the
+            // new rate. Allow one bounded serialization transient on a clear
+            // low-rate jump. The original queue baseline and deadline stand.
+            const auto frame_ms = 1000U / std::max(1U, sample.maximum_target_fps);
+            const bool transition_watch = trial_.budget_trial && trial_.baseline_fps <= kLowFpsRecoveryCeiling
+                && trial_.elapsed_ms == sample.window_ms && !sample.revision_consistent
+                && sample.network_stable && rtt_clear && sample.native_send_queue_empty
+                && sample.media_queue_ms <= std::min(1000U / kBitrateFirstMinFps,
+                    1000U / trial_.candidate_fps + frame_ms);
+            const bool elevated = sample.media_queue_ms > std::uint64_t{trial_.initial_queue_ms} + frame_ms;
+            // On a measured slow path a complete frame can occupy the link
+            // for longer than a capture tick. Only tolerate that delay while
+            // this rate is actually reaching the display and the queue levels off.
+            const auto service_ms = std::min(1000U / trial_.candidate_fps, 1000U / kBitrateFirstMinFps);
+            const bool subframe = sample.media_queue_ms <= service_ms;
+            const auto completed = std::min({sample.transmitted_frames.value_or(0),
+                sample.decoded_frames, sample.presented_frames});
+            // A completion can straddle adjacent one-second reports. This
+            // allowance only defers rollback. Delivery credit stays exact.
+            const bool elevated_rise = trial_.elevated_queue_ms != 0
+                && sample.media_queue_ms > trial_.elevated_queue_ms;
+            const bool bounded_rise = subframe
+                && sample.media_queue_ms <= std::uint64_t{trial_.elevated_queue_min_ms} + kSubframeQueueJitterMs;
+            const bool paced_delivery = trial_.budget_trial && trial_.initial_queue_ms >= frame_ms
+                && sample.network_stable && (rtt_clear || rtt_watching) && sample.native_send_queue_empty
+                && sample.revision_consistent && playback_eligible && valid_delivery_slice(sample)
+                && completed != 0 && (completed + (subframe ? 1 : 0)) * 10000
+                    >= std::uint64_t{trial_.candidate_fps} * sample.window_ms * 9
+                && sample.media_queue_ms <= frame_ms + service_ms
+                && (!elevated_rise || bounded_rise);
+            const bool growing_queue = fresh_matched && elevated && !transition_watch && !paced_delivery;
+            const bool watching_growth = elevated && (trial_.elevated_queue_ms == 0 || elevated_rise);
+            // The last value identifies a plateau. The minimum prevents a
+            // series of small increases from walking the allowance upwards.
+            if (fresh_matched) {
+                trial_.elevated_queue_ms = elevated ? sample.media_queue_ms : 0;
+                trial_.elevated_queue_min_ms = trial_.elevated_queue_min_ms == 0
+                    ? trial_.elevated_queue_ms : std::min(trial_.elevated_queue_min_ms, trial_.elevated_queue_ms);
             }
-            const bool delivered = playback_eligible && sample.revision_consistent && fresh_matched
-                && (fresh_trial || sample.network_stable) && trial_.observed_ms >= 5000
-                && std::min(trial_.presented, trial_.decoded) * 2000
-                    >= (2ULL * trial_.baseline_fps + 1) * trial_.observed_ms;
-            // The GUI reports frame IDs asynchronously. Judge delivery over the
-            // observation window; a single ID gap can coexist with full throughput.
-            if (playback_interrupted || sample.hard_pressure || sample.trial_blocked || growing_queue
-                || (!delivered && trial_.elapsed_ms >= 15000)) {
+            // A healthy, matched budget sample can survive a brief RTT rise.
+            // Confirmation still waits for clear RTT within the original deadline.
+            const bool healthy_rtt_watch = trial_.budget_trial && rtt_watching
+                && fresh_matched && sample.network_stable
+                && !sample.hard_pressure && !sample.trial_blocked && !growing_queue;
+            auto& delivery = trial_.delivery;
+            const bool eligible_slice = (rtt_clear || healthy_rtt_watch) && !playback_interrupted
+                && playback_eligible && sample.revision_consistent && valid_delivery_slice(sample);
+            // Neither confirmation nor a lower landing may splice samples
+            // across a gap. The trial clock continues through the gap.
+            if (!eligible_slice || trial_.observed_rate_revision != sample.rate_revision) {
+                delivery = {};
+                trial_.sliding = {};
+                trial_.observed_rate_revision = sample.rate_revision;
+            }
+            if (within_deadline && eligible_slice) {
+                delivery.observe(sample);
+                trial_.sliding.observe(sample);
+            }
+            const bool clear_feedback = eligible_slice && rtt_clear && fresh_matched
+                && (fresh_trial || sample.network_stable);
+            const bool confirmation_eligible = within_deadline && clear_feedback && !watching_growth;
+            auto required_millifps = trial_.baseline_millifps + kMinimumTrialGainMillifps;
+            if (trial_.budget_trial) {
+                // A 24+ FPS budget trial requires 24.0 FPS actual delivered playback;
+                // lower budget jumps require at least 90% of the proposed cadence.
+                required_millifps = std::max<std::uint64_t>(required_millifps,
+                    trial_.candidate_fps >= 24 ? 24000ULL : trial_.candidate_fps * 900ULL);
+            }
+            const auto tail = trial_.sliding.tail_window(kMinimumDecodeWindowMs);
+            const auto& evidence = tail.elapsed_ms >= kMinimumDecodeWindowMs ? tail : delivery;
+            const auto required_gain = required_millifps * evidence.elapsed_ms;
+            const bool sender_exercised_trial = evidence.elapsed_ms >= kMinimumDecodeWindowMs
+                && evidence.sent * 1000000 >= required_gain;
+            const bool delivery_improved = sender_exercised_trial && evidence.tracks_sender()
+                && evidence.delivered() * 1000000 >= required_gain;
+            const bool confirmed = confirmation_eligible && delivery_improved;
+            const std::uint32_t tail_delivered_fps = evidence.elapsed_ms >= kMinimumDecodeWindowMs
+                ? static_cast<std::uint32_t>(evidence.delivered() * 1000 / evidence.elapsed_ms)
+                : 0;
+            const bool current_sample_delivered = sample.transmitted_frames.value_or(0) != 0
+                && sample.decoded_frames != 0 && sample.presented_frames != 0
+                && sample.window_ms != 0 && sample.window_ms <= 10000;
+            const bool healthy_landing_eligible = trial_.budget_trial && !confirmed
+                && confirmation_eligible && current_sample_delivered && !playback_interrupted
+                && !sample.hard_pressure && !sample.trial_blocked
+                && !growing_queue && !rtt_pressure
+                && evidence.elapsed_ms >= kMinimumDecodeWindowMs
+                && (delivery.elapsed_ms >= kHealthyLandingWindowMs
+                    || trial_.elapsed_ms >= kFrameRateTrialDeadlineMs)
+                && evidence.tracks_sender()
+                && tail_delivered_fps > trial_.baseline_fps
+                && tail_delivered_fps * 2 >= trial_.candidate_fps;
+            if (playback_interrupted) {
+                decision.trial_rollback = FrameRateTrialRollback::kPlaybackInterrupted;
+            } else if (sample.hard_pressure || sample.trial_blocked) {
+                decision.trial_rollback = FrameRateTrialRollback::kTransportPressure;
+            } else if (growing_queue) {
+                decision.trial_rollback = FrameRateTrialRollback::kQueueGrowth;
+            } else if (rtt_pressure) {
+                decision.trial_rollback = FrameRateTrialRollback::kRttPressure;
+            } else if (!confirmed && !healthy_landing_eligible
+                       && trial_.elapsed_ms >= kFrameRateTrialDeadlineMs) {
+                if (sender_exercised_trial && !delivery_improved) {
+                    decision.trial_rollback = FrameRateTrialRollback::kConfirmationTimeout;
+                } else if (trial_.budget_trial && clear_feedback && !sender_exercised_trial
+                    && evidence.elapsed_ms >= kMinimumDecodeWindowMs
+                    && evidence.sent != 0 && evidence.tracks_sender()) {
+                    decision.trial_rollback = FrameRateTrialRollback::kSenderUnderfilled;
+                } else {
+                    decision.trial_rollback = FrameRateTrialRollback::kInsufficientEvidence;
+                }
+            }
+            if (decision.trial_rollback != FrameRateTrialRollback::kNone) {
                 decision.target_changed = true;
                 decision.target_fps = trial_.baseline_fps;
                 decision.decrease_total = ++decrease_total_;
-                if (trial_.baseline_fps <= kLowFpsRecoveryCeiling) {
+                const bool network_pressure_rollback =
+                    decision.trial_rollback == FrameRateTrialRollback::kTransportPressure
+                    || decision.trial_rollback == FrameRateTrialRollback::kQueueGrowth
+                    || decision.trial_rollback == FrameRateTrialRollback::kRttPressure;
+                if (trial_.budget_trial && network_pressure_rollback) {
+                    // Lower the remembered recovery ceiling when a fast jump
+                    // immediately hits real network congestion.
+                    const auto recurrence_ceiling = std::max<std::uint32_t>(
+                        1, (trial_.candidate_fps * 3) / 4);
+                    congestion_ceiling_fps_ = congestion_ceiling_fps_ == 0
+                        ? recurrence_ceiling : std::min(congestion_ceiling_fps_, recurrence_ceiling);
+                    congestion_ceiling_source_revision_ = trial_.source_revision;
+                    restore_guard_samples_ = 0;
+                }
+                const bool inconclusive = decision.trial_rollback == FrameRateTrialRollback::kInsufficientEvidence
+                    || decision.trial_rollback == FrameRateTrialRollback::kSenderUnderfilled;
+                if (trial_.budget_trial && !playback_interrupted
+                    && (decision.trial_rollback == FrameRateTrialRollback::kConfirmationTimeout
+                        || inconclusive)
+                    && evidence.elapsed_ms >= kMinimumDecodeWindowMs
+                    && evidence.delivered() * 1000 / evidence.elapsed_ms > trial_.baseline_fps) {
+                    // A short train can fit while sustained playback cannot.
+                    // Retest the intermediate rate the receiver actually delivered.
+                    retry_delivery_fps_ = static_cast<std::uint32_t>(evidence.delivered() * 1000 / evidence.elapsed_ms);
+                    retry_source_revision_ = trial_.source_revision;
+                    trial_cooldown_ms_ = kInconclusiveRetryCooldownMs;
+                } else if (trial_.baseline_fps <= kLowFpsRecoveryCeiling) {
                     if (!playback_interrupted) {
                         trial_cooldown_ms_ = kLowFpsRetryCooldownsMs[low_fps_retry_step_];
                         low_fps_retry_step_ = std::min(low_fps_retry_step_ + 1, kLowFpsRetryCooldownsMs.size() - 1);
                     }
+                } else if (inconclusive && rtt_clear && !quick_retry_used_) {
+                    trial_cooldown_ms_ = kInconclusiveRetryCooldownMs;
+                    quick_retry_used_ = true;
                 } else {
                     trial_cooldown_ms_ = kLowFpsRetryCooldownsMs.back();
                 }
-            } else if (!delivered) {
+            } else if (healthy_landing_eligible) {
+                // Path is healthy and tracking sender, just below the full
+                // candidate target. Land at measured throughput without a 1 FPS
+                // cliff rollback or penalty cooldown.
+                const auto landed_fps = std::min(tail_delivered_fps, trial_.candidate_fps);
+                decision.target_fps = landed_fps;
+                decision.target_changed = decision.target_fps != sample.current_target_fps;
+                decision.trial_confirmed = true;
+                decision.trial_landed = true;
+                retry_delivery_fps_ = 0;
+                low_fps_retry_step_ = 0;
+                quick_retry_used_ = false;
+                trial_cooldown_ms_ = 0;
+                restore_guard_samples_ = kRestoreGuardSamples;
+                congestion_ceiling_source_revision_ = trial_.source_revision;
+            } else if (!confirmed) {
+                DeliveryWindow current_delivery;
+                current_delivery.observe(sample);
+                const bool reaches_recovery_milestone =
+                    (trial_.candidate_fps < 12 && measured_candidate >= 12)
+                    || (trial_.candidate_fps < 24 && measured_candidate >= 24);
+                if (trial_.budget_trial && fresh_clear_probe && reaches_recovery_milestone
+                    && sample.media_queue_ms <= frame_ms
+                    && playback_eligible && sample.revision_consistent && current_sample_delivered
+                    && current_delivery.tracks_sender() && sample.displayable_caught_up) {
+                    // The lower trial remains provisional. Only delivery at
+                    // the replacement cadence can confirm it.
+                    trial_.candidate_fps = measured_candidate;
+                    trial_.initial_queue_ms = sample.media_queue_ms;
+                    trial_.elevated_queue_ms = 0;
+                    trial_.elevated_queue_min_ms = 0;
+                    trial_.elapsed_ms = 0;
+                    trial_.observed_rate_revision = 0;
+                    trial_.delivery = {};
+                    trial_.sliding = {};
+                    last_clear_trial_probe_generation_ = sample.clear_probe_generation;
+                    decision.target_fps = measured_candidate;
+                    decision.target_changed = true;
+                    decision.increase_total = ++increase_total_;
+                }
+                decision.trial_active = true;
+                decision.congestion_ceiling_fps = congestion_ceiling_fps_;
                 return decision;
             } else {
+                decision.trial_confirmed = true;
+                retry_delivery_fps_ = 0;
                 low_fps_retry_step_ = 0;
+                quick_retry_used_ = false;
+                if (trial_.budget_trial) {
+                    restore_guard_samples_ = kRestoreGuardSamples;
+                    congestion_ceiling_source_revision_ = trial_.source_revision;
+                }
             }
+            if (decision.trial_confirmed && trial_.budget_trial
+                && decision.target_fps > congestion_ceiling_fps_) {
+                congestion_ceiling_fps_ = 0;
+            }
+            decision.trial_observed_ms = evidence.elapsed_ms;
+            decision.trial_sent_frames = evidence.sent;
+            decision.trial_delivered_frames = evidence.delivered();
+            decision.trial_baseline_millifps = trial_.baseline_millifps;
+            decision.congestion_ceiling_fps = congestion_ceiling_fps_;
         }
         trial_ = {};
         decode_window_ = {};
         healthy_ms_ = stable_windows_ = 0;
         return decision;
+    }
+    if (sample.source_revision != congestion_ceiling_source_revision_ || sample.playback_interrupted) {
+        congestion_ceiling_fps_ = 0;
+        restore_guard_samples_ = 0;
+    }
+    bool ceiling_reduced_this_tick = false;
+    if (restore_guard_samples_ > 0 && (sample.hard_pressure || rtt_pressure)) {
+        congestion_ceiling_fps_ = std::max<std::uint32_t>(1, (decision.target_fps * 3) / 4);
+        congestion_ceiling_source_revision_ = sample.source_revision;
+        restore_guard_samples_ = 0;
+        ceiling_reduced_this_tick = true;
+        decision.congestion_ceiling_fps = congestion_ceiling_fps_;
     }
     if (!playback_eligible || !sample.revision_consistent || !sample.source_active
         || sample.rate_revision != rate_revision_ || sample.source_revision != source_revision_) {
@@ -118,14 +428,17 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
         source_revision_ = sample.source_revision;
     }
     if (!playback_eligible || !sample.revision_consistent || !sample.source_active || sample.window_ms == 0
-        || sample.window_ms > 10000 || sample.reassembled_frames > 100000
-        || sample.decoded_frames > 100000) {
+        || sample.window_ms > 10000 || sample.reassembled_frames > kMaximumWindowFrameDelta
+        || sample.decoded_frames > kMaximumWindowFrameDelta) {
         return decision;
     }
     auto& window = decode_window_;
     window.elapsed_ms += sample.window_ms;
     window.reassembled += sample.reassembled_frames;
     window.decoded += sample.decoded_frames;
+    if (rtt_clear) {
+        window.delivery.observe(sample);
+    }
     if (sample.decoded_frames != 0 && window.progress_samples < kDecodeProgressSamplesPerWindow) {
         ++window.progress_samples;
     }
@@ -134,10 +447,50 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     const bool trial_eligible = fresh_trial && !sample.trial_blocked && sample.presented_frames != 0;
     const bool stable_increase = sample.network_stable && (!sample.presentation_feedback_available
         || (fresh_matched && !sample.trial_blocked && sample.presented_frames != 0));
-    const bool healthy_for_increase = (stable_increase || trial_eligible)
+    const bool healthy_for_increase = rtt_clear && (stable_increase || trial_eligible)
         && (!low_fps || sample.native_send_queue_empty);
+    if (restore_guard_samples_ > 0 && fresh_matched && healthy_for_increase && !sample.hard_pressure) {
+        --restore_guard_samples_;
+    }
     const bool may_increase = trial_cooldown_ms_ == 0 && healthy_for_increase;
-    if (sample.hard_pressure) {
+    const bool budget_mode = sample.wire_bytes_per_frame != 0 && sample.presentation_feedback_available;
+    if (sample.source_revision != retry_source_revision_ || sample.playback_interrupted) {
+        retry_delivery_fps_ = 0;
+    }
+    auto probed_fps = measured_candidate;
+    if (!fresh_clear_probe && congestion_ceiling_fps_ != 0
+        && congestion_ceiling_source_revision_ == sample.source_revision) {
+        probed_fps = std::min(probed_fps, congestion_ceiling_fps_);
+    }
+    if (retry_delivery_fps_ > decision.target_fps) {
+        probed_fps = std::min(probed_fps, retry_delivery_fps_);
+    }
+    if (budget_mode && may_increase && fresh_matched && probed_fps > decision.target_fps
+        && !sample.hard_pressure && window.delivery.elapsed_ms >= 1000
+        && window.delivery.tracks_sender() && window.delivery.delivered() != 0
+        && (sample.displayable_caught_up || window.decoded + 1 >= window.reassembled)) {
+        trial_ = {
+            .baseline_fps = decision.target_fps,
+            .candidate_fps = probed_fps,
+            .budget_trial = true,
+            .initial_queue_ms = sample.media_queue_ms,
+            .source_revision = sample.source_revision,
+            .baseline_millifps = window.delivery.delivered() * 1000000 / window.delivery.elapsed_ms,
+            .elapsed_ms = 0,
+            .observed_rate_revision = 0,
+            .delivery = {},
+            .sliding = {},
+        };
+        decision.target_fps = probed_fps;
+        if (fresh_clear_probe) {
+            last_clear_trial_probe_generation_ = sample.clear_probe_generation;
+        }
+        decision.target_changed = true;
+        decision.trial_active = true;
+        decision.increase_total = ++increase_total_;
+        return decision;
+    }
+    if (sample.hard_pressure || rtt_pressure) {
         healthy_ms_ = 0;
     } else if (may_increase || (low_fps && healthy_for_increase)) {
         // A short low-FPS cooldown can overlap with fresh observations.
@@ -190,14 +543,37 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 pressure_windows_ = 0;
             }
         }
-    } else if (decision.stable && may_increase) {
+    } else if (decision.stable && may_increase && (!budget_mode || trial_eligible)) {
         stable_windows_ = static_cast<std::uint32_t>(std::min<std::uint64_t>(5, healthy_ms_ / 1000));
-        const std::uint32_t maximum_target_fps = std::max<std::uint32_t>(
+        std::uint32_t maximum_target_fps = std::max<std::uint32_t>(
             1,
             sample.maximum_target_fps);
+        if (congestion_ceiling_fps_ != 0
+            && congestion_ceiling_source_revision_ == sample.source_revision) {
+            maximum_target_fps = std::min(maximum_target_fps, congestion_ceiling_fps_);
+        }
         if (stable_windows_ >= 5 && decision.target_fps < maximum_target_fps) {
             if (sample.presentation_feedback_available || !sample.network_stable) {
-                trial_ = {decision.target_fps, sample.media_queue_ms, sample.source_revision};
+                const auto& delivery = window.delivery;
+                if (delivery.elapsed_ms < kMinimumDecodeWindowMs || !delivery.tracks_sender()) {
+                    if (expired) {
+                        window = {};
+                        healthy_ms_ = stable_windows_ = 0;
+                    }
+                    return decision;
+                }
+                trial_ = {
+                    .baseline_fps = decision.target_fps,
+                    .candidate_fps = decision.target_fps + 1,
+                    .budget_trial = false,
+                    .initial_queue_ms = sample.media_queue_ms,
+                    .source_revision = sample.source_revision,
+                    .baseline_millifps = delivery.delivered() * 1000000 / delivery.elapsed_ms,
+                    .elapsed_ms = 0,
+                    .observed_rate_revision = 0,
+                    .delivery = {},
+                    .sliding = {},
+                };
             }
             ++decision.target_fps;
             decision.target_changed = true;
@@ -209,6 +585,12 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
         stable_windows_ = 0;
         healthy_ms_ = 0;
     }
+    if (!ceiling_reduced_this_tick && decision.stable && !decision.pressure
+        && !sample.hard_pressure && rtt_clear && sample.network_stable
+        && !sample.trial_blocked && restore_guard_samples_ == 0
+        && decision.target_fps >= congestion_ceiling_fps_) {
+        congestion_ceiling_fps_ = 0;
+    }
     if (decision.pressure || decision.target_changed || expired) {
         window = {};
     }
@@ -217,14 +599,23 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     decision.stable_windows = stable_windows_;
     decision.decrease_total = decrease_total_;
     decision.increase_total = increase_total_;
+    decision.trial_active = trial_.baseline_fps != 0;
+    decision.congestion_ceiling_fps = congestion_ceiling_fps_;
     return decision;
 }
 
 void ReceiverDecodeCapacityController::reset() {
     std::lock_guard lock(mutex_);
     trial_ = {};
+    retry_delivery_fps_ = 0;
+    retry_source_revision_ = 0;
+    congestion_ceiling_fps_ = 0;
+    congestion_ceiling_source_revision_ = 0;
+    restore_guard_samples_ = 0;
     trial_cooldown_ms_ = last_trial_feedback_id_ = 0;
+    last_clear_trial_probe_generation_ = 0;
     low_fps_retry_step_ = 0;
+    quick_retry_used_ = false;
     pressure_windows_ = 0;
     stable_windows_ = 0;
     decrease_total_ = 0;
@@ -242,18 +633,141 @@ std::uint32_t select_stream_target_fps(
     if (encoder_pressure) {
         target = std::min(target, saturating_reduce_stream_target_fps(current_fps, 2));
     }
-    if (network.reduce_fps) {
+    if (network.budget_cut && network.budget_target_fps != 0) {
+        target = std::min(target, network.budget_target_fps);
+    } else if (network.reduce_fps && network.wire_bytes_per_frame == 0) {
         target = std::min(target, saturating_reduce_stream_target_fps(current_fps,
             network.pressure == MediaNetworkPressure::kSevere ? 3 : 1));
     }
     if (capacity.target_changed) {
         if (capacity.target_fps < current_fps) {
             target = std::min(target, capacity.target_fps);
-        } else if (target == current_fps && !network.backoff && !encoder_pressure) {
+        } else if (target == current_fps && !network.backoff && !network.budget_cut
+                   && !network.reduce_fps && !encoder_pressure) {
             target = capacity.target_fps;
         }
     }
     return target;
+}
+
+AdaptiveStreamTargetDecision resolve_adaptive_stream_targets(
+    const AdaptiveStreamTargetInput& input) {
+    AdaptiveStreamTargetDecision result;
+    const std::uint32_t current_fps = std::max(1U, input.current_fps);
+    const std::uint32_t raw_fps = select_stream_target_fps(
+        current_fps, input.encoder_pressure, input.network, input.capacity);
+    result.target_fps = raw_fps;
+
+    const std::uint32_t ceiling_kbps = input.profile_ceiling_bitrate_kbps;
+    if (ceiling_kbps == 0) {
+        result.target_bitrate_kbps = input.current_bitrate_kbps;
+        result.target_max_bitrate_kbps = result.target_bitrate_kbps + (result.target_bitrate_kbps / 5);
+        return result;
+    }
+
+    const std::uint32_t floor_kbps = std::min(
+        ceiling_kbps,
+        std::max(kAdaptiveStreamBitrateFloorKbps, input.bitrate_floor_kbps));
+    if (!input.hot_rate_control_supported || ceiling_kbps <= floor_kbps) {
+        result.target_bitrate_kbps = ceiling_kbps;
+        result.target_max_bitrate_kbps = ceiling_kbps + (ceiling_kbps / 5);
+        result.bitrate_changed = input.current_bitrate_kbps != 0
+            && result.target_bitrate_kbps != input.current_bitrate_kbps;
+        return result;
+    }
+
+    const std::uint32_t current_bitrate = std::clamp(
+        input.current_bitrate_kbps != 0 ? input.current_bitrate_kbps : ceiling_kbps,
+        floor_kbps,
+        ceiling_kbps);
+    std::uint32_t desired_bitrate = current_bitrate;
+
+    const bool can_reduce_bitrate = current_bitrate > floor_kbps;
+    const bool receiver_decode_cut = input.capacity.target_changed
+        && input.capacity.target_fps < current_fps
+        && input.capacity.trial_rollback == FrameRateTrialRollback::kNone;
+    const bool trial_rolled_back = input.capacity.trial_rollback != FrameRateTrialRollback::kNone;
+    const bool network_cut = input.network.budget_cut || input.network.reduce_fps || input.network.backoff;
+
+    if (network_cut && !input.encoder_pressure) {
+        // Use a fresh cut budget when present; otherwise use the current
+        // drained pacing rate rather than a stale media_budget_kbps from an
+        // earlier episode.
+        std::uint32_t cut_budget = input.network.pacing_bitrate_kbps;
+        if (input.network.budget_cut && input.network.media_budget_kbps != 0) {
+            cut_budget = cut_budget != 0
+                ? std::min(cut_budget, input.network.media_budget_kbps)
+                : input.network.media_budget_kbps;
+        }
+        if (cut_budget != 0 && cut_budget < current_bitrate) {
+            desired_bitrate = std::clamp(cut_budget, floor_kbps, ceiling_kbps);
+        } else if (input.network.reduce_fps && can_reduce_bitrate) {
+            const std::uint32_t scale_percent =
+                input.network.pressure == MediaNetworkPressure::kSevere ? 60U : 80U;
+            desired_bitrate = std::clamp(
+                static_cast<std::uint32_t>((static_cast<std::uint64_t>(current_bitrate) * scale_percent) / 100ULL),
+                floor_kbps,
+                ceiling_kbps);
+        }
+        // Hold a responsive FPS floor only while bitrate actively absorbs
+        // congestion above the interactive floor, receiver decode is healthy,
+        // and no cadence trial is rolling back on this tick.
+        if (can_reduce_bitrate && !receiver_decode_cut && !trial_rolled_back
+            && (cut_budget == 0 || cut_budget >= floor_kbps)
+            && desired_bitrate < current_bitrate) {
+            const std::uint32_t fps_floor = std::min(current_fps, kBitrateFirstMinFps);
+            result.target_fps = std::max(raw_fps, fps_floor);
+            result.bitrate_first_active = true;
+        }
+    } else if (!network_cut && !input.encoder_pressure) {
+        // Only raise bitrate from explicit probe/confirmation evidence or a
+        // sustained healthy relief window, never from demand_floor_restored
+        // pacing_bitrate_kbps (which includes a 1.25x headroom floor and would
+        // otherwise compound every tick).
+        if (input.network.budget_probed && input.network.media_budget_kbps != 0) {
+            desired_bitrate = std::max(
+                current_bitrate,
+                std::clamp(input.network.media_budget_kbps, floor_kbps, ceiling_kbps));
+        } else if (input.capacity.trial_confirmed
+                   && input.network.pressure == MediaNetworkPressure::kStable
+                   && input.network.media_budget_kbps != 0) {
+            const std::uint32_t confirmed_budget = input.network.pacing_bitrate_kbps != 0
+                ? std::min(input.network.media_budget_kbps, input.network.pacing_bitrate_kbps)
+                : input.network.media_budget_kbps;
+            desired_bitrate = std::max(
+                current_bitrate,
+                std::clamp(confirmed_budget, floor_kbps, ceiling_kbps));
+        } else if (current_bitrate < ceiling_kbps
+                   && input.network.pressure == MediaNetworkPressure::kStable
+                   && input.network.cap_reason == "media_probe_confirmed"
+                   && input.network.recovery_probe.phase == MediaRecoveryProbePhase::kConfirmed
+                   && input.network.pacing_bitrate_kbps > current_bitrate) {
+            desired_bitrate = std::clamp(
+                input.network.pacing_bitrate_kbps,
+                current_bitrate,
+                ceiling_kbps);
+        } else if (current_bitrate < ceiling_kbps
+                   && input.network.pressure == MediaNetworkPressure::kStable
+                   && input.relief_window
+                   && !input.capacity.trial_active
+                   && input.network.recovery_probe.phase != MediaRecoveryProbePhase::kProbing) {
+            const std::uint32_t step_kbps = std::max<std::uint32_t>(200, current_bitrate / 5);
+            desired_bitrate = std::min(ceiling_kbps, current_bitrate + step_kbps);
+        }
+    }
+
+    result.target_bitrate_kbps = desired_bitrate;
+    result.target_max_bitrate_kbps = desired_bitrate + (desired_bitrate / 5);
+    result.bitrate_changed = result.target_bitrate_kbps != current_bitrate;
+    return result;
+}
+
+bool static_still_refresh_due(const StaticStillRefreshInput& input) noexcept {
+    return input.source_static
+        && input.path_clear
+        && input.still_bitrate_kbps > 0
+        && input.held_bitrate_kbps < input.still_bitrate_kbps
+        && input.source_revision != input.requested_revision;
 }
 
 std::uint32_t saturating_reduce_stream_target_fps(
