@@ -136,6 +136,53 @@ TEST(AdaptivePacing, EncodeUpshiftReplacesTheOldDeadlineWithoutSendingInABurst) 
     EXPECT_EQ(cadence.due_ms(26), 4899U);
 }
 
+TEST(AdaptivePacing, MediaUpshiftDoesNotWaitForThePreviousOneFpsSlot) {
+    using namespace std::chrono_literals;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::vector<std::uint64_t> send_times;
+    DesktopMediaSendPacer pacer;
+    ASSERT_TRUE(pacer.start(
+        [](std::span<const std::uint8_t>) { return MediaPacerSendResult{.accepted = true}; },
+        [] { return MediaPacerTransportState{.open = true}; },
+        [&](const SentMediaTransportPacket& packet) {
+            {
+                std::lock_guard lock(mutex);
+                send_times.push_back(packet.steady_send_us);
+            }
+            ready.notify_one();
+        }, {}));
+    MediaCongestionDecision policy;
+    policy.decision_revision = 1;
+    policy.pacing_bitrate_kbps = 12000;
+    policy.in_flight_limit_bytes = 16 * 1024;
+    pacer.update_policy(policy, 10, 0);
+    const auto submit_frame = [&](std::uint64_t id, std::uint32_t fps) {
+        PacedEncodedVideoFrame frame;
+        frame.frame_id = frame.rate_revision = id;
+        frame.codec = 1;
+        frame.width = 640;
+        frame.height = 360;
+        frame.target_fps = fps;
+        frame.target_bitrate_kbps = 1000;
+        frame.keyframe = true;
+        frame.payload.resize(320);
+        return pacer.submit(std::move(frame));
+    };
+    ASSERT_TRUE(submit_frame(1, 1));
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 1500ms, [&] { return send_times.size() == 1; }));
+    }
+    ASSERT_TRUE(submit_frame(2, 18));
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(ready.wait_for(lock, 1500ms, [&] { return send_times.size() == 2; }));
+        EXPECT_GE(send_times[1] - send_times[0], 50000U);
+        EXPECT_LT(send_times[1] - send_times[0], 800000U);
+    }
+}
+
 TEST(AdaptivePacing, ProbeBoundaryDoesNotPauseOrdinaryMedia) {
     using namespace std::chrono_literals;
     DesktopMediaSendPacer pacer;

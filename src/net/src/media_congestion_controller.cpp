@@ -51,9 +51,9 @@ std::uint32_t cadence_probe_ceiling(
     if (current_fps == 1 || (!queue_draining && current_fps <= kLowFps)) {
         // Measure the first recovery budget while the old queue drains. Its
         // higher cadence is eligible only after the queue is clear.
-        ceiling = kClearLowFpsProbeCeiling;
+        ceiling = !queue_draining && deep_cap_recovery ? 18 : kClearLowFpsProbeCeiling;
     } else if (!queue_draining && deep_cap_recovery && current_fps >= 12 && current_fps < 24) {
-        ceiling = std::max<std::uint64_t>(26, ceiling);
+        ceiling = std::max<std::uint64_t>(28, ceiling);
     }
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(maximum_fps, ceiling));
 }

@@ -43,6 +43,7 @@ struct DesktopMediaSendPacer::Impl {
     std::uint64_t reservation_recovery_generation = 0;
     std::uint64_t next_frame_us = 0;
     std::uint64_t frame_cadence_remainder = 0;
+    std::uint64_t last_frame_slot_us = 0;
     std::uint32_t frame_cadence_fps = 0;
     bool application_limited = true;
     MediaSampleWindow normal_service;
@@ -841,9 +842,17 @@ struct DesktopMediaSendPacer::Impl {
                 if (application_limited) budget.suspend(steady_now_us());
                 while (running && !pending.empty()) {
                     const auto now = steady_now_us();
-                    if (now >= next_frame_us) break;
+                    const auto requested_fps = pending.front().target_fps;
+                    auto due_us = next_frame_us;
+                    if (frame_cadence_fps != 0 && requested_fps > frame_cadence_fps) {
+                        // Apply the higher cadence to the waiting frame. The
+                        // byte budget and in-flight limits still govern send.
+                        const auto new_period_us = (1000000ULL + requested_fps - 1) / requested_fps;
+                        due_us = std::min<std::uint64_t>(due_us, last_frame_slot_us + new_period_us);
+                    }
+                    if (now >= due_us) break;
                     deadline_wait.wait_until(lock, MediaPacerWait::Clock::time_point(
-                        std::chrono::microseconds(next_frame_us)));
+                        std::chrono::microseconds(due_us)));
                 }
                 if (!running) return;
                 if (pending.empty()) continue;
@@ -872,6 +881,7 @@ struct DesktopMediaSendPacer::Impl {
                 // immediate catch-up frame instead of replaying the backlog.
                 const auto fps = frame.target_fps;
                 const auto slot_us = steady_now_us();
+                last_frame_slot_us = slot_us;
                 if (fps == 0) {
                     next_frame_us = 0;
                     frame_cadence_remainder = 0;
@@ -984,6 +994,7 @@ void DesktopMediaSendPacer::reset(bool reset_transport_sequence) {
     impl_->clear_pending();
     impl_->next_frame_us = 0;
     impl_->frame_cadence_remainder = 0;
+    impl_->last_frame_slot_us = 0;
     impl_->frame_cadence_fps = 0;
     ++impl_->writable_revision;
     impl_->notify_waiters();

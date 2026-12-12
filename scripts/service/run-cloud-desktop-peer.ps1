@@ -150,7 +150,7 @@ function Get-ControllerPresentationTrace {
             $last = [Math]::Max($last, $end)
             if ($kind -eq $stage) { $frames.Add($end - $clock) }
         }
-        [ordered]@{ anchor_utc_us = $utc; overflow = $overflow; armed_offset_us = [long]$armed - $clock;
+        [ordered]@{ anchor_utc_us = $utc; anchor_steady_us = $clock; overflow = $overflow; armed_offset_us = [long]$armed - $clock;
             last_offset_us = $last - $clock; frame_offsets_us = $frames.ToArray() }
     } finally { $reader.Dispose() }
 }
