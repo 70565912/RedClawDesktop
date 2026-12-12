@@ -1,0 +1,182 @@
+name: Cloud Windows desktop validation
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - cursor/cloud-agent-1796806557052-06f09
+    paths:
+      - .github/workflows/cloud-windows-desktop.yml
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-probe:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - name: Probe interactive desktop and pixel capture
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          $displays = @([Windows.Forms.Screen]::AllScreens)
+          $receipt = [ordered]@{
+            session_id = [Diagnostics.Process]::GetCurrentProcess().SessionId
+            user_interactive = [Environment]::UserInteractive
+            display_count = $displays.Count
+            displays = @($displays | ForEach-Object {
+              @{ primary = $_.Primary; width = $_.Bounds.Width; height = $_.Bounds.Height }
+            })
+            test_window_captured = $false
+            outcome = 'unavailable'
+          }
+          if ($receipt.session_id -ne 0 -and $receipt.user_interactive -and $displays.Count -gt 0) {
+            $window = [Windows.Forms.Form]::new()
+            $window.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
+            $window.ClientSize = [Drawing.Size]::new(360, 240)
+            $window.FormBorderStyle = [Windows.Forms.FormBorderStyle]::None
+            $window.TopMost = $true
+            $window.BackColor = [Drawing.Color]::Fuchsia
+            $bitmap = [Drawing.Bitmap]::new(1, 1)
+            $graphics = [Drawing.Graphics]::FromImage($bitmap)
+            try {
+              $window.Show()
+              $window.Refresh()
+              $center = $window.PointToScreen([Drawing.Point]::new(180, 120))
+              for ($attempt = 0; $attempt -lt 8 -and -not $receipt.test_window_captured; ++$attempt) {
+                [Windows.Forms.Application]::DoEvents()
+                Start-Sleep -Milliseconds 250
+                $graphics.CopyFromScreen($center.X, $center.Y, 0, 0, [Drawing.Size]::new(1, 1))
+                $receipt.test_window_captured = $bitmap.GetPixel(0, 0).ToArgb() -eq $window.BackColor.ToArgb()
+              }
+              $receipt.outcome = if ($receipt.test_window_captured) { 'test_pixel_verified' } else { 'test_pixel_missing' }
+            } catch {
+              $receipt.outcome = $_.Exception.GetType().Name
+            } finally {
+              $graphics.Dispose()
+              $bitmap.Dispose()
+              $window.Dispose()
+            }
+          }
+          $receipt | ConvertTo-Json -Depth 4 | Tee-Object -FilePath "$env:RUNNER_TEMP/desktop-probe.json"
+
+      - name: Upload display counts and capture receipt
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop-probe
+          path: ${{ runner.temp }}/desktop-probe.json
+
+  candidate:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build\vcpkg-binary-cache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Set up pinned vcpkg
+        id: vcpkg
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg "$env:GITHUB_WORKSPACE/vcpkg"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C "$env:GITHUB_WORKSPACE/vcpkg" checkout --detach $baseline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:GITHUB_WORKSPACE/vcpkg/bootstrap-vcpkg.bat"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          "VCPKG_ROOT=$env:GITHUB_WORKSPACE\vcpkg" >> $env:GITHUB_ENV
+          "commit=$baseline" >> $env:GITHUB_OUTPUT
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/vcpkg-binary-cache
+          key: ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Configure the pinned SDK and GUI build
+        shell: pwsh
+        run: |
+          cmake --preset vs2022-x64 -DREDCLAW_P2P_DOWNLOAD=ON -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
+          exit $LASTEXITCODE
+
+      - name: Save configured dependencies
+        if: steps.vcpkg_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build/vcpkg-binary-cache
+          key: ${{ steps.vcpkg_cache.outputs.cache-primary-key }}
+
+      - name: Build and stage the Debug candidate
+        shell: pwsh
+        run: |
+          .\build.ps1 -SkipConfigure -Configuration Debug -Target redclaw_desktop -DebugBuildPreset debug -Parallel 4
+          exit $LASTEXITCODE
+
+      - name: Run real capture, presentation, and media recovery
+        shell: pwsh
+        run: |
+          $evidence = Join-Path $env:RUNNER_TEMP 'redclaw-evidence'
+          New-Item -ItemType Directory -Path $evidence | Out-Null
+          $runtime = (Resolve-Path -LiteralPath 'release/Debug/redclaw_desktop.exe').Path
+          $harness = (Resolve-Path 'scripts/service/run-local-dual-gui-integration-test.ps1').Path
+          $scene = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
+            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+            (Resolve-Path 'scripts/capture/run-local-high-motion-scene.ps1').Path,
+            '-Width', '640', '-Height', '480', '-DurationSeconds', '600',
+            '-ReportFile', "$env:RUNNER_TEMP/redclaw-motion.json"
+          ) -RedirectStandardError "$env:RUNNER_TEMP/redclaw-motion-error.txt"
+          try {
+            $cases = @(
+              @{ name = 'native-dht'; signal = 'dht'; loss = $false },
+              @{ name = 'native-dht-fragment-loss'; signal = 'dht'; loss = $true }
+            )
+            $rows = foreach ($case in $cases) {
+              $report = Join-Path $env:RUNNER_TEMP ("redclaw-" + $case.name)
+              $args = @('-NoProfile', '-File', $harness, '-SkipBuild', '-ShowWindows',
+                '-RuntimeExe', $runtime, '-SignalTransport', $case.signal, '-HostLeadSeconds', '8',
+                '-StableSeconds', '8', '-RunSeconds', '125', '-ReportRoot', $report)
+              if ($case.loss) { $args += '-DropOneMediaFragment' }
+              & pwsh @args *> "$report.txt"
+              $exitCode = $LASTEXITCODE
+              $resultFile = Get-ChildItem -LiteralPath $report -Filter result.json -Recurse -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+              $result = if ($resultFile) { Get-Content -LiteralPath $resultFile.FullName -Raw | ConvertFrom-Json }
+              [pscustomobject]@{
+                case = $case.name
+                signal = $case.signal
+                injected_fragment_loss = $case.loss
+                exit_code = $exitCode
+                result_available = $null -ne $result
+                passed = $exitCode -eq 0 -and [bool]$result.overall_passed
+                failed_checks = @($result.failed_checks | Where-Object { $_ -match '^[a-z0-9_]+$' })
+                failure_classification = if ($result.failure_classification -match '^[a-z0-9_]+$') { $result.failure_classification }
+                screenshot_verified = [bool]$result.screenshot_sha256
+              }
+            }
+            [ordered]@{
+              commit = $env:GITHUB_SHA
+              runtime_sha256 = (Get-FileHash -LiteralPath $runtime).Hash
+              topology = 'one_windows_vm_two_gui_processes'
+              cases = @($rows)
+            } | ConvertTo-Json -Depth 5 | Tee-Object -FilePath "$evidence/native-gui.json"
+            if (@($rows | Where-Object { -not $_.passed }).Count) { exit 1 }
+          } finally {
+            if (-not $scene.HasExited) { Stop-Process -Id $scene.Id }
+          }
+
+      - name: Upload the allowlisted native test receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-candidate-receipt
+          path: ${{ runner.temp }}/redclaw-evidence/native-gui.json
+          if-no-files-found: ignore
