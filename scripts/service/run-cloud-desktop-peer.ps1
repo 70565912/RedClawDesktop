@@ -39,6 +39,19 @@ if ($Phase -eq 'Prepare') {
     return
 }
 
+if ($Role -eq 'host' -and $Phase -eq 'RunScenes') {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+        throw 'This fixture authorizes input only in a disposable GitHub-hosted Windows runner.'
+    }
+    # The normal Host GUI reads this checkbox from its Qt settings at startup.
+    $hostSettings = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\RedClaw\RedClawDesktop\host')
+    try {
+        $hostSettings.SetValue('allow_remote_control', 1, [Microsoft.Win32.RegistryValueKind]::DWord)
+    } finally {
+        $hostSettings.Dispose()
+    }
+}
+
 function Get-PeerStatus {
     try {
         Get-Content -LiteralPath (Join-Path $runtimeLogs 'status.json') -Raw | ConvertFrom-Json
@@ -113,19 +126,36 @@ function Get-HostSceneEvidence {
                 [ordered]@{ utc = $Matches.utc; event = $Matches.event; display = [int]$Matches.display }
             }
         })
-    $lines = @(Get-RuntimeLines)
+    $lines = @(Get-RuntimeLines | Sort-Object -Unique)
+    $captureFields = @('source_revision','submission_fps','held_bitrate_kbps','still_bitrate_kbps')
+    $timestamped = '^\[(?<utc>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+)\]'
     [ordered]@{
         input_events = $events
-        static_refresh = @($lines | Where-Object { $_ -like '*Runtime static still refresh*' } |
-            Sort-Object -Unique | ForEach-Object {
-                Read-NumericFields $_ @('source_revision','submission_fps','held_bitrate_kbps','still_bitrate_kbps')
-            })
-        peer_pause_transitions = @($lines | Where-Object { $_ -like '*Runtime stream adaptation stats role=host *' } |
-            ForEach-Object {
-                if ($_ -match '^\[(?<time>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)\].* peer_playback_paused=(?<state>[01])\b') {
-                    [ordered]@{ log_time = $Matches.time; paused = [int]$Matches.state }
-                }
-            } | Select-Object -Last 120)
+        static_refresh = @($lines | ForEach-Object {
+            if ($_ -match ($timestamped + '.*Runtime static still refresh ')) {
+                [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ $captureFields }
+            }
+        })
+        reference_frames = @($lines | ForEach-Object {
+            if ($_ -match ($timestamped + '.*Runtime static reference frame ')) {
+                [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @('bytes','width','height') }
+            }
+        })
+        playback = @($lines | ForEach-Object {
+            if ($_ -match ($timestamped + '.*Runtime stream adaptation stats role=host .* peer_playback_paused=[01]\b')) {
+                [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @('applied_fps','peer_playback_paused','peer_playback_version','peer_presented_total') }
+            }
+        })
+        input_lease_expired = @($lines | ForEach-Object {
+            if ($_ -match ($timestamped + '.*Runtime remote input first_pause role=host .* reason=lease_expired ')) {
+                [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @('last_sync_age_ms','applied_sequence','capture_generation') }
+            }
+        })
+        transport = @($lines | ForEach-Object {
+            if ($_ -match ($timestamped + '.*Runtime media transport feedback stats role=host ')) {
+                [ordered]@{ utc = $Matches.utc + 'Z'; fields = Read-NumericFields $_ @('transport_acked_packets_total','transport_lost_packets_total','expired_in_flight_packets') }
+            }
+        })
     }
 }
 
@@ -206,7 +236,7 @@ try {
         '--ice-server','stun:stun.l.google.com:19302','--ice-server','stun:stun.cloudflare.com:3478',
         '--log-dir',$runtimeLogs,'--enable-debug-control','--debug-control-name','RedClawDesktop.CloudDebug.v1')
     if ($Role -eq 'host') {
-        $options += @('--gui-persist-host-wait','--stream-require-capture','--allow-remote-input')
+        $options += @('--gui-persist-host-wait','--stream-require-capture')
         $sceneOptions = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
         if ($Phase -eq 'RunScenes') {
             $sceneOptions += @((Join-Path $PSScriptRoot 'run-cloud-desktop-test-board.ps1'), '-Directory', $root)

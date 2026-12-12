@@ -127,6 +127,8 @@ try {
         $start = Get-Debug 'remote_control_start'
         if (-not $start.ok -or -not $start.result.remote_input.active) {
             $receipt.input_lease.start_error = $start.error_code
+            $receipt.input_lease.host_state = $start.result.remote_input.state
+            $receipt.input_lease.host_reason = $start.result.remote_input.reason
             throw 'Input Start did not activate.'
         }
         $click = Get-Debug 'remote_input_mouse_click' @{ NormalizedX = 32768; NormalizedY = 32768 }
