@@ -2,12 +2,21 @@ name: Cloud Windows desktop validation
 
 on:
   workflow_dispatch:
+    inputs:
+      profile:
+        description: Desktop verification profile
+        type: choice
+        options: [scenes, loss]
+        default: scenes
   push:
     branches:
       - cursor/cloud-agent-1796806557052-06f09
     paths:
       - .github/workflows/cloud-windows-desktop.yml
       - scripts/service/run-cloud-desktop-peer.ps1
+      - scripts/service/run-cloud-desktop-test-board.ps1
+      - scripts/service/test-cloud-desktop-scenes.ps1
+      - scripts/service/invoke-cloud-test-window.ps1
 
 permissions:
   contents: read
@@ -77,7 +86,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [loopback, host, controller]
+        lane: ${{ fromJSON(inputs.profile == 'loss' && '["loopback","host","controller"]' || '["host","controller"]') }}
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}\build\vcpkg-binary-cache
     steps:
@@ -236,13 +245,18 @@ jobs:
         shell: pwsh
         env:
           DESKTOP_ROLE: ${{ matrix.lane }}
+          DESKTOP_PHASE: ${{ inputs.profile == 'loss' && 'RunLoss' || 'RunScenes' }}
           GH_TOKEN: ${{ github.token }}
-        run: ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -Phase RunLoss
+        run: ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -Phase $env:DESKTOP_PHASE
 
       - name: Upload allowlisted cross-runner counters
         if: always() && matrix.lane != 'loopback'
         uses: actions/upload-artifact@v4
         with:
           name: windows-independent-${{ matrix.lane }}
-          path: ${{ runner.temp }}/redclaw-peer-evidence/${{ matrix.lane }}.json
+          path: |
+            ${{ runner.temp }}/redclaw-peer-evidence/${{ matrix.lane }}.json
+            ${{ runner.temp }}/redclaw-peer-evidence/scenes.json
+            ${{ runner.temp }}/redclaw-peer-evidence/board-static.png
+            ${{ runner.temp }}/redclaw-peer-evidence/board-resumed.png
           if-no-files-found: ignore

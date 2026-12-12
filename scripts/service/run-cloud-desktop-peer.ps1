@@ -4,7 +4,7 @@ param(
     [ValidateSet('host', 'controller')]
     [string]$Role,
     [Parameter(Mandatory)]
-    [ValidateSet('Prepare', 'RunLoss')]
+    [ValidateSet('Prepare', 'RunLoss', 'RunScenes')]
     [string]$Phase
 )
 
@@ -72,7 +72,7 @@ function Get-LossCounters {
             $marker = [regex]::Match($_, '\b(?:freshness|classification)=(fresh|delayed|expired|stale_revision|unknown_frame)\b')
             $cause = [regex]::Match($_, '\breason=(incomplete_frame_superseded|fragment_reassembly_failure|incomplete_frame_expired)\b')
             [ordered]@{
-                fields = Read-NumericFields $_ @('frame_id','count','age_ms','feedback_age_ms','observed_rate_revision','current_rate_revision','frame_rate_revision')
+                fields = Read-NumericFields $_ @('frame_id','count','feedback_age_ms','observed_revision','current_revision')
                 classification = $marker.Groups[1].Value
                 reason = $cause.Groups[1].Value
             }
@@ -85,7 +85,8 @@ function Get-LossCounters {
             'qa_media_loss_frame_id','qa_media_recovery_keyframe_id')
         transport = Read-NumericFields $transport @(
             'transport_lost_packets_total','feedback_received_total','feedback_sent_total',
-            'feedback_invalid_total','transport_probe_total','pacer_deadline_drops')
+                'feedback_invalid_total','transport_probe_total','pacer_deadline_drops',
+                'expired_in_flight_packets','transport_acked_packets_total')
         adaptation = Read-NumericFields $adaptation @(
             'rate_revision','feedback_age_ms','feedback_fresh_total','feedback_delayed_total',
             'feedback_expired_total','feedback_stale_revision_total','feedback_unknown_frame_total')
@@ -99,8 +100,7 @@ $receipt = [ordered]@{
     commit = $env:GITHUB_SHA
     role = $Role
     topology = 'independent_github_windows_runners'
-    instance = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
-        [Text.Encoding]::UTF8.GetBytes("$context/$env:COMPUTERNAME"))).Substring(0, 16)
+    runner_public_key_sha256 = (Get-FileHash -LiteralPath $keyPath).Hash
     display_count = @([Windows.Forms.Screen]::AllScreens).Count
     user_interactive = [Environment]::UserInteractive
     stage = 'peer_key'
@@ -118,6 +118,7 @@ try {
         if (-not $received) { Start-Sleep -Seconds 3 }
     } until ($received -or [DateTimeOffset]::UtcNow -ge $keyDeadline)
     if (-not $received) { throw 'The peer public key was unavailable.' }
+    Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
 
     $localKey = $null
     $peerKey = $null
@@ -172,12 +173,25 @@ try {
         '--enable-workspace-control','--workspace-control-name','RedClawDesktop.CloudWorkspace.v1')
     if ($Role -eq 'host') {
         $options += @('--gui-persist-host-wait','--stream-require-capture','--allow-remote-input')
-        $scene = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru -ArgumentList @(
-            '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-            (Resolve-Path 'scripts/capture/run-local-high-motion-scene.ps1').Path,
-            '-Width', '640', '-Height', '480', '-DurationSeconds', '600',
-            '-ReportFile', (Join-Path $root 'motion.json')
-        ) -RedirectStandardError (Join-Path $root 'motion-error.txt')
+        $sceneOptions = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
+        if ($Phase -eq 'RunScenes') {
+            $sceneOptions += @((Join-Path $PSScriptRoot 'run-cloud-desktop-test-board.ps1'), '-Directory', $root)
+        } else {
+            $sceneOptions += @(
+                (Resolve-Path 'scripts/capture/run-local-high-motion-scene.ps1').Path,
+                '-Width', '640', '-Height', '480', '-DurationSeconds', '600',
+                '-ReportFile', (Join-Path $root 'motion.json'))
+        }
+        $scene = Start-Process -FilePath powershell.exe -WindowStyle Hidden -PassThru -ArgumentList $sceneOptions -RedirectStandardError (Join-Path $root 'motion-error.txt')
+        if ($Phase -eq 'RunScenes') {
+            $fixtureDeadline = [DateTimeOffset]::UtcNow.AddSeconds(20)
+            while (-not $scene.HasExited -and -not (Test-Path -LiteralPath (Join-Path $root 'fixture-state.json')) -and
+                   [DateTimeOffset]::UtcNow -lt $fixtureDeadline) { Start-Sleep -Milliseconds 200 }
+            if (-not (Test-Path -LiteralPath (Join-Path $root 'fixture-state.json'))) {
+                $receipt.stage = 'fixture_startup'
+                throw 'The Host did not create the visible test board.'
+            }
+        }
     } else {
         $options += @('--stream-qa-drop-one-media-fragment','--stream-qa-incomplete-feedback-class','fresh')
     }
@@ -185,12 +199,16 @@ try {
     $launch = [Diagnostics.ProcessStartInfo]::new($executable)
     $launch.WorkingDirectory = Split-Path $executable -Parent
     $launch.UseShellExecute = $false
+    $launch.RedirectStandardOutput = $true
+    $launch.RedirectStandardError = $true
     foreach ($option in $options) { $launch.ArgumentList.Add($option) }
     $runtime = [Diagnostics.Process]::Start($launch)
+    $stdout = $runtime.StandardOutput.ReadToEndAsync()
+    $stderr = $runtime.StandardError.ReadToEndAsync()
     $code = $null
     $options = $null
     $receipt.stage = 'await_streaming'
-    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(195)
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(220)
     $activeAt = $null
     $samples = [Collections.Generic.List[object]]::new()
     while (-not $runtime.HasExited -and [DateTimeOffset]::UtcNow -lt $deadline) {
@@ -218,16 +236,37 @@ try {
             })
             if (-not $activeAt -and $status.phase -eq 'streaming' -and $status.connected -and $status.channel_open) {
                 $activeAt = [DateTimeOffset]::UtcNow
-                $receipt.stage = 'observe_loss'
-                $deadline = $activeAt.AddSeconds($(if ($Role -eq 'host') { 78 } else { 55 }))
+                $receipt.stage = if ($Phase -eq 'RunLoss') { 'observe_loss' } else { 'observe_desktop' }
+                $observationSeconds = if ($Phase -eq 'RunLoss') {
+                    if ($Role -eq 'host') { 78 } else { 55 }
+                } elseif ($Role -eq 'host') { 260 } else { 42 }
+                $deadline = $activeAt.AddSeconds($observationSeconds)
             }
+        }
+        if ($Role -eq 'host' -and (Test-Path -LiteralPath (Join-Path $root 'finished.request'))) {
+            break
         }
         Start-Sleep -Seconds 2
     }
     $receipt.session_samples = $samples.ToArray()
     $receipt.loss = Get-LossCounters
+    if ($Role -eq 'controller') {
+        $receipt.loss_injected = [long]$receipt.loss.desktop.qa_media_fragment_drops -eq 1
+        $receipt.recovery_keyframe_completed = $receipt.loss_injected -and
+            [long]$receipt.loss.desktop.qa_media_recovery_keyframe_id -gt [long]$receipt.loss.desktop.qa_media_loss_frame_id
+    }
     if (-not $activeAt) { throw 'The cross-runner pair did not enter streaming.' }
-    $receipt.stage = 'loss_observed'
+    if ($Phase -eq 'RunScenes') {
+        if ($Role -eq 'controller') {
+            $receipt.stage = 'desktop_scenarios'
+            & (Join-Path $PSScriptRoot 'test-cloud-desktop-scenes.ps1') -Controller $runtime -RuntimeLogs $runtimeLogs -EvidenceDirectory $evidence
+            $receipt.stage = 'desktop_scenarios_recorded'
+        } else {
+            $receipt.stage = 'host_desktop_observed'
+        }
+    } else {
+        $receipt.stage = 'loss_sampling_complete'
+    }
 } finally {
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }
     $receipt | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $evidence "$Role.json") -Encoding utf8
