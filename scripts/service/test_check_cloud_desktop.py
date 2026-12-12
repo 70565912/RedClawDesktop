@@ -3,7 +3,9 @@
 from datetime import datetime, timezone
 import unittest
 
-from check_cloud_desktop import SEC, continuity, motion, verify_recovery
+from check_cloud_desktop import (
+    CURVES, REFERENCES, SEC, compare_curves, continuity, motion, segment_metrics, verify_recovery,
+)
 
 
 def timestamp(seconds):
@@ -39,6 +41,72 @@ class MotionGate(unittest.TestCase):
                               (confirmation(), [])):
             with self.assertRaises(ValueError):
                 motion(self.first + frames, 0, 0, 0, [event], {})
+
+
+class CurveGate(unittest.TestCase):
+    def setUp(self):
+        def segment(rate, first, last):
+            return dict(bps=rate, first_fps=first, last_fps=last, queue_rises=0, repeated_rollback=False)
+        self.profiles = {}
+        for (name, rate), steady in zip(REFERENCES.items(), (14, 8, 12)):
+            self.profiles[name] = dict(passed=True, curve=[segment(rate, 4, steady)])
+        for name in (*CURVES, "varying"):
+            self.profiles[name] = dict(passed=True, curve=[
+                segment(rate, fps, fps) for rate, fps in zip(REFERENCES.values(), (3, 6, 9))])
+
+    def test_entry_cost_then_steady_rates_and_independent_replays(self):
+        self.profiles["curve"]["curve"][-1]["last_fps"] = 1
+        score = {}
+        compare_curves(self.profiles, score)
+        self.assertTrue(score["passed"])
+        self.assertEqual(score["reference_fps"], [4, 8, 12])
+        self.assertEqual(score["median_relative_delivery"], [0.75] * 3)
+        self.profiles["curve3"]["curve"][-1]["last_fps"] = 8.99
+        with self.assertRaisesRegex(ValueError, "clean curve"):
+            compare_curves(self.profiles, {})
+
+    def test_invalid_reference_cannot_lower_bar(self):
+        ref = self.profiles["ref840"]["curve"][0]
+        ref["last_fps"] = 1
+        with self.assertRaisesRegex(ValueError, "low-FPS"):
+            compare_curves(self.profiles, {})
+        ref["bps"] = 1000000
+        with self.assertRaisesRegex(ValueError, "wrong reference"):
+            compare_curves(self.profiles, {})
+
+    def test_separate_good_segments_do_not_make_one_successful_replay(self):
+        for i, name in enumerate(CURVES):
+            self.profiles[name]["curve"][i]["last_fps"] = 1
+        with self.assertRaisesRegex(ValueError, "complete clean curve"):
+            compare_curves(self.profiles, {})
+
+    def test_loss_case_and_pressure_are_checked_separately(self):
+        segment = self.profiles["varying"]["curve"][-1]
+        for field, value in (("last_fps", 1), ("queue_rises", 3), ("repeated_rollback", True)):
+            old = segment[field]
+            segment[field] = value
+            with self.assertRaises(ValueError):
+                compare_curves(self.profiles, {})
+            segment[field] = old
+
+    def test_alignment_repeated_feedback_and_missing_capacity(self):
+        decisions = [dict(utc=timestamp(i), fields=dict(
+            matched_feedback=i + 1, feedback_fresh=1, media_queue_ms=i * 5,
+            queue_allowance_us=1000, delivery_valid=0, acked_bitrate_kbps=600)) for i in range(22)]
+        frames = list(range(0, 22 * SEC, SEC))
+        def measure():
+            return segment_metrics(frames, 0, 22 * SEC, -10000, 10000, decisions)
+        result = measure()
+        self.assertIsNone(result["median_delivery_kbps"])
+        self.assertEqual(result["low_seconds"], 21)
+        self.assertEqual(result["queue_rises"], 21)
+        self.assertLess(result["first_fps"], 1)
+        for decision in decisions:
+            decision["fields"]["matched_feedback"] = 1
+        self.assertEqual(measure()["queue_rises"], 0)
+        decisions.clear()
+        with self.assertRaisesRegex(ValueError, "sparse"):
+            measure()
 
 
 class RecoveryGate(unittest.TestCase):

@@ -63,6 +63,74 @@ protected:
     MediaCongestionSample sample;
 };
 
+TEST_F(DrainingMediaProbe, ProtectedSingleFramesCanReopenOnlyAMeasuredProbe) {
+    seed();
+    sample.demand.target_fps = 30;
+    ASSERT_EQ(observe(3000, 826, 591).cap_reason, "protect_control_path");
+    sample.demand.target_fps = 1;
+    ++sample.rate_revision;
+    sample.transport.matched_packet_kbps = 750;
+    EXPECT_FALSE(observe(4000, 2, 94).probe);
+    EXPECT_FALSE(observe(5000, 2, 77).probe);
+    EXPECT_FALSE(observe(6000, 2, 77, false).probe);
+    const auto start = observe(7000, 2, 74);
+    ASSERT_TRUE(start.probe);
+    EXPECT_FALSE(start.budget_probed);
+    EXPECT_LE(start.recovery_probe.wire_budget_bytes, 64U * 1024U);
+    EXPECT_TRUE(finish(7500, 72, start.recovery_probe.generation).clear_probe_budget);
+}
+
+TEST_F(DrainingMediaProbe, FailedProtectedProbeCannotRestoreDemandFloor) {
+    seed();
+    sample.pacing_floor_kbps = 1818;
+    sample.demand.target_fps = 30;
+    ASSERT_EQ(observe(3000, 826, 591).cap_reason, "protect_control_path");
+    sample.demand.target_fps = 1;
+    ++sample.rate_revision;
+    sample.transport.matched_packet_kbps = 750;
+    (void)observe(4000, 2, 94);
+    (void)observe(5000, 2, 77);
+    const auto start = observe(6000, 2, 74);
+    ASSERT_TRUE(start.probe);
+    sample.demand.probe_end_sequence = 16;
+    sample.transport.latest_acknowledged_sequence = 16;
+    sample.transport.probe_generation = start.recovery_probe.generation;
+    sample.transport.probe_acknowledged_bytes = 8100;
+    sample.transport.probe_delivery_bitrate_kbps = 232;
+    sample.transport.probe_rate_valid = true;
+    const auto failed = observe(6500, 1, 72);
+    EXPECT_FALSE(failed.budget_probed);
+    EXPECT_EQ(failed.pacing_bitrate_kbps, 128U);
+    sample.transport.matched_packet_kbps = 220;
+    const auto later = observe(10000, 2, 74);
+    EXPECT_EQ(later.cap_reason, "protect_control_path");
+    EXPECT_EQ(later.pacing_bitrate_kbps, 128U);
+}
+
+TEST_F(DrainingMediaProbe, WeakOrUnhealthySingleFramesKeepControlProtection) {
+    seed();
+    sample.demand.target_fps = 30;
+    ASSERT_EQ(observe(3000, 826, 591).cap_reason, "protect_control_path");
+    sample.demand.target_fps = 1;
+    ++sample.rate_revision;
+    sample.transport.matched_packet_kbps = 230;
+    for (unsigned i = 4; i <= 7; ++i) {
+        EXPECT_EQ(observe(i * 1000, 1, 72).cap_reason, "protect_control_path");
+    }
+    sample.transport.matched_packet_kbps = 750;
+    sample.transport.loss_per_mille = 1;
+    EXPECT_FALSE(observe(8000, 1, 72).probe);
+    sample.transport.loss_per_mille = 0;
+    EXPECT_FALSE(observe(9000, 1, 72).probe);
+    EXPECT_FALSE(observe(10000, 1, 96).probe);
+    sample.buffered_amount = 1;
+    EXPECT_FALSE(observe(11000, 1, 96).probe);
+    sample.buffered_amount = 0;
+    ++sample.rate_revision;
+    EXPECT_FALSE(observe(12000, 1, 96).probe);
+    EXPECT_EQ(observe(13000, 1, 200).pacing_bitrate_kbps, 128U);
+}
+
 TEST_F(DrainingMediaProbe, FallingQueueAndNewMatchedFeedbackCanExerciseCadenceBeforeDrainCompletes) {
     seed();
     EXPECT_FALSE(observe(3000, 465, 555).probe);
@@ -616,6 +684,64 @@ TEST(StreamAdaptationRegression, NewClearBudgetCanReplaceAnUnconfirmedLowerTrial
     const auto rollback = tick(13);
     EXPECT_EQ(rollback.target_fps, 1U);
     EXPECT_EQ(rollback.trial_rollback, FrameRateTrialRollback::kQueueGrowth);
+}
+
+TEST(StreamAdaptationRegression, LowRateTransitionWaitsOneSampleAndRetriesBelowTheFailedBudget) {
+    ReceiverDecodeCapacityController receiver;
+    ReceiverDecodeCapacitySample s;
+    s.current_target_fps = 1;
+    s.maximum_target_fps = 30;
+    s.source_revision = 1;
+    s.rate_revision = 8;
+    s.window_ms = 1000;
+    s.source_active = true;
+    s.displayable_caught_up = true;
+    s.revision_consistent = true;
+    s.presentation_feedback_available = true;
+    s.network_stable = true;
+    s.wire_bytes_per_frame = 8150;
+    s.media_queue_ms = 62;
+    s.probed_target_fps = 12;
+    s.clear_probe_generation = 1;
+    const auto tick = [&](unsigned frames) {
+        ++s.matched_feedback_id;
+        s.transmitted_frames = frames;
+        s.decoded_frames = frames;
+        s.presented_frames = frames;
+        s.reassembled_frames = frames;
+        return receiver.update(s);
+    };
+    ASSERT_EQ(tick(1).target_fps, 12U);
+    ++s.rate_revision;
+    s.current_target_fps = 12;
+    s.revision_consistent = false;
+    s.media_queue_ms = 114;
+    EXPECT_TRUE(tick(0).trial_active);
+    s.revision_consistent = true;
+    const auto pressure = tick(9);
+    ASSERT_EQ(pressure.trial_rollback, FrameRateTrialRollback::kQueueGrowth);
+    ASSERT_EQ(pressure.target_fps, 1U);
+    ++s.rate_revision;
+    s.current_target_fps = 1;
+    s.media_queue_ms = 60;
+    s.clear_probe_generation = 2;
+    for (unsigned i = 0; i < 4; ++i) {
+        ASSERT_EQ(tick(1).target_fps, 1U);
+    }
+    ASSERT_EQ(tick(1).target_fps, 9U);
+    ++s.rate_revision;
+    s.current_target_fps = 9;
+    s.clear_probe_generation = 3;
+    EXPECT_EQ(tick(9).target_fps, 9U);
+    s.clear_probe_generation = 4;
+    s.probed_target_fps = 24;
+    ASSERT_EQ(tick(9).target_fps, 24U);
+    ++s.rate_revision;
+    s.current_target_fps = 24;
+    s.revision_consistent = false;
+    s.media_queue_ms = 110;
+    s.trial_blocked = true;
+    EXPECT_EQ(tick(0).trial_rollback, FrameRateTrialRollback::kTransportPressure);
 }
 
 TEST(StreamAdaptationRegression, RttIsConsumedOnceAndDirectPressureRemainsImmediate) {
@@ -1718,6 +1844,7 @@ TEST(MediaTransportTiming, SparseMatchedAcksClearHistoryAfterDeepCap) {
     EXPECT_EQ(second.queue_delay_ms, 25U);
     EXPECT_GT(second.bounded_queue_excess_ms, 200U);
     EXPECT_EQ(second.matched_feedback_id, 47U);
+    EXPECT_EQ(second.matched_packet_kbps, 320U);
 
     const auto third_send_us = 48000000ULL;
     ASSERT_TRUE(acknowledge_timing_packet(estimator, 48, third_send_us,

@@ -29,6 +29,7 @@ constexpr std::uint64_t kDrainMinimumDropMs = 12;
 constexpr std::uint64_t kDrainQueueJitterMs = 8;
 constexpr std::uint64_t kDrainMaxFeedbackAgeMs = 1250;
 constexpr std::size_t kDrainingProbeFlightBytes = 2 * kPacketBytes;
+constexpr std::uint64_t kInteractiveFrameUs = 1000000ULL / kBitrateFirstMinFps;
 
 std::uint32_t frame_rate_for_budget(std::uint32_t kbps, std::uint32_t wire_bytes) {
     if (kbps == 0 || wire_bytes == 0) {
@@ -263,6 +264,29 @@ void MediaCongestionController::observe_media_queue_locked(const MediaCongestion
     drain.last_queue_ms = queue_ms;
 }
 
+bool MediaCongestionController::protected_probe_ready_locked(const MediaCongestionSample& sample) {
+    // At 1 FPS the whole packet's serialization delay can exceed the old
+    // 30 FPS allowance indefinitely. Require two separate, non-growing
+    // observations before letting the bounded cadence probe measure capacity.
+    const auto& t = sample.transport;
+    if (sample.demand.target_fps != 1 || !sample.cadence_probe_allowed
+        || !sample.presentation_advanced || sample.demand.resource_limited
+        || sample.recovery_budget_blocked || sample.local_backpressure || sample.native_send_queue_blocked
+        || !sample.rtt_fresh || decision_.rtt_recovery.state != RttRecoveryState::kClear
+        || sample.buffered_amount != 0 || t.in_flight_bytes > kPacketBytes
+        || !t.feedback_fresh || t.feedback_age_ms > kDrainMaxFeedbackAgeMs || t.loss_per_mille != 0
+        || t.matched_feedback_id == 0 || t.matched_feedback_id != t.feedback_sample_id
+        || t.rate_revision != sample.rate_revision || t.matched_packet_kbps < kAdaptiveStreamBitrateFloorKbps
+        || (std::uint64_t{t.queue_delay_ms} + t.bounded_queue_excess_ms) * 1000 > kInteractiveFrameUs) {
+        media_queue_drain_ = {};
+        return false;
+    }
+    const auto previous_id = media_queue_drain_.feedback_id;
+    observe_media_queue_locked(sample);
+    return media_queue_drain_.feedback_id > previous_id
+        && media_queue_drain_.last_ms - media_queue_drain_.first_ms >= kDrainMinimumSpanMs;
+}
+
 MediaCongestionDecision MediaCongestionController::update_locked(
     const MediaCongestionSample& sample,
     bool native_queue_vote,
@@ -299,7 +323,8 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         : std::max<std::uint64_t>(1, 1000000ULL / sample.demand.target_fps);
     const auto noise_us = static_cast<std::uint64_t>(queue_noise_.quantile(0.95));
     if (queue_allowance_us_ == 0) queue_allowance_us_ = std::max(frame_us, packet_us);
-    const auto allowance = queue_allowance_us_;
+    bool protected_probe = protecting_control_path_
+        && recovery_probe_.phase == MediaRecoveryProbePhase::kProbing;
     const auto media_queue_us = t.feedback_fresh
         ? static_cast<std::uint64_t>(t.queue_delay_ms) * 1000ULL : 0;
     const auto rtt_queue_us = sample.rtt_fresh
@@ -318,19 +343,32 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         observed_expired_packets_ = t.expired_in_flight_packets;
         if (sample.demand.target_fps != 0 && (severe_ping_queue || feedback_stalled)) {
             protecting_control_path_ = true;
-        } else if (protecting_control_path_ && t.feedback_fresh && sample.buffered_amount == 0
-            && d.rtt_recovery.state == RttRecoveryState::kClear && media_queue_us <= allowance) {
+            protected_probe = false;
+            media_queue_drain_ = {};
+        } else if (protecting_control_path_ && !protected_probe && t.feedback_fresh && sample.buffered_amount == 0
+            && d.rtt_recovery.state == RttRecoveryState::kClear && media_queue_us <= queue_allowance_us_) {
             protecting_control_path_ = false;
             last_network_drain_ms_ = sample.now_steady_ms;
             d.cap_reason = "control_path_drained";
+        } else if (protecting_control_path_ && !protected_probe && frame_wire_bytes_ != 0
+            && sample.now_steady_ms >= next_probe_ms_ && protected_probe_ready_locked(sample)) {
+            protected_probe = true;
         }
     }
-    if (protecting_control_path_) {
+    // Lend headroom to the tagged train only. No new demand floor or
+    // learned queue allowance until its matching ACK proves a usable rate.
+    const auto allowance = protected_probe ? kInteractiveFrameUs : queue_allowance_us_;
+    if (protecting_control_path_ && (!protected_probe || !sample.media_channel_open
+        || !t.feedback_fresh || t.loss_per_mille != 0 || sample.native_send_queue_blocked
+        || sample.local_backpressure || sample.buffered_amount != 0 || queue_us > allowance
+        || !sample.cadence_probe_allowed || sample.recovery_budget_blocked
+        || sample.demand.resource_limited || d.rtt_recovery.state != RttRecoveryState::kClear)) {
         deep_cap_recovery_ = true;
         pacing_bitrate_kbps_ = std::min(pacing_bitrate_kbps_, kControlProtectionRateKbps);
         confirmed_rate_kbps_ = pacing_bitrate_kbps_;
         if (recovery_probe_.phase == MediaRecoveryProbePhase::kProbing) {
             recovery_probe_.phase = MediaRecoveryProbePhase::kCancelled;
+            media_queue_drain_ = {};
         }
         draining_probe_ = false;
         budget_probe_ack_ms_ = 0;
@@ -448,7 +486,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         const bool probe_pressure = draining_probe_ ? !draining_probe_safe : pressure;
         if (cadence_probe && completed && !expired && !probe_pressure && t.loss_per_mille == 0 && t.probe_rate_valid
             && t.rate_revision == cadence_probe_revision_ && t.rate_revision == sample.rate_revision
-            && (!draining_probe_ || t.matched_feedback_id == t.feedback_sample_id)
+            && (!(draining_probe_ || protected_probe) || t.matched_feedback_id == t.feedback_sample_id)
             && t.probe_acknowledged_bytes != 0
             && d.rtt_recovery.state == RttRecoveryState::kClear && sample.cadence_probe_allowed
             && sample.now_steady_ms >= last_recovery_rtt_ack_ms_
@@ -457,14 +495,25 @@ MediaCongestionDecision MediaCongestionController::update_locked(
             const auto bits = t.probe_acknowledged_bytes * 8000.0;
             const auto conservative = rate_kbps(bits / (bits / t.probe_delivery_bitrate_kbps + 1000.0));
             const auto measured = std::min(conservative, recovery_probe_.cadence_probe_kbps);
-            media_budget_kbps_ = rate_kbps(0.90 * measured);
-            budget_probe_ack_ms_ = sample.now_steady_ms;
-            const bool awaiting_drain = draining_probe_ && sample.demand.target_fps == 1 && pressure;
-            pacing_bitrate_kbps_ = awaiting_drain ? recovery_probe_original_rate_
-                : std::max(recovery_probe_original_rate_, media_budget_kbps_);
-            confirmed_rate_kbps_ = pacing_bitrate_kbps_;
-            recovery_probe_.phase = MediaRecoveryProbePhase::kConfirmed;
-            d.cap_reason = d.reason = draining_probe_ ? "draining_cadence_probe_measured" : "cadence_probe_measured";
+            const auto budget = rate_kbps(0.90 * measured);
+            if (protected_probe && budget < kAdaptiveStreamBitrateFloorKbps) {
+                recovery_probe_.phase = MediaRecoveryProbePhase::kCancelled;
+                pacing_bitrate_kbps_ = recovery_probe_original_rate_;
+            } else {
+                if (protected_probe) {
+                    protecting_control_path_ = false;
+                    last_network_drain_ms_ = sample.now_steady_ms;
+                    queue_allowance_us_ = allowance;
+                }
+                media_budget_kbps_ = budget;
+                budget_probe_ack_ms_ = sample.now_steady_ms;
+                const bool awaiting_drain = draining_probe_ && sample.demand.target_fps == 1 && pressure;
+                pacing_bitrate_kbps_ = awaiting_drain ? recovery_probe_original_rate_
+                    : std::max(recovery_probe_original_rate_, media_budget_kbps_);
+                confirmed_rate_kbps_ = pacing_bitrate_kbps_;
+                recovery_probe_.phase = MediaRecoveryProbePhase::kConfirmed;
+                d.cap_reason = d.reason = draining_probe_ ? "draining_cadence_probe_measured" : "cadence_probe_measured";
+            }
         } else if (!cadence_probe && completed && t.probe_rate_valid && !pressure && t.loss_per_mille == 0
             && t.probe_delivery_bitrate_kbps > recovery_probe_original_rate_) {
             confirmed_rate_kbps_ = std::min(pacing_bitrate_kbps_, t.probe_delivery_bitrate_kbps);
@@ -480,6 +529,9 @@ MediaCongestionDecision MediaCongestionController::update_locked(
             draining_probe_ = false;
         }
         if (recovery_probe_.phase != MediaRecoveryProbePhase::kProbing) {
+            if (protecting_control_path_) {
+                media_queue_drain_ = {};
+            }
             const auto interval_ms = (horizon + t.feedback_jitter_us + 999) / 1000;
             next_probe_ms_ = sample.now_steady_ms + std::max<std::uint64_t>(interval_ms, cadence_probe ? 1500 : 0);
         }
@@ -593,7 +645,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         }
     }
     // Never normalize sustained congestion into a larger acceptable queue.
-    if (new_feedback && !pressure && t.loss_per_mille == 0
+    if (!protected_probe && new_feedback && !pressure && t.loss_per_mille == 0
         && queue_us <= std::max(frame_us, packet_us)) {
         queue_noise_.add(static_cast<double>(queue_us));
         // A backoff increases packet serialization time. It must not increase
@@ -604,7 +656,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     // Probes raise the cap only from non-application-limited delivery samples.
     // At low bitrates most frames fit in one packet, so such samples can be
     // absent indefinitely; the demand floor is the recovery path then.
-    if (sample.pacing_floor_kbps != 0 && !pressure
+    if (!protecting_control_path_ && sample.pacing_floor_kbps != 0 && !pressure
         && pacing_bitrate_kbps_ < sample.pacing_floor_kbps
         && recovery_probe_.phase != MediaRecoveryProbePhase::kProbing
         && (last_network_drain_ms_ == 0
@@ -731,7 +783,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         feedback_bytes + static_cast<double>(t.acknowledged_batch_bytes),
         static_cast<double>(kPacketBytes),
         static_cast<double>(transport_detail::kMaximumPacerWindowBytes)));
-    if (t.feedback_sample_id == 0) d.in_flight_limit_bytes = kPacketBytes;
+    if (t.feedback_sample_id == 0 || protecting_control_path_) d.in_flight_limit_bytes = kPacketBytes;
     if (draining_probe_ && recovery_probe_.phase == MediaRecoveryProbePhase::kProbing) {
         d.in_flight_limit_bytes = std::min(d.in_flight_limit_bytes, kDrainingProbeFlightBytes);
     }

@@ -160,7 +160,15 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     const bool fresh_clear_probe = sample.clear_probe_generation > last_clear_trial_probe_generation_
         && rtt_clear && fresh_matched && sample.network_stable && sample.native_send_queue_empty
         && !sample.hard_pressure && !sample.trial_blocked;
-    const auto measured_candidate = std::min(sample.maximum_target_fps, sample.probed_target_fps);
+    auto measured_candidate = std::min(sample.maximum_target_fps, sample.probed_target_fps);
+    // Keep the intermediate ceiling through replacements of an unconfirmed
+    // trial. A genuinely larger budget can still jump ahead after uncapping.
+    const auto baseline = trial_.baseline_fps != 0 ? trial_.baseline_fps : decision.target_fps;
+    if (baseline <= kLowFpsRecoveryCeiling && congestion_ceiling_fps_ > baseline
+        && congestion_ceiling_source_revision_ == sample.source_revision
+        && std::uint64_t{measured_candidate} * 3 / 4 <= congestion_ceiling_fps_) {
+        measured_candidate = std::min(measured_candidate, congestion_ceiling_fps_);
+    }
     trial_cooldown_ms_ -= std::min(trial_cooldown_ms_, sample.window_ms);
     if (trial_.baseline_fps != 0) {
         if (decision.target_fps == trial_.candidate_fps) {
@@ -169,8 +177,17 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             const bool within_deadline = trial_.elapsed_ms <= kFrameRateTrialDeadlineMs;
             const bool playback_interrupted = sample.playback_interrupted || !sample.source_active
                 || sample.source_revision != trial_.source_revision;
-            const bool growing_queue = fresh_matched && sample.media_queue_ms > trial_.initial_queue_ms
-                + 1000U / std::max(1U, sample.maximum_target_fps);
+            // The first cross-revision interval cannot show delivery at the
+            // new rate. Allow one bounded serialization transient on a clear
+            // low-rate jump. The original queue baseline and deadline stand.
+            const auto frame_ms = 1000U / std::max(1U, sample.maximum_target_fps);
+            const bool transition_watch = trial_.budget_trial && trial_.baseline_fps <= kLowFpsRecoveryCeiling
+                && trial_.elapsed_ms == sample.window_ms && !sample.revision_consistent
+                && sample.network_stable && rtt_clear && sample.native_send_queue_empty
+                && sample.media_queue_ms <= std::min(1000U / kBitrateFirstMinFps,
+                    1000U / trial_.candidate_fps + frame_ms);
+            const bool growing_queue = fresh_matched && !transition_watch
+                && sample.media_queue_ms > std::uint64_t{trial_.initial_queue_ms} + frame_ms;
             // A healthy, matched budget sample can survive a brief RTT rise.
             // Confirmation still waits for clear RTT within the original deadline.
             const bool healthy_rtt_watch = trial_.budget_trial

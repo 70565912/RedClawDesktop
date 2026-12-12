@@ -31,7 +31,8 @@ permissions:
   actions: read
 
 env:
-  DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'curve varying cap scenes' || inputs.profile }}
+  # Each reference and each replay gets a fresh peer session on the same two builds.
+  DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'cap ref1100 ref840 ref1000 curve curve2 curve3 varying scenes' || inputs.profile }}
 
 jobs:
   desktop-probe:

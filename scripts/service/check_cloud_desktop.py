@@ -6,6 +6,7 @@ import sys
 from bisect import bisect_left
 from datetime import datetime
 from pathlib import Path
+from statistics import median
 
 
 def require(condition, message):
@@ -25,6 +26,8 @@ def utc(row):
 
 
 SEC = 1_000_000
+REFERENCES = {"ref1100": 1100000, "ref840": 840000, "ref1000": 1000000}
+CURVES = ("curve", "curve2", "curve3")
 
 
 def between(rows, start, end):
@@ -145,13 +148,88 @@ def motion(frames, release, low, high, events, result):
     raise ValueError("no corroborated 24 FPS trial within 30 seconds")
 
 
+def segment_metrics(frames, start, end, low, high, decisions):
+    # Count only the time common to all plausible clock offsets.
+    a, b = start + high, end + low
+    span = min(22 * SEC, b - a)
+    require(span >= 19 * SEC, "short comparison window")
+    samples = [r["fields"] for r in between(decisions, start, end)]
+    require(samples and len(samples) * 2 * SEC >= end - start, "sparse adaptation decisions")
+    last_feedback = 0
+    persistent = streak = 0
+    estimates, rates = [], []
+    for f in samples:
+        if not f["feedback_fresh"] or f["matched_feedback"] <= last_feedback:
+            streak = 0
+            continue
+        last_feedback = f["matched_feedback"]
+        estimates.append(f["media_queue_ms"])
+        if f["delivery_valid"]:
+            rates.append(f["measured_delivery_kbps"])
+        # A single frame burst or an inherited queue that drains is not a buildup.
+        if (len(estimates) > 1 and estimates[-1] > estimates[-2]
+                and estimates[-1] * 1000 > f["queue_allowance_us"]):
+            streak += 1
+            persistent = max(persistent, streak)
+        else:
+            streak = 0
+    require(estimates, "missing matched feedback in limited segment")
+    return dict(first_fps=count(frames, a, a + span) * SEC / span,
+                last_fps=count(frames, b - span, b) * SEC / span,
+                low_seconds=sum(count(frames, t, t + SEC) <= 1 for t in range(a, b - SEC + 1, SEC)),
+                queue_rises=persistent, matched_queue_peak_ms=max(estimates),
+                median_delivery_kbps=median(rates) if rates else None,
+                peak_ack_kbps=max(s["acked_bitrate_kbps"] for s in samples))
+
+
+def compare_curves(profiles, comparison):
+    # Each constant-rate run starts at full speed. Use its entry cost only
+    # for the initial downshift, then compare with sustained limited delivery.
+    require(all(profiles[p]["passed"] for p in (*REFERENCES, *CURVES, "varying")),
+            "incomplete reference or replay")
+    refs = [profiles[p]["curve"][0] for p in REFERENCES]
+    require([s["bps"] for s in refs] == list(REFERENCES.values()), "wrong reference rate")
+    targets = [refs[0]["first_fps"], refs[1]["last_fps"], refs[2]["last_fps"]]
+    comparison["reference_fps"] = targets
+    require(all(s["last_fps"] > 3 for s in refs) and targets[0] > 0,
+            "constant reference did not leave low-FPS recovery")
+    complete = comparison["complete_replays"] = []
+    for name in (*CURVES, "varying"):
+        replay = profiles[name]
+        segments = replay["curve"]
+        require([s["bps"] for s in segments] == list(REFERENCES.values()), "wrong comparison curve")
+        ratios = [s["last_fps"] / ref for s, ref in zip(segments, targets)]
+        replay["relative_delivery"] = ratios
+        if name in CURVES and min(ratios) >= 0.75:
+            complete.append(name)
+    scores = [profiles[name]["relative_delivery"] for name in CURVES]
+    typical = [median(values) for values in zip(*scores)]
+    comparison["median_relative_delivery"] = typical
+    # Allow a quarter of a segment for adjustment. A good earlier segment
+    # cannot compensate for staying in protection after the bandwidth rises.
+    require(len(complete) >= 2, "fewer than two complete clean curve replays at 75 percent of reference")
+    require(profiles["varying"]["relative_delivery"][-1] >= 0.75,
+            "delivery still suppressed after external loss and bandwidth increase")
+    for name in (*CURVES, "varying"):
+        for segment in profiles[name]["curve"]:
+            require(segment["queue_rises"] < 3, name + " repeated above-allowance queue growth")
+            require(not segment["repeated_rollback"], name + " repeated failed rate without more budget")
+    comparison["passed"] = True
+
+
 def link_case(profile, host, client, hd, cd, result):
     h, c = read(hd / "link-host.json"), read(cd / "link-controller.json")
     for role, item in (("host", h), ("controller", c)):
         require(item["role"] == role and item["matching_udp_endpoint"] and item["complete"]
                 and item["removed"] and item["local_udp_port"] == 55000, "incomplete link fixture or cleanup")
-    varying = profile in ("curve", "varying")
-    rates = [1100000, 840000, 1000000] if varying else [630784, 262144]
+    varying = profile in CURVES or profile == "varying"
+    reference = profile in REFERENCES
+    if reference:
+        rates, durations = [REFERENCES[profile]], [66]
+    elif varying:
+        rates, durations = list(REFERENCES.values()), [22, 22, 22]
+    else:
+        rates, durations = [630784, 262144], [22, 46]
     timeline = h["events"]
     require([s["stage"] for s in timeline] == ["cap_active"] * len(rates) + ["cap_released"]
             and [s["bits_per_second"] for s in timeline] == rates + [0], "unexpected link curve")
@@ -185,10 +263,14 @@ def link_case(profile, host, client, hd, cd, result):
     require(base_end > base_start + 5 * SEC, "missing motion baseline")
     baseline = count(frames, base_start, base_end) * SEC / (base_end - base_start)
     result["baseline_fps"] = round(baseline, 3)
-    if not varying or profile == "curve":
+    if profile != "varying":
         require(baseline > 24, "baseline did not sustain above 24 FPS")
     result["curve"] = []
-    durations = [22, 22, 22] if varying else [22, 46]
+    decisions = {}
+    for event in events:
+        f = event["fields"]
+        if "fps_before" in f:
+            decisions.setdefault(f["decision_ms"], event)
     for i, rate in enumerate(rates):
         a, b = times[i:i+2]
         require(abs((b-a)/SEC - durations[i]) < 2, "incorrect cap duration")
@@ -196,7 +278,9 @@ def link_case(profile, host, client, hd, cd, result):
         applied = sorted({s["applied_fps"] for s in samples if "applied_fps" in s})
         require(applied and count(frames, a + high, b + low) > 0, "missing applied rate or playback")
         transport = [s for s in samples if "transport_queue_delay_ms" in s]
+        metrics = segment_metrics(frames, a, b, low, high, decisions.values()) if varying or reference else {}
         result["curve"].append(dict(bps=rate, seconds=(b-a)/SEC, applied=applied,
+                                    **metrics,
                                     fps=round(count(frames, a, b)*SEC/(b-a), 3),
                                     delivery_kbps=sorted({s["delivery_bitrate_kbps"] for s in transport}),
                                     peak_loss_per_mille=max(s["transport_loss_per_mille"] for s in transport),
@@ -205,19 +289,28 @@ def link_case(profile, host, client, hd, cd, result):
                                                     if "rtt_queue_delay_ms" in s)))
     result["post_30_60_fps"] = round(count(frames, release+30*SEC, release+60*SEC)/30, 3)
     rollbacks = result["rollbacks"] = []
-    for event in between(events, first, release + 60 * SEC):
+    opening = None
+    for event in decisions.values():
+        f = event["fields"]
+        if f["fps_after"] > f["fps_before"] and f["trial_active"]:
+            opening = f
+        if not first <= utc(event) < release + 60 * SEC:
+            continue
         if event.get("rollback"):
-            f = event["fields"]
             at = utc(event) - release
-            # The supervisor repeats the worker line. Distinct decisions are a second apart.
-            if (rollbacks and at - rollbacks[-1]["at_us"] < 500000
-                    and rollbacks[-1]["revision"] == f["rate_revision"]):
-                continue
             reason = event.get("rollback_reason")
             require(reason and reason != "none", "missing trial rollback reason")
+            require(opening and opening["source_revision"] == f["source_revision"]
+                    and opening["fps_after"] == f["fps_before"], "missing trial opening")
             rollbacks.append(dict(at_us=at, revision=f["rate_revision"], target=f["fps_after"],
-                                  candidate=f["fps_before"], reason=reason))
-    if varying:
+                                  candidate=f["fps_before"], reason=reason, budget=opening["media_budget_kbps"]))
+            opening = None
+    if varying or reference:
+        for segment, a, b in zip(result["curve"], times, times[1:]):
+            failures = [r for r in rollbacks if a <= release + r["at_us"] < b and r["target"] <= 3]
+            segment["repeated_rollback"] = any(
+                y["candidate"] >= x["candidate"] and y["budget"] <= x["budget"]
+                for x, y in zip(failures, failures[1:]))
         # Compare the independent curve with each transport observation. A
         # complete trace is required even if the link never supports 24 FPS.
         post = []
@@ -327,6 +420,13 @@ def evaluate(root, commit, profiles, report):
         except (KeyError, ValueError, TypeError, IndexError, OSError, StopIteration) as error:
             result["error"] = type(error).__name__ + " " + str(error)
     report["passed"] = bool(profiles) and all(p["passed"] for p in report["profiles"].values())
+    if set(profiles).intersection((*REFERENCES, "curve2", "curve3")):
+        comparison = report["tracking"] = {"passed": False}
+        try:
+            compare_curves(report["profiles"], comparison)
+        except (KeyError, ValueError, TypeError, IndexError) as error:
+            comparison["error"] = str(error)
+            report["passed"] = False
 
 
 if __name__ == "__main__":

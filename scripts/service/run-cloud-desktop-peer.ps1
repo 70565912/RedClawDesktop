@@ -4,7 +4,7 @@ param(
     [ValidateSet('host', 'controller')]
     [string]$Role,
     [Parameter(Mandatory)]
-    [ValidateSet('cap','curve','varying','network','loss','scenes')]
+    [ValidateSet('cap','ref1100','ref840','ref1000','curve','curve2','curve3','varying','network','loss','scenes')]
     [string]$ProfileName,
     [switch]$Prepare
 )
@@ -125,9 +125,7 @@ function Get-BoardState {
     }
 }
 
-function Get-ControllerPresentationTrace {
-    $result = & (Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1') -Action measurement_export `
-        -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -Json | ConvertFrom-Json
+function Get-ControllerPresentationTrace($result) {
     if (-not $result.ok) { throw 'Controller trace export failed.' }
     $stage = [Array]::IndexOf(@($result.result.measurement.stage_names), 'displayed_frame')
     $before = [Diagnostics.Stopwatch]::GetTimestamp()
@@ -223,6 +221,7 @@ $receipt = [ordered]@{
 $runtime = $null
 $scene = $null
 $linkFixture = $null
+$traceJob = $null
 try {
     $peerDirectory = Join-Path $root 'peer-key'
     # Each public key is available only after its Runner finishes staging the candidate.
@@ -394,7 +393,8 @@ try {
                         (Join-Path $PSScriptRoot 'test-cloud-desktop-link.ps1'),$Role,$executable,$status.runtime_pid,
                         (Join-Path $evidence "link-$Role.json"),'55000')
                     if ($ProfileName -in @('network','varying')) { $linkArguments += '-InjectExternalLoss' }
-                    if ($ProfileName -in @('curve','varying')) { $linkArguments += '-Varying' }
+                    if ($ProfileName -like 'curve*' -or $ProfileName -eq 'varying') { $linkArguments += '-Varying' }
+                    if ($ProfileName -like 'ref*') { $linkArguments += @('-ReferenceKbps', $ProfileName.Substring(3)) }
                     foreach ($argument in $linkArguments) { $linkLaunch.ArgumentList.Add($argument) }
                     $linkFixture = [Diagnostics.Process]::Start($linkLaunch)
                     $null = $linkFixture.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
@@ -403,22 +403,32 @@ try {
             }
         }
         if ($Phase -eq 'RunNetwork' -and $Role -eq 'controller' -and $activeAt) {
-            if (-not $receipt.Contains('trace_armed') -and $now -ge $activeAt.AddSeconds(4)) {
+            # The first pipe request can take several seconds on a cold Runner.
+            # Keep sampling the independent status file while the request runs.
+            if ($traceJob -and $traceJob.State -in @('Completed','Failed','Stopped')) {
                 try {
-                    $arm = & (Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1') -Action measurement_arm `
-                        -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -Json | ConvertFrom-Json
-                    $receipt.trace_armed = [bool]$arm.ok
+                    $response = Receive-Job -Job $traceJob -ErrorAction Stop
+                    if (-not $response.ok) { throw 'Trace request failed.' }
+                    if ($receipt.trace_armed) {
+                        $receipt.presentation_trace = Get-ControllerPresentationTrace $response
+                    } else {
+                        $receipt.trace_armed = $true
+                    }
                 } catch {
-                    $receipt.trace_armed = $false
                     $receipt.trace_failure_type = $_.Exception.GetType().Name
                 }
+                Remove-Job -Job $traceJob
+                $traceJob = $null
             }
-            if ($receipt.trace_armed -and -not $receipt.Contains('presentation_trace') -and
-                -not $receipt.Contains('trace_failure_type') -and $now -ge $activeAt.AddSeconds(190)) {
-                try {
-                    $receipt.presentation_trace = Get-ControllerPresentationTrace
-                } catch {
-                    $receipt.trace_failure_type = $_.Exception.GetType().Name
+            if (-not $traceJob -and -not $receipt.Contains('trace_failure_type') -and
+                -not $receipt.Contains('presentation_trace') -and
+                ((-not $receipt.trace_armed -and $now -ge $activeAt.AddSeconds(4)) -or
+                 $now -ge $activeAt.AddSeconds(190))) {
+                $request = if ($receipt.trace_armed) { 'measurement_export' } else { 'measurement_arm' }
+                $controlScript = Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1'
+                $traceJob = Start-ThreadJob -ScriptBlock {
+                    & $using:controlScript -Action $using:request `
+                        -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -Json | ConvertFrom-Json
                 }
             }
         }
@@ -468,6 +478,7 @@ try {
                 $reason = [regex]::Match($_, '\btrial_rollback=(none|playback_interrupted|transport_pressure|rtt_pressure|media_queue_growth|confirmation_timeout|insufficient_evidence|sender_underfilled)\b')
                 [ordered]@{ utc = $utc; fields = Read-NumericFields $_ @(
                     'captured','transmitted','received','encoded_frames_reassembled','media_fragments_received',
+                    'decision_ms','delivery_valid','measured_delivery_kbps','matched_packet_kbps',
                     'trial_active','trial_initial_queue_ms','media_queue_ms','queue_excess_ms','queue_allowance_us',
                     'matched_feedback','feedback_fresh','revision_consistent','sent_known','sent_delta','decoded_delta',
                     'presented_delta','backoff','reduce_fps','starvation','ping_timeouts','blocked','encoder_pressure',
@@ -501,6 +512,7 @@ try {
         $receipt.stage = 'loss_sampling_complete'
     }
 } finally {
+    if ($traceJob) { Remove-Job -Job $traceJob -Force }
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }
     $receipt | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $evidence "$Role.json") -Encoding utf8
     if ($runtime -and -not $runtime.HasExited) {

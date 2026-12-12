@@ -461,6 +461,7 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
     std::size_t delivered_span_bytes = 0;
     std::size_t batch_bytes = 0;
     std::uint64_t batch_feedback_bound_us = 0;
+    std::size_t last_packet_bytes = 0;
     bool app_limited = true;
 
     for (const auto& arrival : feedback.arrivals) {
@@ -567,6 +568,7 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
             const auto handoff_to_feedback_us = exact_timing ? host_steady_us - sent.send_begin_us : 0;
             batch_feedback_bound_us = exact_timing
                 ? std::min<std::uint64_t>(120000000, handoff_to_feedback_us) + 1000 : 0;
+            last_packet_bytes = handoff_to_feedback_us != 0 ? sent.wire_bytes : 0;
             impl_->clock_rate.observe(sent.steady_send_us, relative_transit_us);
             impl_->last_transit_send_us = sent.steady_send_us;
             // Fixed-size overwrite under the existing lock: no allocation or
@@ -623,6 +625,9 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
             delivered_span_bytes * 8000ULL / delivered_span_us,
             std::numeric_limits<std::uint32_t>::max()));
     impl_->delivery.acknowledged_batch_bytes = batch_bytes;
+    // Never credit other packets in a batched ACK to the last packet's interval.
+    impl_->delivery.matched_packet_kbps = batch_feedback_bound_us == 0 ? 0
+        : static_cast<std::uint32_t>(last_packet_bytes * 8000ULL / batch_feedback_bound_us);
     impl_->delivery.feedback_interval_us = static_cast<std::uint64_t>(impl_->feedback_intervals.quantile(0.5));
     impl_->delivery.feedback_jitter_us = static_cast<std::uint64_t>(std::max(0.0,
         impl_->feedback_intervals.quantile(0.95) - impl_->feedback_intervals.quantile(0.5)));
@@ -647,6 +652,8 @@ MediaTransportEstimate MediaTransportEstimator::snapshot(
         && impl_->timing_sample.sent_rate_revision == impl_->last_feedback_rate_revision) {
         result.matched_feedback_id = result.feedback_sample_id;
         result.bounded_queue_excess_ms = impl_->timing_sample.raw_queue_ms - impl_->queue_delay_ms;
+    } else {
+        result.matched_packet_kbps = 0;
     }
     result.rate_revision = impl_->last_feedback_rate_revision;
     result.acknowledged_bitrate_kbps = impl_->acknowledged_bitrate_kbps;

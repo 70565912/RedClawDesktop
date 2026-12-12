@@ -427,6 +427,9 @@ struct MediaTransportEstimate {
     // Exact current-revision timing match and the portion excluded by its causal bound.
     std::uint64_t matched_feedback_id = 0;
     std::uint32_t bounded_queue_excess_ms = 0;
+    // Last exact packet's wire bits divided by Host handoff-to-ACK time.
+    // Zero means unavailable. This can qualify a probe, never a rate increase.
+    std::uint32_t matched_packet_kbps = 0;
 };
 
 // Diagnostic only: one latest applied packet, not a packet history or a
@@ -611,6 +614,7 @@ public:
 private:
     void update_rtt_recovery_locked(const MediaCongestionSample& sample);
     void observe_media_queue_locked(const MediaCongestionSample& sample);
+    bool protected_probe_ready_locked(const MediaCongestionSample& sample);
     MediaCongestionDecision update_locked(
         const MediaCongestionSample& sample,
         bool native_queue_vote,

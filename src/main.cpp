@@ -9986,11 +9986,16 @@ int run_runtime_mode(
                 if (target_changed || congestion_decision.backoff || congestion_decision.budget_cut
                     || congestion_decision.probe
                     || congestion_decision.rtt_recovery.state_changed
-                    || receiver_decode_capacity.trial_active
+                    || checks_video_frames(options.video_mode)
                     || receiver_decode_capacity.trial_confirmed
                     || receiver_decode_capacity.trial_rollback != redclaw::net::FrameRateTrialRollback::kNone) {
                     const auto& rtt_recovery = congestion_decision.rtt_recovery;
                     std::cout << "Runtime stream adaptation decision"
+                              << " decision_ms=" << adaptation_sample_ms
+                              << " matched_packet_kbps=" << transport_estimate.matched_packet_kbps
+                              << " acked_bitrate_kbps=" << transport_estimate.acknowledged_bitrate_kbps
+                              << " delivery_valid=" << transport_estimate.delivery_rate_valid
+                              << " measured_delivery_kbps=" << transport_estimate.delivery_bitrate_kbps
                               << " rate_revision=" << adaptive_control.rate_revision
                               << " source_revision=" << adaptation_source_snapshot.revision
                               << " media_budget_kbps=" << congestion_decision.media_budget_kbps
