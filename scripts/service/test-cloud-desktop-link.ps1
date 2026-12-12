@@ -29,8 +29,8 @@ try {
     Start-Sleep -Seconds 22
     $program = (Resolve-Path -LiteralPath $Executable).Path
     $worker = Get-Process -Id $WorkerId
-    $bound = Get-NetUDPEndpoint -LocalPort $LocalPort -OwningProcess $WorkerId -ErrorAction SilentlyContinue
-    if ($worker.Path -ne $program -or -not $bound) {
+    $bound = @(Get-NetUDPEndpoint -LocalPort $LocalPort -ErrorAction SilentlyContinue)
+    if ($worker.Path -ne $program -or -not $bound -or ($bound | Where-Object OwningProcess -ne $WorkerId)) {
         throw 'The intended desktop worker does not own the scoped UDP endpoint.'
     }
     $receipt.matching_udp_endpoint = $true
@@ -59,14 +59,21 @@ try {
         Remove-NetQosPolicy -Name $policy -PolicyStore ActiveStore -Confirm:$false
         Record-Change 'cap_released'
     } else {
+        $dropExe = Join-Path $env:RUNNER_TEMP 'redclaw-fixture-link-drop.exe'
+        $dropObj = Join-Path $env:RUNNER_TEMP 'redclaw-fixture-link-drop.obj'
+        & cl.exe /nologo /std:c++20 /EHsc /W4 (Join-Path $PSScriptRoot 'cloud-link-wfp-drop.cpp') `
+            "/Fo$dropObj" "/Fe$dropExe" fwpuclnt.lib *> $null
+        if ($LASTEXITCODE -ne 0) { throw 'The Windows Filtering Platform fixture did not compile.' }
         Start-Sleep -Seconds 12
-        New-NetFirewallRule -Name $policy -DisplayName $policy -Direction Inbound -Action Block `
-            -Program $program -Protocol UDP -LocalPort $LocalPort -Enabled False | Out-Null
-        Enable-NetFirewallRule -Name $policy
-        Record-Change 'loss_window_active'
-        Start-Sleep -Milliseconds 600
-        Disable-NetFirewallRule -Name $policy
-        Record-Change 'loss_window_released'
+        if ($LocalPort -ne 55000) { throw 'The packet filter is fixed to this fixture UDP port.' }
+        $result = & $dropExe
+        if ($LASTEXITCODE -ne 0) { throw 'The scoped Windows Filtering Platform fixture did not complete.' }
+        $drop = $result | ConvertFrom-Json
+        $receipt.events = @(
+            [ordered]@{ utc = [DateTimeOffset]::FromUnixTimeMilliseconds($drop.active_ms).ToString('o'); stage = 'loss_window_active' },
+            [ordered]@{ utc = [DateTimeOffset]::FromUnixTimeMilliseconds($drop.released_ms).ToString('o'); stage = 'loss_window_released' })
+        $receipt.dropped_packets = $drop.dropped_packets
+        $receipt.removed = $true
     }
     $receipt.complete = $true
 } catch {
@@ -78,10 +85,6 @@ try {
         $remaining = Get-NetQosPolicy -Name $policy -PolicyStore ActiveStore -ErrorAction SilentlyContinue
         if ($remaining) { Remove-NetQosPolicy -Name $policy -PolicyStore ActiveStore -Confirm:$false }
         $receipt.removed = -not (Get-NetQosPolicy -Name $policy -PolicyStore ActiveStore -ErrorAction SilentlyContinue)
-    } else {
-        $remaining = Get-NetFirewallRule -Name $policy -ErrorAction SilentlyContinue
-        if ($remaining) { Remove-NetFirewallRule -Name $policy }
-        $receipt.removed = -not (Get-NetFirewallRule -Name $policy -ErrorAction SilentlyContinue)
     }
     $receipt | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $EvidencePath -Encoding UTF8
 }

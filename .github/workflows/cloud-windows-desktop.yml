@@ -17,6 +17,7 @@ on:
       - scripts/service/run-cloud-desktop-test-board.ps1
       - scripts/service/test-cloud-desktop-scenes.ps1
       - scripts/service/test-cloud-desktop-link.ps1
+      - scripts/service/cloud-link-wfp-drop.cpp
       - scripts/service/invoke-cloud-test-window.ps1
 
 permissions:
