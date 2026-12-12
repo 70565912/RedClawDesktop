@@ -248,8 +248,11 @@ jobs:
         env:
           DESKTOP_ROLE: ${{ matrix.lane }}
           DESKTOP_PHASE: ${{ inputs.profile == 'loss' && 'RunLoss' || (inputs.profile == 'network' || github.event_name == 'push') && 'RunNetwork' || 'RunScenes' }}
+          DESKTOP_EXTERNAL_LOSS: ${{ github.event_name == 'workflow_dispatch' && inputs.profile == 'network' }}
           GH_TOKEN: ${{ github.token }}
-        run: ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -Phase $env:DESKTOP_PHASE
+        run: |
+          ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -Phase $env:DESKTOP_PHASE `
+            -InjectExternalLoss:($env:DESKTOP_EXTERNAL_LOSS -eq 'true')
 
       - name: Upload allowlisted cross-runner counters
         if: always() && matrix.lane != 'loopback'

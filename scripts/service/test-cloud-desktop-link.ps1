@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][int]$WorkerId,
     [Parameter(Mandatory)][string]$EvidencePath,
-    [Parameter(Mandatory)][ValidateRange(1024,65535)][int]$LocalPort
+    [Parameter(Mandatory)][ValidateRange(1024,65535)][int]$LocalPort,
+    [switch]$InjectExternalLoss
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,7 +36,7 @@ try {
     }
     $receipt.matching_udp_endpoint = $true
     if ($Role -eq 'host') {
-        # The Controller injects the loss burst during the uncapped baseline.
+        # Keep the same baseline length when running the cap without a loss burst.
         Start-Sleep -Seconds 32
         $filters = @{
             Name = $policy
@@ -59,7 +60,7 @@ try {
         }
         Remove-NetQosPolicy -Name $policy -PolicyStore ActiveStore -Confirm:$false
         Record-Change 'cap_released'
-    } else {
+    } elseif ($InjectExternalLoss) {
         $dropExe = Join-Path $env:RUNNER_TEMP 'redclaw-fixture-link-drop.exe'
         $dropObj = Join-Path $env:RUNNER_TEMP 'redclaw-fixture-link-drop.obj'
         & cl.exe /nologo /std:c++20 /EHsc /W4 (Join-Path $PSScriptRoot 'cloud-link-wfp-drop.cpp') `
@@ -74,6 +75,8 @@ try {
             [ordered]@{ utc = [DateTimeOffset]::FromUnixTimeMilliseconds($drop.active_ms).ToString('o'); stage = 'loss_window_active' },
             [ordered]@{ utc = [DateTimeOffset]::FromUnixTimeMilliseconds($drop.released_ms).ToString('o'); stage = 'loss_window_released' })
         $receipt.dropped_packets = $drop.dropped_packets
+        $receipt.removed = $true
+    } else {
         $receipt.removed = $true
     }
     $receipt.complete = $true

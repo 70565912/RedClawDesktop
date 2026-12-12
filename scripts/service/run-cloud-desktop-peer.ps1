@@ -5,7 +5,8 @@ param(
     [string]$Role,
     [Parameter(Mandatory)]
     [ValidateSet('Prepare', 'RunLoss', 'RunScenes', 'RunNetwork')]
-    [string]$Phase
+    [string]$Phase,
+    [switch]$InjectExternalLoss
 )
 
 $ErrorActionPreference = 'Stop'
@@ -371,6 +372,7 @@ try {
                     $linkArguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
                         (Join-Path $PSScriptRoot 'test-cloud-desktop-link.ps1'),$Role,$executable,$status.runtime_pid,
                         (Join-Path $evidence "link-$Role.json"),'55000')
+                    if ($InjectExternalLoss) { $linkArguments += '-InjectExternalLoss' }
                     foreach ($argument in $linkArguments) { $linkLaunch.ArgumentList.Add($argument) }
                     $linkFixture = [Diagnostics.Process]::Start($linkLaunch)
                     $linkOutput = $linkFixture.StandardOutput.ReadToEndAsync()
@@ -380,12 +382,22 @@ try {
         }
         if ($Phase -eq 'RunNetwork' -and $Role -eq 'controller' -and $activeAt) {
             if (-not $receipt.Contains('trace_armed') -and $now -ge $activeAt.AddSeconds(91)) {
-                $arm = & (Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1') -Action measurement_arm `
-                    -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -Json | ConvertFrom-Json
-                $receipt.trace_armed = [bool]$arm.ok
+                try {
+                    $arm = & (Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1') -Action measurement_arm `
+                        -Role controller -ControlName 'RedClawDesktop.CloudDebug.v1' -Json | ConvertFrom-Json
+                    $receipt.trace_armed = [bool]$arm.ok
+                } catch {
+                    $receipt.trace_armed = $false
+                    $receipt.trace_failure_type = $_.Exception.GetType().Name
+                }
             }
-            if ($receipt.trace_armed -and -not $receipt.Contains('presentation_trace') -and $now -ge $activeAt.AddSeconds(163)) {
-                $receipt.presentation_trace = Get-ControllerPresentationTrace
+            if ($receipt.trace_armed -and -not $receipt.Contains('presentation_trace') -and
+                -not $receipt.Contains('trace_failure_type') -and $now -ge $activeAt.AddSeconds(163)) {
+                try {
+                    $receipt.presentation_trace = Get-ControllerPresentationTrace
+                } catch {
+                    $receipt.trace_failure_type = $_.Exception.GetType().Name
+                }
             }
         }
         Start-Sleep -Seconds 2

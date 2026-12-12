@@ -528,12 +528,17 @@ inline constexpr std::uint64_t kEncoderRefreshGenerationMask = 0x00fffffffffffff
 	return refresh_due && !hold_active;
 }
 
-// Zero means nothing is pending. Callers schedule from this value, not from a
-// second copy of the generation that an older publisher could write backwards.
+// Zero means no refresh needs another encode. An admitted quality frame can
+// finish sending while a newer recovery request remains eligible immediately.
 [[nodiscard]] inline std::uint64_t scheduled_refresh_generation(
 	EncoderRefreshTicket ticket,
-	std::uint64_t completed_generation) noexcept {
+	std::uint64_t completed_generation,
+	std::uint64_t admitted_quality_generation = 0) noexcept {
 	if (ticket.reason == EncoderRefreshReason::kNone || ticket.generation <= completed_generation) {
+		return 0;
+	}
+	if (ticket.reason == EncoderRefreshReason::kQualityStill
+		&& ticket.generation == admitted_quality_generation) {
 		return 0;
 	}
 	return ticket.generation;
@@ -566,6 +571,7 @@ struct QualityCandidateRecord {
 	std::uint64_t capture_generation = 0;
 	std::uint32_t bitrate_kbps = 0;
     std::uint64_t geometry_revision = 0;
+    std::uint64_t refresh_generation = 0;
 };
 
 enum class QualityCandidateUpdate {
@@ -627,6 +633,7 @@ struct QualityCandidateDecision {
 		&& observed.playback_revision == current.playback_revision
 		&& observed.capture_generation == current.capture_generation
         && observed.geometry_revision == current.geometry_revision
+		&& observed.refresh_generation == current.refresh_generation
 		&& observed.bitrate_kbps == current.bitrate_kbps;
 }
 

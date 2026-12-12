@@ -3620,6 +3620,11 @@ int run_runtime_mode(
         std::lock_guard lock(stream_quality_record_mutex);
         stream_quality_record = {};
     };
+    auto schedule_next_refresh = [&](redclaw::capture::EncoderRefreshTicket ticket, std::uint64_t completed) {
+        const auto admitted_quality_generation = ticket.reason == redclaw::capture::EncoderRefreshReason::kQualityStill
+            && ticket.generation > completed ? load_quality_record().candidate.refresh_generation : 0;
+        return redclaw::capture::scheduled_refresh_generation(ticket, completed, admitted_quality_generation);
+    };
     auto publish_refresh = [&](
         redclaw::capture::EncoderRefreshReason reason,
         std::uint64_t pending_recovery_generation = 0) -> redclaw::capture::EncoderRefreshTicket {
@@ -6731,8 +6736,7 @@ int run_runtime_mode(
             const auto refresh_completed = stream_keyframe_refresh_completed_generation.load();
             const auto refresh_ticket = redclaw::capture::unpack_encoder_refresh_ticket(
                 stream_refresh_ticket.load());
-            keyframe_refresh_generation = redclaw::capture::scheduled_refresh_generation(
-                refresh_ticket, refresh_completed);
+            keyframe_refresh_generation = schedule_next_refresh(refresh_ticket, refresh_completed);
             const auto sharp_accepted_ms = load_quality_record().sharp_accepted_ms;
             const bool optional_quality = refresh_ticket.reason
                     == redclaw::capture::EncoderRefreshReason::kQualityStill
@@ -7561,6 +7565,7 @@ int run_runtime_mode(
                             .bitrate_kbps = redclaw::capture::desktop_still_bitrate_kbps(
                                 encoded_frame.width, encoded_frame.height, encoded_packet.codec),
                             .geometry_revision = output.geometry_revision,
+                            .refresh_generation = output.refresh.generation,
                         };
                     }
                 }
@@ -7770,7 +7775,7 @@ int run_runtime_mode(
                     readiness.frame_pending = stream_latest_captured_frame
                         && (recovery_pending
                             || stream_latest_captured_frame_sequence != stream_last_encoded_capture_sequence
-                            || redclaw::capture::scheduled_refresh_generation(
+                            || schedule_next_refresh(
                                 redclaw::capture::unpack_encoder_refresh_ticket(stream_refresh_ticket.load()),
                                 stream_keyframe_refresh_completed_generation.load()) != 0);
                 }

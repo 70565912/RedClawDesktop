@@ -303,6 +303,7 @@ bool test_refresh_ticket_keeps_recovery_ahead_of_quality() {
     using redclaw::capture::unpack_encoder_refresh_ticket;
     using redclaw::capture::frame_uses_still_send_deadline;
     using redclaw::capture::optional_quality_refresh_changes_source_state;
+    using redclaw::capture::scheduled_refresh_generation;
     const auto recovery = publish_encoder_refresh_ticket(
         {4, EncoderRefreshReason::kQualityStill}, 4, EncoderRefreshReason::kRecovery);
     const auto blocked = publish_encoder_refresh_ticket(
@@ -332,6 +333,10 @@ bool test_refresh_ticket_keeps_recovery_ahead_of_quality() {
             && redclaw::capture::scheduled_refresh_generation(
                 {recovery.generation, redclaw::capture::EncoderRefreshReason::kQualityStill}, recovery.generation) == 0,
             "the scheduler reads the ticket and ignores an older completed generation")
+        && expect_true(scheduled_refresh_generation(after_complete, recovery.generation, after_complete.generation) == 0
+            && scheduled_refresh_generation(after_complete, recovery.generation) == after_complete.generation
+            && scheduled_refresh_generation(recovery, 4, recovery.generation) == recovery.generation,
+            "one admitted quality frame per outstanding ticket leaves recovery eligible")
         && expect_true(redclaw::capture::quality_candidate_was_presented(
                 9, 9, 3, 3, 1, 1, 7, 7)
             && !redclaw::capture::quality_candidate_was_presented(9, 10, 3, 3, 1, 1, 7, 7)
