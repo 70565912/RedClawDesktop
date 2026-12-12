@@ -217,12 +217,13 @@ $scene = $null
 $linkFixture = $null
 try {
     $peerDirectory = Join-Path $root 'peer-key'
-    $keyDeadline = [DateTimeOffset]::UtcNow.AddSeconds(90)
+    # Each public key is available only after its Runner finishes staging the candidate.
+    $keyDeadline = [DateTimeOffset]::UtcNow.AddMinutes(10)
     $peerKeyName = "desktop-key-$($env:GITHUB_RUN_ATTEMPT)-$peerRole"
     do {
         & gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name $peerKeyName --dir $peerDirectory *> $null
         $received = $LASTEXITCODE -eq 0
-        if (-not $received) { Start-Sleep -Seconds 3 }
+        if (-not $received) { Start-Sleep -Seconds 5 }
     } until ($received -or [DateTimeOffset]::UtcNow -ge $keyDeadline)
     if (-not $received) { throw 'The peer public key was unavailable.' }
     Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue

@@ -96,21 +96,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Create ephemeral public key for this runner
-        if: matrix.lane != 'loopback'
-        shell: pwsh
-        env:
-          DESKTOP_ROLE: ${{ matrix.lane }}
-        run: ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -Phase Prepare
-
-      - name: Share only the ephemeral public key
-        if: matrix.lane != 'loopback'
-        uses: actions/upload-artifact@v4
-        with:
-          name: desktop-key-${{ github.run_attempt }}-${{ matrix.lane }}
-          path: ${{ runner.temp }}/redclaw-cloud-peer/handshake-public.bin
-          retention-days: 1
-
       - uses: ilammy/msvc-dev-cmd@v1
 
       - name: Install the Qt Widgets runtime and development files
@@ -241,6 +226,21 @@ jobs:
           name: windows-candidate-receipt
           path: ${{ runner.temp }}/redclaw-evidence/native-gui.json
           if-no-files-found: ignore
+
+      - name: Create ephemeral public key for this built runner
+        if: matrix.lane != 'loopback'
+        shell: pwsh
+        env:
+          DESKTOP_ROLE: ${{ matrix.lane }}
+        run: ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -Phase Prepare
+
+      - name: Share only the ephemeral public key
+        if: matrix.lane != 'loopback'
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-key-${{ github.run_attempt }}-${{ matrix.lane }}
+          path: ${{ runner.temp }}/redclaw-cloud-peer/handshake-public.bin
+          retention-days: 1
 
       - name: Verify public DHT and ICE and run the desktop scenarios
         if: matrix.lane != 'loopback'
