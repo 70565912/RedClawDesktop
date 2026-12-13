@@ -1650,6 +1650,33 @@ TEST_F(DeliveryTrial, RepeatedLowRateFallbackNeedsANewProbeAndASmallerStep) {
     EXPECT_GT(retry.target_fps, 1U);
     EXPECT_LT(retry.target_fps, 7U);
     EXPECT_FALSE(retry.trial_confirmed);
+    sample.current_target_fps = retry.target_fps;
+    ++sample.rate_revision;
+    sample.rtt_recovery_state = RttRecoveryState::kPressure;
+    const auto failed = tick(retry.target_fps, retry.target_fps);
+    ASSERT_EQ(failed.target_fps, 1U);
+    ASSERT_EQ(failed.retry_remaining_ms, 20000U);
+    sample.current_target_fps = 1;
+    ++sample.rate_revision;
+    sample.rtt_recovery_state = RttRecoveryState::kClear;
+    ++sample.clear_probe_generation;
+    for (unsigned i = 0; i < 6; ++i) {
+        EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    }
+    sample.probed_target_fps = 16;
+    ++sample.clear_probe_generation;
+    sample.native_send_queue_empty = false;
+    EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    sample.native_send_queue_empty = true;
+    for (unsigned i = 0; i < 4; ++i) {
+        EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    }
+    ++sample.clear_probe_generation;
+    const auto recovered = tick(1, 1);
+    ASSERT_TRUE(recovered.intermediate_retry);
+    EXPECT_GT(recovered.target_fps, 1U);
+    EXPECT_LT(recovered.target_fps, retry.target_fps);
+    EXPECT_FALSE(recovered.trial_confirmed);
 }
 
 TEST_F(DeliveryTrial, ControlProtectionDoesNotInheritHighTrialCooldown) {
