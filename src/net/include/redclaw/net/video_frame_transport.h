@@ -278,6 +278,9 @@ private:
     std::uint32_t restore_guard_samples_ = 0;
     std::uint64_t trial_cooldown_ms_ = 0;
     std::uint32_t failed_trial_fps_ = 0;
+    // Keep the opening budget before local ceilings through rollback. A
+    // small target alone does not establish that capacity used to be low.
+    std::uint32_t last_trial_budget_fps_ = 0;
     std::uint64_t last_trial_feedback_id_ = 0;
     std::uint64_t last_clear_trial_probe_generation_ = 0;
     std::size_t low_fps_retry_step_ = 0;

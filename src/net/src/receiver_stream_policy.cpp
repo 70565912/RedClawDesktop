@@ -394,6 +394,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                     // The lower trial remains provisional. Only delivery at
                     // the replacement cadence can confirm it.
                     trial_.candidate_fps = measured_candidate;
+                    last_trial_budget_fps_ = sample.probed_target_fps;
                     trial_.initial_queue_ms = sample.media_queue_ms;
                     trial_.elevated_queue_ms = 0;
                     trial_.elevated_queue_min_ms = 0;
@@ -519,15 +520,21 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     // during a long cooldown. A repeat attempt needs a larger measurement
     // or a strictly lower candidate. The original fallback stays in force.
     // A failed retry requires a full healthy window and a stronger probe.
-    // At 1–3 FPS, keep the new step strictly below the failed rate even
-    // when the probe can already reach the first recovery milestone.
+    // A failed 1 -> 2 trial has no smaller integer step. Only leave this
+    // range if the original budget itself was low and a fresh probe still
+    // supports the first milestone with the usual quarter held in reserve.
+    const auto reserved_fps = static_cast<std::uint32_t>(std::uint64_t{probed_fps} * 3 / 4);
+    const bool new_range = low_fps && failed_trial_fps_ == decision.target_fps + 1
+        && !quick_retry_budget_fps_ && last_trial_budget_fps_ >= failed_trial_fps_
+        && last_trial_budget_fps_ <= kLowFpsRecoveryCeiling
+        && reserved_fps >= kFirstRecoveryMilestoneFps && sample.media_queue_ms <= 1000U / reserved_fps;
     const bool stronger_probe = quick_retry_budget_fps_.value_or(0) != 0
         && probed_fps > *quick_retry_budget_fps_
         && (low_fps ? probed_fps >= kFirstRecoveryMilestoneFps && probed_fps > failed_trial_fps_
                     : probed_fps / 2 > failed_trial_fps_)
         && window.delivery.elapsed_ms >= kMinimumDecodeWindowMs
         && sample.media_queue_ms <= kSubframeQueueJitterMs;
-    const bool intermediate = failed_trial_fps_ > decision.target_fps + (low_fps ? 1U : 0U)
+    const bool intermediate = (new_range || failed_trial_fps_ > decision.target_fps + (low_fps ? 1U : 0U))
         && (!quick_retry_budget_fps_ || stronger_probe)
         && trial_cooldown_ms_ != 0 && fresh_clear_probe && healthy_for_increase
         && sample.displayable_caught_up && window.delivery.elapsed_ms >= 2000
@@ -535,7 +542,9 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
         && probed_fps > decision.target_fps + 1;
     if (intermediate) {
         const auto half_step = decision.target_fps + (probed_fps - decision.target_fps) / 2;
-        if (stronger_probe) {
+        if (new_range) {
+            probed_fps = reserved_fps;
+        } else if (stronger_probe) {
             probed_fps = low_fps ? std::min(probed_fps / 2, failed_trial_fps_ - 1) : probed_fps / 2;
         } else {
             probed_fps = std::min(half_step, failed_trial_fps_ - (low_fps ? 1U : 0U));
@@ -545,6 +554,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
         && !sample.hard_pressure && opening_delivery.elapsed_ms >= 1000
         && opening_delivery.tracks_sender() && opening_delivery.delivered() != 0
         && (sample.displayable_caught_up || window.decoded + 1 >= window.reassembled)) {
+        last_trial_budget_fps_ = sample.probed_target_fps;
         trial_ = {
             .baseline_fps = decision.target_fps,
             .candidate_fps = probed_fps,
@@ -697,6 +707,7 @@ void ReceiverDecodeCapacityController::reset() {
     restore_guard_samples_ = 0;
     trial_cooldown_ms_ = last_trial_feedback_id_ = 0;
     failed_trial_fps_ = 0;
+    last_trial_budget_fps_ = 0;
     last_clear_trial_probe_generation_ = 0;
     low_fps_retry_step_ = 0;
     quick_retry_budget_fps_.reset();

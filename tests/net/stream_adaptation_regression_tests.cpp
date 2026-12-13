@@ -1679,6 +1679,88 @@ TEST_F(DeliveryTrial, RepeatedLowRateFallbackNeedsANewProbeAndASmallerStep) {
     EXPECT_FALSE(recovered.trial_confirmed);
 }
 
+TEST_F(DeliveryTrial, NewCapacityRangeCanReopenAnAdjacentLowRateFailureOnce) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    // The deep-cap run failed at 5, 3 and finally 2 FPS. There is no
+    // integer intermediate step from 1 to 2 during the 20-second backoff.
+    const auto fail = [&](unsigned fps, unsigned cooldown) {
+        sample.current_target_fps = fps;
+        ++sample.rate_revision;
+        sample.media_queue_ms = 188;
+        sample.trial_blocked = true;
+        const auto rollback = tick(fps, fps);
+        EXPECT_EQ(rollback.target_fps, 1U);
+        EXPECT_EQ(rollback.retry_remaining_ms, cooldown);
+        sample.trial_blocked = false;
+        sample.media_queue_ms = 0;
+        sample.current_target_fps = 1;
+        ++sample.rate_revision;
+    };
+    unsigned cooldown = 5000;
+    for (const unsigned fps : {5U, 3U, 2U}) {
+        ++sample.clear_probe_generation;
+        sample.probed_target_fps = fps;
+        ASSERT_EQ(tick(1, 1).target_fps, fps);
+        fail(fps, cooldown);
+        if (fps == 2) {
+            break;
+        }
+        for (unsigned ms = 1000; ms < cooldown; ms += 1000) {
+            ASSERT_EQ(tick(1, 1).target_fps, 1U);
+        }
+        cooldown *= 2;
+    }
+    sample.probed_target_fps = 18;
+    EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    ++sample.clear_probe_generation;
+    sample.probed_target_fps = 15;
+    EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    ++sample.clear_probe_generation;
+    sample.probed_target_fps = 18;
+    sample.native_send_queue_empty = false;
+    EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    sample.native_send_queue_empty = true;
+    sample.media_queue_ms = 17;
+    EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    sample.media_queue_ms = 10;
+    const auto retry = tick(1, 1);
+    ASSERT_TRUE(retry.intermediate_retry);
+    EXPECT_TRUE(retry.trial_active);
+    EXPECT_FALSE(retry.trial_confirmed);
+    EXPECT_EQ(retry.target_fps, 13U);
+    fail(retry.target_fps, 30000U);
+    ++sample.clear_probe_generation;
+    for (unsigned i = 0; i < 6; ++i) {
+        EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    }
+}
+
+TEST_F(DeliveryTrial, LiftingALocalCeilingIsNotANewCapacityMeasurement) {
+    receiver.reset();
+    sample.maximum_target_fps = 2;
+    sample.probed_target_fps = 18;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        sample.current_target_fps = 1;
+        ++sample.clear_probe_generation;
+        ASSERT_EQ(tick(1, 1).target_fps, 2U);
+        sample.current_target_fps = 2;
+        ++sample.rate_revision;
+        sample.trial_blocked = true;
+        ASSERT_EQ(tick(2, 2).target_fps, 1U);
+        sample.trial_blocked = false;
+        sample.current_target_fps = 1;
+        ++sample.rate_revision;
+        for (unsigned second = 0; second < 4; ++second) {
+            ASSERT_EQ(tick(1, 1).target_fps, 1U);
+        }
+    }
+    sample.maximum_target_fps = 30;
+    ++sample.clear_probe_generation;
+    EXPECT_EQ(tick(1, 1).target_fps, 1U);
+}
+
 TEST_F(DeliveryTrial, ControlProtectionDoesNotInheritHighTrialCooldown) {
     sample.trial_blocked = true;
     EXPECT_EQ(tick(0, 0).trial_rollback, FrameRateTrialRollback::kTransportPressure);
