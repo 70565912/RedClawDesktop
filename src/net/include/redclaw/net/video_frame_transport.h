@@ -281,7 +281,9 @@ private:
     std::uint64_t last_trial_feedback_id_ = 0;
     std::uint64_t last_clear_trial_probe_generation_ = 0;
     std::size_t low_fps_retry_step_ = 0;
-    bool quick_retry_used_ = false;
+    // Empty until a retry is used. Zero denotes an inconclusive retry
+    // without a measured cadence budget.
+    std::optional<std::uint32_t> quick_retry_budget_fps_;
     std::uint32_t pressure_windows_ = 0;
     std::uint32_t stable_windows_ = 0;
     std::uint64_t decrease_total_ = 0;

@@ -183,9 +183,33 @@ TEST_F(DrainingMediaProbe, DelayedPathRetainsHeadroomForVariableFrameCosts) {
     EXPECT_NE(measured.low_rate_burst_kbps, 0U);
     EXPECT_GT(measured.pacing_bitrate_kbps, 128U);
     EXPECT_EQ(measured.budget_target_fps, 7U);
+    // A single low queue reading during a burst is not a new train.
+    EXPECT_EQ(observe(6600, 1, 23).budget_target_fps, 7U);
     const auto clear = observe(6800, 1, 3);
     ASSERT_TRUE(clear.clear_probe_budget);
     EXPECT_EQ(clear.budget_target_fps, 9U);
+}
+
+TEST_F(DrainingMediaProbe, PartialDeepRecoveryCanMeasureMoreThanTheFailedStep) {
+    seed();
+    sample.demand.target_fps = 30;
+    ASSERT_EQ(observe(3000, 826, 591).cap_reason, "protect_control_path");
+    sample.demand.target_fps = 1;
+    ++sample.rate_revision;
+    (void)observe(4000, 1, 3);
+    const auto first = observe(5000, 1, 1);
+    ASSERT_TRUE(first.probe);
+    ASSERT_TRUE(finish(5500, 1, first.recovery_probe.generation).budget_probed);
+    sample.demand.target_fps = 5;
+    ++sample.rate_revision;
+    sample.demand.probe_end_sequence = 0;
+    (void)observe(7000, 1, 1);
+    (void)observe(9000, 1, 1);
+    const auto second = observe(11000, 1, 1);
+    ASSERT_TRUE(second.probe);
+    const auto measured = finish(11500, 1, second.recovery_probe.generation);
+    EXPECT_GT(measured.budget_target_fps, 12U);
+    EXPECT_LE(measured.budget_target_fps, 18U);
 }
 
 TEST_F(DrainingMediaProbe, FailedProtectedProbeCannotRestoreDemandFloor) {
@@ -1289,7 +1313,7 @@ TEST_F(DeliveryTrial, NewCapacityCanTestOneIntermediateRateDuringLongBackoff) {
     sample.rtt_recovery_state = RttRecoveryState::kClear;
     sample.current_target_fps = 5;
     ++sample.rate_revision;
-    sample.probed_target_fps = 9;
+    sample.probed_target_fps = 18;
     for (unsigned i = 0; i < 4; ++i) {
         EXPECT_EQ(tick(5, 5).target_fps, 5U);
     }
@@ -1316,6 +1340,60 @@ TEST_F(DeliveryTrial, NewCapacityCanTestOneIntermediateRateDuringLongBackoff) {
     for (unsigned i = 0; i < 10; ++i) {
         EXPECT_EQ(tick(5, 5).target_fps, 5U);
     }
+    // A separate, much larger train on a drained path supports a new
+    // candidate even after the one smaller retry has failed.
+    sample.probed_target_fps = 17;
+    ++sample.clear_probe_generation;
+    EXPECT_EQ(tick(5, 5).target_fps, 5U);
+    sample.probed_target_fps = 24;
+    sample.media_queue_ms = 35;
+    ++sample.clear_probe_generation;
+    EXPECT_EQ(tick(5, 5).target_fps, 5U);
+    sample.media_queue_ms = 0;
+    const auto reopened = tick(5, 5);
+    EXPECT_GT(reopened.target_fps, 6U);
+    EXPECT_LE(reopened.target_fps, 24U / 2);
+    EXPECT_FALSE(reopened.trial_confirmed);
+}
+
+TEST_F(DeliveryTrial, EmptyPathCannotAbsorbANewFullFrameOfQueue) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    sample.probed_target_fps = 8;
+    ASSERT_EQ(tick(1, 1).target_fps, 8U);
+    sample.current_target_fps = 8;
+    ++sample.rate_revision;
+    sample.media_queue_ms = 124;
+    EXPECT_EQ(tick(8, 8).trial_rollback, FrameRateTrialRollback::kQueueGrowth);
+}
+
+TEST_F(DeliveryTrial, KeepNearlyDeliveredIntermediateRateThroughAModestUpdatedBudget) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    sample.probed_target_fps = 10;
+    sample.media_queue_ms = 23;
+    sample.clear_probe_generation = 1;
+    ASSERT_EQ(tick(1, 1).target_fps, 10U);
+    sample.current_target_fps = 10;
+    ++sample.rate_revision;
+    sample.media_queue_ms = 74;
+    ASSERT_TRUE(tick(10, 10).trial_active);
+    sample.media_queue_ms = 29;
+    for (unsigned i = 0; i < 2; ++i) {
+        ASSERT_TRUE(tick(10, 10).trial_active);
+    }
+    ++sample.clear_probe_generation;
+    sample.probed_target_fps = 13;
+    EXPECT_EQ(tick(10, 10).target_fps, 10U);
+    EXPECT_TRUE(tick(10, 10).trial_confirmed);
+    ++sample.clear_probe_generation;
+    ASSERT_EQ(tick(10, 10).target_fps, 13U);
+    sample.current_target_fps = 13;
+    ++sample.rate_revision;
+    sample.media_queue_ms = 145;
+    const auto rollback = tick(13, 11);
+    EXPECT_EQ(rollback.trial_rollback, FrameRateTrialRollback::kQueueGrowth);
+    EXPECT_EQ(rollback.target_fps, 10U);
 }
 
 TEST_F(DeliveryTrial, RepeatedLowRateFallbackNeedsANewProbeAndASmallerStep) {

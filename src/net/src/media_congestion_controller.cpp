@@ -49,10 +49,14 @@ std::uint32_t cadence_probe_ceiling(
     // allows only a small step until the sender sees how playback responds.
     const auto step = queue_draining ? (current_fps + 3) / 4 : (current_fps + 1) / 2;
     auto ceiling = current_fps + std::max<std::uint64_t>(2, step);
-    if (current_fps == 1 || (!queue_draining && current_fps <= kLowFps)) {
+    if (!queue_draining && deep_cap_recovery && current_fps < 12) {
+        // A partially recovered path can still be limited by the old cap.
+        // Measure the same bounded train at 5 FPS as at 1 FPS.
+        ceiling = 18;
+    } else if (current_fps == 1 || (!queue_draining && current_fps <= kLowFps)) {
         // Measure the first recovery budget while the old queue drains. Its
         // higher cadence is eligible only after the queue is clear.
-        ceiling = !queue_draining && deep_cap_recovery ? 18 : kClearLowFpsProbeCeiling;
+        ceiling = kClearLowFpsProbeCeiling;
     } else if (!queue_draining && deep_cap_recovery && current_fps >= 12 && current_fps < 24) {
         ceiling = std::max<std::uint64_t>(28, ceiling);
     }
@@ -857,7 +861,11 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     // frame. Clear paths retain the full measured recovery jump.
     if (d.budget_probed && !pressure && sample.maximum_fps != 0) {
         const auto capture_us = 1000000ULL / sample.maximum_fps;
-        if (media_queue_us > capture_us && frame_wire_bytes_ != 0) {
+        // A short train at low cadence can fit between longer frames.
+        // Keep burst headroom until the residual delay is within jitter.
+        const bool limited_train = !draining_probe_ && d.budget_target_fps <= kClearLowFpsProbeCeiling
+            && media_queue_us > kDrainQueueJitterMs * 1000ULL;
+        if ((media_queue_us > capture_us || limited_train) && frame_wire_bytes_ != 0) {
             const auto spaced_fps = std::max(1ULL, 1000000ULL / (media_queue_us + capture_us));
             // Reserve the same burst headroom as the pacer. A single
             // high-rate probe can arrive between two longer frame sends.
