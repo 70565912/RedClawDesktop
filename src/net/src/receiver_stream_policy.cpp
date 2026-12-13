@@ -15,6 +15,7 @@ namespace redclaw::net {
 namespace {
 
 constexpr std::uint32_t kLowFpsRecoveryCeiling = 3;
+constexpr std::uint32_t kFirstRecoveryMilestoneFps = 12;
 constexpr std::array<std::uint64_t, 4> kLowFpsRetryCooldownsMs{5000, 10000, 20000, 30000};
 constexpr std::uint32_t kDecodeProgressSamplesPerWindow = 3;
 constexpr std::uint64_t kMinimumDecodeWindowMs = 5000;
@@ -168,7 +169,8 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     const auto baseline = trial_.baseline_fps != 0 ? trial_.baseline_fps : decision.target_fps;
     if (baseline <= kLowFpsRecoveryCeiling && congestion_ceiling_fps_ > baseline
         && congestion_ceiling_source_revision_ == sample.source_revision
-        && std::uint64_t{measured_candidate} * 3 / 4 <= congestion_ceiling_fps_) {
+        && (std::uint64_t{measured_candidate} * 3 / 4 <= congestion_ceiling_fps_
+            || (low_fps_retry_step_ != 0 && measured_candidate < kFirstRecoveryMilestoneFps))) {
         measured_candidate = std::min(measured_candidate, congestion_ceiling_fps_);
     }
     // A high-rate trial can fail on the same tick that control protection
@@ -328,14 +330,19 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 }
                 const bool inconclusive = decision.trial_rollback == FrameRateTrialRollback::kInsufficientEvidence
                     || decision.trial_rollback == FrameRateTrialRollback::kSenderUnderfilled;
+                // At the watch deadline, 36 frames in 6012 ms is a real
+                // gain over 5 FPS even though integer division returns 5.
+                // Keep only a retry ceiling. Never confirm on a watch.
+                const bool watch_gain = healthy_rtt_watch && delivery_improved
+                    && trial_.baseline_fps > kLowFpsRecoveryCeiling;
                 if (trial_.budget_trial && !playback_interrupted
                     && (decision.trial_rollback == FrameRateTrialRollback::kConfirmationTimeout
                         || inconclusive)
                     && evidence.elapsed_ms >= kMinimumDecodeWindowMs
-                    && evidence.delivered() * 1000 / evidence.elapsed_ms > trial_.baseline_fps) {
+                    && (tail_delivered_fps > trial_.baseline_fps || watch_gain)) {
                     // A short train can fit while sustained playback cannot.
                     // Retest the intermediate rate the receiver actually delivered.
-                    retry_delivery_fps_ = static_cast<std::uint32_t>(evidence.delivered() * 1000 / evidence.elapsed_ms);
+                    retry_delivery_fps_ = std::max(tail_delivered_fps, trial_.baseline_fps + 1);
                     retry_source_revision_ = trial_.source_revision;
                     trial_cooldown_ms_ = kInconclusiveRetryCooldownMs;
                 } else if (trial_.baseline_fps <= kLowFpsRecoveryCeiling) {
@@ -378,7 +385,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 // Otherwise congestion on that step can discard nearly five
                 // seconds of delivery and take us all the way back to 1 FPS.
                 const bool reaches_recovery_milestone =
-                    (trial_.candidate_fps < kBitrateFirstMinFps && measured_candidate >= 12)
+                    (trial_.candidate_fps < kBitrateFirstMinFps && measured_candidate >= kFirstRecoveryMilestoneFps)
                     || (trial_.candidate_fps < 24 && measured_candidate >= 24);
                 if (trial_.budget_trial && fresh_clear_probe && reaches_recovery_milestone
                     && sample.media_queue_ms <= frame_ms

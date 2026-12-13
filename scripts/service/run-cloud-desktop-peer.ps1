@@ -94,8 +94,13 @@ function Get-RuntimeLines {
 
 function Get-LossCounters {
     $lines = @(Get-RuntimeLines)
-    $desktop = $lines | Where-Object { $_ -like "*Runtime desktop stream stats role=$Role *" } |
-        Select-Object -Last 1
+    # The runtime can still be appending the last line. Use one complete
+    # stats record from this role. Never merge counters across observations.
+    $desktop = $lines | Where-Object {
+        $_ -like "*Runtime desktop stream stats role=$Role *" -and
+            $_ -match '\bcaptured=\d+\b' -and $_ -match '\breceived=\d+\b' -and
+            $_ -match '\bqa_media_recovery_keyframe_id=\d+\b'
+    } | Select-Object -Last 1
     $transport = $lines | Where-Object { $_ -like "*Runtime media transport feedback stats role=$Role *" } |
         Select-Object -Last 1
     $adaptation = $lines | Where-Object { $_ -like "*Runtime stream adaptation stats role=$Role *" } |

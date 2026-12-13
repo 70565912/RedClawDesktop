@@ -1438,6 +1438,59 @@ TEST_F(DeliveryTrial, NewCapacityCanTestOneIntermediateRateDuringLongBackoff) {
     EXPECT_FALSE(reopened.trial_confirmed);
 }
 
+TEST_F(DeliveryTrial, LowRatePressureRetestsBelowTheFailedStepUntilClearRecovery) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    sample.probed_target_fps = 7;
+    sample.clear_probe_generation = 1;
+    ASSERT_EQ(tick(1, 1).target_fps, 7U);
+    sample.current_target_fps = 7;
+    ++sample.rate_revision;
+    sample.rtt_recovery_state = RttRecoveryState::kPressure;
+    ASSERT_EQ(tick(7, 7).target_fps, 1U);
+    sample.current_target_fps = 1;
+    ++sample.rate_revision;
+    sample.rtt_recovery_state = RttRecoveryState::kClear;
+    ++sample.clear_probe_generation;
+    sample.probed_target_fps = 11;
+    for (unsigned i = 0; i < 4; ++i) {
+        EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    }
+    EXPECT_EQ(tick(1, 1).target_fps, 5U);
+    sample.current_target_fps = 5;
+    ++sample.rate_revision;
+    ++sample.clear_probe_generation;
+    sample.probed_target_fps = 17;
+    EXPECT_EQ(tick(5, 5).target_fps, 17U);
+}
+
+TEST_F(DeliveryTrial, WatchAtDeadlineKeepsRealFractionalGainForRetryOnly) {
+    receiver.reset();
+    sample.current_target_fps = 5;
+    sample.probed_target_fps = 6;
+    sample.clear_probe_generation = 1;
+    ASSERT_EQ(tick(5, 5).target_fps, 6U);
+    sample.current_target_fps = 6;
+    ++sample.rate_revision;
+    sample.rtt_recovery_state = RttRecoveryState::kWatching;
+    sample.window_ms = 1002;
+    for (unsigned i = 0; i < 14; ++i) {
+        ASSERT_TRUE(tick(6, 6).trial_active);
+    }
+    const auto expired = tick(6, 6);
+    EXPECT_FALSE(expired.trial_confirmed);
+    EXPECT_EQ(expired.target_fps, 5U);
+    EXPECT_EQ(expired.retry_remaining_ms, 5000U);
+    sample.current_target_fps = 5;
+    ++sample.rate_revision;
+    for (unsigned i = 0; i < 6; ++i) {
+        EXPECT_EQ(tick(5, 5).target_fps, 5U);
+    }
+    sample.rtt_recovery_state = RttRecoveryState::kClear;
+    ++sample.clear_probe_generation;
+    EXPECT_EQ(tick(5, 5).target_fps, 6U);
+}
+
 TEST_F(DeliveryTrial, FreshLowRateDeliveryCanReplaceTheInitialLossGap) {
     receiver.reset();
     sample.current_target_fps = 1;
