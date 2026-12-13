@@ -645,13 +645,13 @@ public:
 private:
     void update_rtt_recovery_locked(const MediaCongestionSample& sample);
     void observe_media_queue_locked(const MediaCongestionSample& sample);
-    bool growing_sparse_queue_locked(const MediaCongestionSample& sample);
+    bool periodic_queue_pressure_locked(const MediaCongestionSample& sample);
     bool protected_probe_ready_locked(const MediaCongestionSample& sample);
     MediaCongestionDecision update_locked(
         const MediaCongestionSample& sample,
         bool native_queue_vote,
         bool periodic,
-        bool sparse_growth);
+        bool periodic_queue_pressure);
     std::mutex mutex_;
     MediaCongestionSample latest_;
     MediaCongestionDecision decision_;

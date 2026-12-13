@@ -137,12 +137,12 @@ MediaCongestionDecision MediaCongestionController::update(const MediaCongestionS
     }
     // The last callback may have belonged to the old source even when
     // the rate revision was unchanged. Consume its ID without seeding a slope.
-    const bool sparse_growth = !source_changed && growing_sparse_queue_locked(sample);
+    const bool periodic_queue_pressure = !source_changed && periodic_queue_pressure_locked(sample);
     if (sample.transport.feedback_fresh) {
         periodic_ack_id_ = std::max(periodic_ack_id_, sample.transport.feedback_sample_id);
     }
     latest_ = sample;
-    return update_locked(latest_, queue_vote, true, sparse_growth);
+    return update_locked(latest_, queue_vote, true, periodic_queue_pressure);
 }
 
 MediaCongestionDecision MediaCongestionController::on_feedback(
@@ -275,7 +275,7 @@ void MediaCongestionController::observe_media_queue_locked(const MediaCongestion
     drain.last_queue_ms = queue_ms;
 }
 
-bool MediaCongestionController::growing_sparse_queue_locked(const MediaCongestionSample& sample) {
+bool MediaCongestionController::periodic_queue_pressure_locked(const MediaCongestionSample& sample) {
     // A single-packet frame has no intra-frame delivery rate. Compare the
     // bounded queue at successive adaptation ticks, since individual ACK
     // callbacks can each see only a few milliseconds of a sustained rise.
@@ -293,9 +293,19 @@ bool MediaCongestionController::growing_sparse_queue_locked(const MediaCongestio
         && ack_ms > periodic_queue_ack_ms_ && ack_ms - periodic_queue_ack_ms_ <= kDrainMaxFeedbackAgeMs
         && periodic_queue_ms_ * 1000ULL > queue_allowance_us_
         && t.queue_delay_ms > std::uint64_t{periodic_queue_ms_} + kDrainQueueJitterMs;
+    // A cadence change resets the slope. Below-offer packet delivery and
+    // a new ping over allowance corroborate a severe matched queue.
+    // Apply the ordinary measured drain once, even if the ACK callback has
+    // already consumed the delivery sample.
+    const bool surge = t.delivery_rate_valid && !t.application_limited && t.delivery_bitrate_kbps != 0
+        && std::uint64_t{t.delivery_bitrate_kbps} * 125 < std::uint64_t{frame_wire_bytes_} * sample.demand.target_fps
+        && sample.rtt_sample_id > last_rtt_sample_id_ && queue_allowance_us_ != 0
+        && sample.rtt_queue_delay_ms * 1000ULL > queue_allowance_us_
+        && t.queue_delay_ms >= kRttRecoverySevereMs
+        && t.queue_delay_ms * 1000ULL > 2 * queue_allowance_us_;
     periodic_queue_ack_ms_ = ack_ms;
     periodic_queue_ms_ = t.queue_delay_ms;
-    return growth && sample.rtt_fresh && sample.rtt_queue_delay_ms >= kRttRecoveryPressureMs
+    return (growth || surge) && sample.rtt_fresh && sample.rtt_queue_delay_ms >= kRttRecoveryPressureMs
         && sample.rtt_ack_steady_ms == last_recovery_rtt_ack_ms_ && sample.rtt_sample_id == last_recovery_rtt_sample_id_
         && last_recovery_rtt_ack_ms_ != 0 && sample.now_steady_ms >= last_recovery_rtt_ack_ms_
         && sample.now_steady_ms - last_recovery_rtt_ack_ms_ <= kRttRecoveryFreshMs;
@@ -334,7 +344,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     const MediaCongestionSample& sample,
     bool native_queue_vote,
     bool periodic,
-    bool sparse_growth) {
+    bool periodic_queue_pressure) {
     auto& d = decision_;
     ++d.decision_revision;
     d.low_rate_burst_kbps = 0;
@@ -470,7 +480,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         && sample.now_steady_ms >= drain.last_ms
         && sample.now_steady_ms - drain.last_ms <= kDrainMaxFeedbackAgeMs;
     const bool confirmed_media_pressure = (media_queue_pressure_rounds_ >= 2 && delivery_pressure)
-        || sparse_growth;
+        || periodic_queue_pressure;
     const bool drain_safe = matched_queue_recent && sample.rtt_fresh
         && d.rtt_recovery.state == RttRecoveryState::kClear
         && sample.now_steady_ms >= last_recovery_rtt_ack_ms_
@@ -641,7 +651,7 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     const bool media_pressure_vote = confirmed_media_pressure
         && !draining_probe_eligible && !draining_probe_safe;
     const bool new_network_evidence
-        = ((new_feedback || sparse_growth) && media_pressure_vote)
+        = ((new_feedback || periodic_queue_pressure) && media_pressure_vote)
         || (new_feedback && sustained_loss)
         || (new_rtt && rtt_pressure_rounds_ >= 2);
     const bool new_pressure_evidence = sample.local_backpressure || native_queue_vote || new_network_evidence;

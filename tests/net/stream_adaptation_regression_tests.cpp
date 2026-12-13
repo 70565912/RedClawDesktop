@@ -63,6 +63,52 @@ protected:
     MediaCongestionSample sample;
 };
 
+TEST_F(DrainingMediaProbe, CrossRevisionQueueSurgeNeedsIndependentFreshRttPressure) {
+    for (unsigned scenario = 0; scenario < 8; ++scenario) {
+        SCOPED_TRACE(scenario);
+        controller.reset();
+        sample = {};
+        seed();
+        sample.cadence_probe_allowed = false;
+        sample.demand.target_fps = 16;
+        sample.mean_frame_wire_bytes = 6985;
+        sample.transport.application_limited = true;
+        (void)observe(3000, 1, 30);
+        ++sample.rate_revision;
+        sample.demand.target_fps = 24;
+        sample.transport.acknowledged_bitrate_kbps = 1170;
+        if (scenario != 6) {
+            sample.transport.application_limited = false;
+            sample.transport.delivery_rate_valid = true;
+            sample.transport.delivery_bitrate_kbps = scenario == 7 ? 3100 : 1149;
+        }
+        if (scenario == 1) {
+            auto arrival = sample.transport;
+            arrival.rate_revision = sample.rate_revision;
+            arrival.matched_feedback_id = ++arrival.feedback_sample_id;
+            arrival.last_feedback_host_us = 3999000;
+            arrival.queue_delay_ms = 246;
+            EXPECT_FALSE(controller.on_feedback(arrival, sample.demand, 3999).backoff);
+        }
+        if (scenario == 5) {
+            --sample.rtt_sample_id;
+        }
+        const auto surge = observe(4000, scenario == 2 ? 1 : 135, scenario == 3 ? 30 : 246, scenario != 4);
+        if (scenario < 2) {
+            EXPECT_TRUE(surge.backoff);
+            EXPECT_TRUE(surge.budget_cut);
+            EXPECT_LT(surge.budget_target_fps, 16U);
+            EXPECT_NE(surge.cap_reason, "protect_control_path");
+            const auto repeated = controller.update(sample);
+            EXPECT_FALSE(repeated.backoff);
+            EXPECT_FALSE(repeated.budget_cut);
+        } else {
+            EXPECT_FALSE(surge.backoff);
+            EXPECT_FALSE(surge.budget_cut);
+        }
+    }
+}
+
 TEST_F(DrainingMediaProbe, MatchedTrainDuringOneRttPulseWaitsForAHealthyClearPath) {
     for (unsigned scenario = 0; scenario < 6; ++scenario) {
         SCOPED_TRACE(scenario);
