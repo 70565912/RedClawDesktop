@@ -177,9 +177,10 @@ struct ReceiverDecodeCapacitySample {
     // Generation of a completed cadence probe usable on a clear path.
     // Zero leaves any historical congestion ceiling in force.
     std::uint64_t clear_probe_generation = 0;
-    // Only a new, non-severe Ping ACK on an independently healthy media
-    // path can distinguish a brief RTT excursion from a stalled sender.
+    // A recent non-severe Ping on an independently healthy media path.
+    // A reused ACK is only usable while crossing a rate reduction.
     std::optional<std::uint32_t> healthy_media_rtt_queue_ms;
+    bool reused_rtt_ack = false;
     // Actual wire budget of the tagged train, before local cadence caps.
     std::uint32_t probed_budget_kbps = 0;
 };
@@ -244,7 +245,7 @@ private:
         void observe(const ReceiverDecodeCapacitySample& sample) noexcept;
         [[nodiscard]] std::uint64_t delivered() const noexcept;
         [[nodiscard]] bool tracks_sender() const noexcept;
-        [[nodiscard]] bool sustains(std::uint32_t target_fps) const noexcept;
+        [[nodiscard]] bool sustains(std::uint32_t target_fps, std::uint64_t minimum_ms) const noexcept;
     };
 
     struct SlidingDeliveryWindow {

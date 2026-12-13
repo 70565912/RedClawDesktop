@@ -783,11 +783,14 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         && t.in_flight_bytes == 0 && sample.buffered_amount == 0;
     const bool media_demand = sample.demand.pending_bytes > kPacketBytes
         && sample.demand.token_limited && !sample.demand.resource_limited;
+    // Once the path has drained, a train from the preceding revision
+    // must not block a measurement at the new rate for its entire TTL.
+    const bool clear_recovery = deep_cap_recovery_ && sample.demand.target_fps < 24
+        && queue_us <= kDrainQueueJitterMs * 1000 && sample.buffered_amount == 0;
     const bool cadence_request = periodic && cadence_candidate && !budget_cut_pending_
         && (budget_probe_ack_ms_ == 0
-            // A trial at 1–3 FPS may have consumed only a fraction of the
-            // proof. Its old revision cannot vote or delay a fresh train.
-            || (sample.demand.target_fps <= kLowFps && cadence_probe_revision_ != sample.rate_revision)
+            || ((sample.demand.target_fps <= kLowFps || clear_recovery)
+                && cadence_probe_revision_ != sample.rate_revision)
             || sample.now_steady_ms - budget_probe_ack_ms_ > kBudgetProbeFreshMs
             || frame_rate_for_budget(media_budget_kbps_, frame_wire_bytes_) <= sample.demand.target_fps);
     const bool start_draining_probe = cadence_request && draining_probe_eligible;

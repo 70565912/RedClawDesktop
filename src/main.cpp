@@ -9855,12 +9855,13 @@ int run_runtime_mode(
                         .clear_probe_generation = congestion_decision.clear_probe_budget
                             ? congestion_decision.recovery_probe.generation : 0,
                         .healthy_media_rtt_queue_ms = healthy_playback_path
-                                && fresh_rtt_sample && rtt_signal.valid && !rtt_signal.severe_pressure
+                                && rtt_signal.valid && !rtt_signal.severe_pressure
                                 && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable
                                 && transport_estimate.loss_per_mille == 0
                                 && receiver_stats.dropped_frames == last_stream_receiver_stats_snapshot.dropped_frames
                                 && receiver_stats.reassembly_timeouts == last_stream_receiver_stats_snapshot.reassembly_timeouts
                             ? std::optional{rtt_signal.queue_delay_ms} : std::nullopt,
+                        .reused_rtt_ack = !fresh_rtt_sample,
                         .probed_budget_kbps = congestion_decision.budget_probed ? congestion_decision.media_budget_kbps : 0,
                     });
                 stream_media_pacer.update_policy(
