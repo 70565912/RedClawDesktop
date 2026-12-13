@@ -242,6 +242,7 @@ private:
         void observe(const ReceiverDecodeCapacitySample& sample) noexcept;
         [[nodiscard]] std::uint64_t delivered() const noexcept;
         [[nodiscard]] bool tracks_sender() const noexcept;
+        [[nodiscard]] bool sustains(std::uint32_t target_fps) const noexcept;
     };
 
     struct SlidingDeliveryWindow {
@@ -303,8 +304,19 @@ private:
         std::uint64_t reassembled = 0;
         std::uint64_t decoded = 0;
         std::uint32_t progress_samples = 0;
+        // A second independent train can support a strictly smaller trial
+        // during a long backoff. Both samples belong to this healthy window.
+        std::uint64_t retry_probe_generation = 0;
+        std::uint32_t retry_probe_fps = 0;
         DeliveryWindow delivery;
         SlidingDeliveryWindow recent_playback;
+
+        void reset_playback() noexcept {
+            delivery = {};
+            recent_playback.count = 0;
+            retry_probe_generation = 0;
+            retry_probe_fps = 0;
+        }
     } decode_window_;
     std::uint64_t healthy_ms_ = 0;
     std::uint64_t rate_revision_ = 0;

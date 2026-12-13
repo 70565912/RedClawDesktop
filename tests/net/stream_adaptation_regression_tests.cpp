@@ -1828,6 +1828,58 @@ TEST_F(DeliveryTrial, RepeatedLowRateFallbackNeedsANewProbeAndASmallerStep) {
     EXPECT_FALSE(recovered.trial_confirmed);
 }
 
+TEST_F(DeliveryTrial, TwoFreshTrainsCanFundASmallerStepAfterAHighPeakFailed) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    for (unsigned fps : {10U, 7U, 6U}) {
+        ++sample.clear_probe_generation;
+        sample.probed_target_fps = fps == 6 ? 16 : fps;
+        const auto opening = tick(1, 1);
+        ASSERT_EQ(opening.target_fps, fps);
+        ASSERT_EQ(opening.intermediate_retry, fps == 6);
+        sample.current_target_fps = fps;
+        ++sample.rate_revision;
+        sample.rtt_recovery_state = RttRecoveryState::kPressure;
+        ASSERT_EQ(tick(fps, fps).target_fps, 1U);
+        sample.rtt_recovery_state = RttRecoveryState::kClear;
+        sample.current_target_fps = 1;
+        ++sample.rate_revision;
+        sample.probed_target_fps = 0;
+        for (unsigned i = 0; i < 4; ++i) {
+            ASSERT_EQ(tick(1, 1).target_fps, 1U);
+        }
+    }
+    // Reusing one train must never create a second vote. Backpressure
+    // invalidates both the vote and the contiguous playback interval.
+    sample.probed_target_fps = 7;
+    ++sample.clear_probe_generation;
+    for (unsigned i = 0; i < 3; ++i) {
+        ASSERT_EQ(tick(1, 1).target_fps, 1U);
+    }
+    sample.native_send_queue_empty = false;
+    ASSERT_EQ(tick(1, 1).target_fps, 1U);
+    sample.native_send_queue_empty = true;
+    ++sample.clear_probe_generation;
+    for (unsigned i = 0; i < 5; ++i) {
+        ASSERT_EQ(tick(1, 1).target_fps, 1U);
+    }
+    ++sample.clear_probe_generation;
+    sample.probed_target_fps = 9;
+    const auto lower = tick(1, 1);
+    ASSERT_TRUE(lower.intermediate_retry);
+    ASSERT_EQ(lower.target_fps, 3U);
+    sample.current_target_fps = 3;
+    ++sample.rate_revision;
+    sample.probed_target_fps = 17;
+    ++sample.clear_probe_generation;
+    for (unsigned i = 0; i < 4; ++i) {
+        EXPECT_EQ(tick(3, 3).target_fps, 3U);
+    }
+    ASSERT_TRUE(tick(3, 3).trial_confirmed);
+    ++sample.clear_probe_generation;
+    EXPECT_EQ(tick(3, 3).target_fps, 17U);
+}
+
 TEST_F(DeliveryTrial, NewCapacityRangeCanReopenAnAdjacentLowRateFailureOnce) {
     receiver.reset();
     sample.current_target_fps = 1;
