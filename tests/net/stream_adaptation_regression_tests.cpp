@@ -258,6 +258,42 @@ TEST_F(DrainingMediaProbe, PartialDeepRecoveryCanMeasureMoreThanTheFailedStep) {
     EXPECT_LE(measured.budget_target_fps, 18U);
 }
 
+TEST_F(DrainingMediaProbe, PreservePacketSpacingWhenTheFirstOrdinaryTrainFailsAfterProtection) {
+    seed();
+    sample.pacing_floor_kbps = 1818;
+    sample.demand.target_fps = 30;
+    ASSERT_EQ(observe(3000, 826, 591).cap_reason, "protect_control_path");
+    sample.demand.target_fps = 1;
+    ++sample.rate_revision;
+    (void)observe(4000, 1, 28);
+    const auto first = observe(5000, 1, 26);
+    ASSERT_TRUE(first.probe);
+    ASSERT_EQ(first.recovery_probe.baseline_rate_kbps, 128U);
+    sample.demand.probe_end_sequence = 16;
+    sample.transport.latest_acknowledged_sequence = 16;
+    sample.transport.probe_generation = first.recovery_probe.generation;
+    sample.transport.probe_acknowledged_bytes = 8100;
+    sample.transport.probe_delivery_bitrate_kbps = 563;
+    sample.transport.probe_rate_valid = true;
+    const auto cancelled = observe(6100, 172, 46);
+    EXPECT_FALSE(cancelled.budget_probed);
+    ASSERT_EQ(cancelled.recovery_probe.phase, MediaRecoveryProbePhase::kCancelled);
+    const auto pressure = observe(7100, 100, 54);
+    EXPECT_EQ(pressure.media_budget_kbps, 0U);
+    EXPECT_NE(pressure.low_rate_burst_kbps, 0U);
+    EXPECT_EQ(pressure.pacing_bitrate_kbps, 128U);
+    sample.demand.probe_end_sequence = 0;
+    (void)observe(8100, 2, 32);
+    const auto next = observe(9100, 1, 17);
+    ASSERT_TRUE(next.probe);
+    EXPECT_GT(next.recovery_probe.generation, first.recovery_probe.generation);
+    EXPECT_GT(next.recovery_probe.cadence_probe_kbps, 128U);
+    EXPECT_FALSE(next.budget_probed);
+    const auto measured = finish(9800, 1, next.recovery_probe.generation);
+    EXPECT_TRUE(measured.clear_probe_budget);
+    EXPECT_GE(measured.budget_target_fps, 12U);
+}
+
 TEST_F(DrainingMediaProbe, FailedProtectedProbeCannotRestoreDemandFloor) {
     seed();
     sample.pacing_floor_kbps = 1818;

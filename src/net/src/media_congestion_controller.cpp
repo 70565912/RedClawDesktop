@@ -762,7 +762,15 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     // Probes raise the cap only from non-application-limited delivery samples.
     // At low bitrates most frames fit in one packet, so such samples can be
     // absent indefinitely; the demand floor is the recovery path then.
-    if (!protecting_control_path_ && sample.pacing_floor_kbps != 0 && !pressure
+    // A one-FPS frame period can hide a large queue after the first
+    // post-protection train fails. Keep the lower rate through the RTT
+    // episode. Fresh clear feedback can still open the next train.
+    const bool low_rate_recovery = deep_cap_recovery_ && sample.demand.target_fps != 0
+        && sample.demand.target_fps <= kLowFps;
+    const bool unresolved_rtt = low_rate_recovery && media_budget_kbps_ == 0 && sample.rtt_fresh
+        && (d.rtt_recovery.state == RttRecoveryState::kPressure
+            || d.rtt_recovery.state == RttRecoveryState::kWatching);
+    if (!protecting_control_path_ && !unresolved_rtt && sample.pacing_floor_kbps != 0 && !pressure
         && pacing_bitrate_kbps_ < sample.pacing_floor_kbps
         && recovery_probe_.phase != MediaRecoveryProbePhase::kAwaitingClear
         && recovery_probe_.phase != MediaRecoveryProbePhase::kProbing
@@ -898,8 +906,9 @@ MediaCongestionDecision MediaCongestionController::update_locked(
     d.pacing_bitrate_kbps = pacing_bitrate_kbps_;
     // Small frames can still delay a ping after the protection cap lifts.
     // The pacer uses the actual frame size and cadence for packet spacing.
-    if (media_budget_kbps_ != 0 && frame_wire_bytes_ != 0 && sample.demand.target_fps != 0
-        && sample.demand.target_fps <= kClearLowFpsProbeCeiling && t.feedback_fresh) {
+    if (frame_wire_bytes_ != 0 && (low_rate_recovery
+            || (media_budget_kbps_ != 0 && t.feedback_fresh && sample.demand.target_fps != 0
+                && sample.demand.target_fps <= kClearLowFpsProbeCeiling))) {
         d.low_rate_burst_kbps = kSpacedBurstKbps;
     }
     d.draining_probe_budget = d.budget_probed && pressure && draining_probe_safe;
