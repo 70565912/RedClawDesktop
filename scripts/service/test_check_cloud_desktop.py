@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import unittest
 
 from check_cloud_desktop import (
-    CURVES, REFERENCES, SEC, compare_curves, continuity, motion, segment_metrics, verify_recovery,
+    CURVES, REFERENCES, SEC, compare_curves, continuity, motion, segment_metrics, trial_opening, verify_recovery,
 )
 
 
@@ -41,6 +41,22 @@ class MotionGate(unittest.TestCase):
                               (confirmation(), [])):
             with self.assertRaises(ValueError):
                 motion(self.first + frames, 0, 0, 0, [event], {})
+
+
+class TrialEvidence(unittest.TestCase):
+    def test_provisional_reduction_preserves_budget_and_requires_matching_delivery(self):
+        opening = trial_opening(None, dict(fps_before=1, fps_after=9, trial_active=1,
+                                           source_revision=3, media_budget_kbps=782))
+        step = dict(fps_before=9, fps_after=6, trial_active=1, trial_confirmed=0, source_revision=3,
+                    media_budget_kbps=990, rtt_state=3, rtt_new=1, rtt_queue_ms=123,
+                    revision_consistent=1, sent_known=1, sent_delta=9, decoded_delta=9, presented_delta=9)
+        reduced = trial_opening(opening, step)
+        self.assertEqual((reduced["fps_after"], reduced["media_budget_kbps"]), (6, 782))
+        for initial, change in ((None, {}), (opening, dict(source_revision=4)), (opening, dict(fps_after=5)),
+                                (opening, dict(presented_delta=8)), (opening, dict(rtt_queue_ms=200)),
+                                (reduced, dict(fps_before=6, fps_after=4))):
+            with self.assertRaises(ValueError):
+                trial_opening(initial, dict(step, **change))
 
 
 class CurveGate(unittest.TestCase):

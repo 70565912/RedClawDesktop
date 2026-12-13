@@ -131,8 +131,8 @@ struct ReceiverAssemblyQuality {
 inline constexpr std::uint32_t kRttRecoveryClearBelowMs = 40;
 inline constexpr std::uint32_t kRttRecoverySevereMs = 200;
 
-// Only clear RTT can confirm an increase. A low-rate budget trial may
-// defer rollback for one conflicting Ping if delivery is independently healthy.
+// Only clear RTT can confirm an increase. A delivering low-rate trial
+// can back off once within its original deadline as elevated RTT falls.
 enum class RttRecoveryState {
     kUnverified,
     kWatching,
@@ -180,6 +180,8 @@ struct ReceiverDecodeCapacitySample {
     // Only a new, non-severe Ping ACK on an independently healthy media
     // path can distinguish a brief RTT excursion from a stalled sender.
     std::optional<std::uint32_t> healthy_media_rtt_queue_ms;
+    // Actual wire budget of the tagged train, before local cadence caps.
+    std::uint32_t probed_budget_kbps = 0;
 };
 
 enum class FrameRateTrialRollback {
@@ -266,6 +268,8 @@ private:
         std::uint32_t candidate_fps = 0;
         bool budget_trial = false;
         bool deferred_rtt_pressure = false;
+        bool reduced_for_rtt = false;
+        std::uint32_t last_delivered_rtt_ms = 0;
         std::uint32_t initial_queue_ms = 0;
         std::uint32_t elevated_queue_ms = 0;
         std::uint32_t elevated_queue_min_ms = 0;
@@ -275,6 +279,10 @@ private:
         std::uint64_t observed_rate_revision = 0;
         DeliveryWindow delivery;
         SlidingDeliveryWindow sliding;
+
+        // Replacing a provisional rate invalidates all delivery at the old
+        // rate. A pressure reduction retains the original trial deadline.
+        void change_candidate(std::uint32_t fps, std::uint32_t queue_ms, bool reduction) noexcept;
     };
 
     std::mutex mutex_;
@@ -289,6 +297,7 @@ private:
     // Keep the opening budget before local ceilings through rollback. A
     // small target alone does not establish that capacity used to be low.
     std::uint32_t last_trial_budget_fps_ = 0;
+    std::uint32_t last_trial_budget_kbps_ = 0;
     std::uint64_t last_trial_feedback_id_ = 0;
     std::uint64_t last_clear_trial_probe_generation_ = 0;
     std::size_t low_fps_retry_step_ = 0;

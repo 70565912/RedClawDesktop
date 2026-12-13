@@ -217,6 +217,24 @@ def compare_curves(profiles, comparison):
     comparison["passed"] = True
 
 
+def trial_opening(opening, fields):
+    before, after = fields["fps_before"], fields["fps_after"]
+    if not fields["trial_active"] or before == after:
+        return opening
+    if after > before:
+        return fields
+    # A falling RTT can reduce an unconfirmed trial once. Keep its original
+    # wire budget for the repeated-rollback check, even if the estimate changed.
+    require(opening and opening["source_revision"] == fields["source_revision"]
+            and opening["fps_after"] == before and not opening.get("reduced_from")
+            and opening["fps_before"] <= 3 and opening["fps_before"] < after == before * 3 // 4
+            and fields["rtt_state"] == 3 and fields["rtt_new"] and fields["rtt_queue_ms"] < 200
+            and fields["revision_consistent"] and fields["sent_known"] and fields["sent_delta"] > 0
+            and min(fields["decoded_delta"], fields["presented_delta"]) >= fields["sent_delta"]
+            and not fields["trial_confirmed"], "unmatched provisional RTT reduction")
+    return dict(opening, fps_after=after, reduced_from=before)
+
+
 def link_case(profile, host, client, hd, cd, result):
     h, c = read(hd / "link-host.json"), read(cd / "link-controller.json")
     for role, item in (("host", h), ("controller", c)):
@@ -292,8 +310,7 @@ def link_case(profile, host, client, hd, cd, result):
     opening = None
     for event in decisions.values():
         f = event["fields"]
-        if f["fps_after"] > f["fps_before"] and f["trial_active"]:
-            opening = f
+        opening = trial_opening(opening, f)
         if not first <= utc(event) < release + 60 * SEC:
             continue
         if event.get("rollback"):

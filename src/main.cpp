@@ -9789,12 +9789,13 @@ int run_runtime_mode(
                 }
                 // The controller owns the RTT gate. A healthy train can finish
                 // during an isolated RTT observation without granting a trial.
-                congestion_sample.cadence_probe_allowed = media_path_healthy && rtt_sample_fresh && !send_pressure
-                    && receiver_stats_match_current_revision && !receiver_stats.playback_paused
+                const bool healthy_playback_path = media_path_healthy && rtt_sample_fresh && !send_pressure
+                    && !receiver_stats.playback_paused
                     && !playback_identity_changed && receiver_stats.playback_feedback_version == 1
                     && redclaw::protocol::decode_capacity_feedback_is_valid(receiver_stats, last_stream_receiver_stats_snapshot)
                     && receiver_dropped_delta == 0
                     && adaptation_source_snapshot.state == redclaw::session::DesktopSourceActivityState::kActive;
+                congestion_sample.cadence_probe_allowed = healthy_playback_path && receiver_stats_match_current_revision;
                 const auto congestion_decision = stream_congestion_controller.update(congestion_sample);
                 // During an isolated RTT watch, healthy media can still
                 // contribute delivery evidence. Probes and confirmation
@@ -9853,11 +9854,14 @@ int run_runtime_mode(
                         .probed_target_fps = congestion_decision.budget_probed ? congestion_decision.budget_target_fps : 0,
                         .clear_probe_generation = congestion_decision.clear_probe_budget
                             ? congestion_decision.recovery_probe.generation : 0,
-                        .healthy_media_rtt_queue_ms = congestion_sample.cadence_probe_allowed
+                        .healthy_media_rtt_queue_ms = healthy_playback_path
                                 && fresh_rtt_sample && rtt_signal.valid && !rtt_signal.severe_pressure
                                 && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable
-                                && transport_estimate.loss_per_mille == 0 && receiver_reassembly_timeout_delta == 0
+                                && transport_estimate.loss_per_mille == 0
+                                && receiver_stats.dropped_frames == last_stream_receiver_stats_snapshot.dropped_frames
+                                && receiver_stats.reassembly_timeouts == last_stream_receiver_stats_snapshot.reassembly_timeouts
                             ? std::optional{rtt_signal.queue_delay_ms} : std::nullopt,
+                        .probed_budget_kbps = congestion_decision.budget_probed ? congestion_decision.media_budget_kbps : 0,
                     });
                 stream_media_pacer.update_policy(
                     congestion_decision,

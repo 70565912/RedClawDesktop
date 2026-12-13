@@ -882,7 +882,10 @@ MediaCongestionDecision MediaCongestionController::update_locked(
         const auto capture_us = 1000000ULL / sample.maximum_fps;
         // A short train at low cadence can fit between longer frames.
         // Keep burst headroom until the residual delay is within jitter.
-        const bool limited_train = !draining_probe_ && d.budget_target_fps <= kClearLowFpsProbeCeiling
+        // Deep-cap probes can measure up to 18 FPS. Crossing the packet
+        // spacing threshold cannot make that first burst sustainable.
+        const bool limited_train = !draining_probe_
+            && (sample.demand.target_fps <= kLowFps || d.budget_target_fps <= kClearLowFpsProbeCeiling)
             && media_queue_us > kDrainQueueJitterMs * 1000ULL;
         if ((media_queue_us > capture_us || limited_train) && frame_wire_bytes_ != 0) {
             const auto spaced_fps = std::max(1ULL, 1000000ULL / (media_queue_us + capture_us));
