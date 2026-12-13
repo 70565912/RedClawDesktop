@@ -94,6 +94,7 @@
 namespace {
 using redclaw::runtime::kDesktopStreamTargetFps;
 using redclaw::runtime::StreamAdaptiveControlState;
+using redclaw::runtime::StreamRttTelemetry;
 constexpr std::uint64_t kDesktopStreamFrameIntervalMs = 1000ULL / kDesktopStreamTargetFps;
 constexpr std::uint32_t kDesktopStreamCaptureAcquireTimeoutMs = 50;
 constexpr std::uint32_t kDesktopStreamCaptureIdleWaitMs = 50;
@@ -122,8 +123,6 @@ constexpr std::uint64_t kAgentDataChannelRebuildStableMs = 3000;
 constexpr std::uint32_t kAgentDataChannelRebuildMaxAttempts = 3;
 constexpr std::uint32_t kDesktopStreamAdaptiveBitrateFloorKbps = 400;
 constexpr std::uint64_t kDesktopStreamPlaybackStarvationHoldMs = 5000;
-constexpr std::uint64_t kDesktopStreamRttPingIntervalMs = 1000;
-constexpr std::uint64_t kDesktopStreamRttPingTimeoutMs = 3000;
 // FFmpeg requires a non-zero time base. One FPS is the only lower bound; weak
 // links are allowed to sacrifice cadence completely to preserve decodable frames.
 constexpr std::uint32_t kDesktopStreamAdaptiveMinFps = 1;
@@ -1766,21 +1765,6 @@ struct ControllerStreamStageTelemetry {
     DirectFramePipeTransportStats direct_pipe_transport_stats;
 };
 
-struct StreamRttTelemetry {
-    std::uint64_t last_sent_ping_sequence = 0;
-    std::uint64_t in_flight_ping_sequence = 0;
-    std::uint64_t in_flight_ping_sent_steady_ms = 0;
-    std::uint32_t ping_sent_count = 0;
-    std::uint32_t ping_ack_count = 0;
-    std::uint64_t last_ack_steady_ms = 0;
-    std::uint32_t ping_timeout_count = 0;
-    std::uint64_t total_rtt_ms = 0;
-    std::uint32_t last_rtt_ms = 0;
-    std::uint32_t min_rtt_ms = 0;
-    std::uint32_t max_rtt_ms = 0;
-    std::uint32_t smoothed_rtt_ms = 0;
-};
-
 struct PendingIncompleteMediaFeedback {
     std::uint64_t due_steady_ms = 0;
     std::uint64_t report_count = 0;
@@ -3149,7 +3133,6 @@ int run_runtime_mode(
     stream_source_activity_tracker.reset(
         stream_geometry_revision,
         stream_adaptive_control_snapshot.rate_revision);
-    std::uint64_t next_stream_rtt_ping_steady_ms = 0;
     redclaw::capture::WindowsCaptureSession stream_capture_session;
     std::mutex stream_capture_frame_mutex;
     std::shared_ptr<redclaw::capture::CapturedFrame> stream_latest_captured_frame;
@@ -4557,9 +4540,8 @@ int run_runtime_mode(
             stream_required_channels_ready = false;
             stream_media_submission_paused.store(true);
             stream_required_channels_ready_at_ms = 0;
-            stream_rtt_telemetry_snapshot.in_flight_ping_sequence = 0;
-            stream_rtt_telemetry_snapshot.in_flight_ping_sent_steady_ms = 0;
-            next_stream_rtt_ping_steady_ms = 0;
+            stream_rtt_telemetry_snapshot.clear_pending_ping();
+            stream_rtt_telemetry_snapshot.next_ping_steady_ms = 0;
             stream_adaptive_control_snapshot.encoder_reconfigure_pending = false;
             stream_adaptive_control_snapshot.rate_control_restart_fallback_revision = 0;
             remote_input_disconnect_pending = true;
@@ -5062,8 +5044,7 @@ int run_runtime_mode(
                     && now_ms >= stream_rtt_telemetry_snapshot.in_flight_ping_sent_steady_ms) {
                     const std::uint32_t rtt_ms = static_cast<std::uint32_t>(
                         now_ms - stream_rtt_telemetry_snapshot.in_flight_ping_sent_steady_ms);
-                    stream_rtt_telemetry_snapshot.in_flight_ping_sequence = 0;
-                    stream_rtt_telemetry_snapshot.in_flight_ping_sent_steady_ms = 0;
+                    stream_rtt_telemetry_snapshot.clear_pending_ping();
                     ++stream_rtt_telemetry_snapshot.ping_ack_count;
                     stream_rtt_telemetry_snapshot.last_ack_steady_ms = now_ms;
                     stream_rtt_telemetry_snapshot.total_rtt_ms += rtt_ms;
@@ -9146,7 +9127,6 @@ int run_runtime_mode(
                     stream_last_media_assembly_error.clear();
                     stream_qa_pending_incomplete_feedback.reset();
                     stream_rtt_telemetry_snapshot = {};
-                    next_stream_rtt_ping_steady_ms = 0;
                     stream_adaptive_control_snapshot.reset_for_new_peer();
                     stream_receiver_stats_snapshot = {};
                     last_stream_receiver_stats_snapshot = {};
@@ -9440,66 +9420,41 @@ int run_runtime_mode(
             if (retry_reference) {
                 apply_source_activity_update(activity_update);
             }
-            bool channel_open = false;
-            bool should_send_ping = false;
-            std::uint64_t ping_sequence = 0;
-            {
-                std::lock_guard<std::mutex> lock(callback_mutex);
-                channel_open = stream_required_channels_ready
-                    && stream_media_channel_open
-                    && stream_control_channel_open;
-                if (channel_open) {
-                    if (stream_rtt_telemetry_snapshot.in_flight_ping_sequence != 0
-                        && now_ms >= stream_rtt_telemetry_snapshot.in_flight_ping_sent_steady_ms
-                        && now_ms - stream_rtt_telemetry_snapshot.in_flight_ping_sent_steady_ms >= kDesktopStreamRttPingTimeoutMs) {
-                        stream_rtt_telemetry_snapshot.in_flight_ping_sequence = 0;
-                        stream_rtt_telemetry_snapshot.in_flight_ping_sent_steady_ms = 0;
-                        ++stream_rtt_telemetry_snapshot.ping_timeout_count;
-                    }
-
-                    if (next_stream_rtt_ping_steady_ms == 0) {
-                        next_stream_rtt_ping_steady_ms = now_ms;
-                    }
-
-                    if (stream_rtt_telemetry_snapshot.in_flight_ping_sequence == 0
-                        && now_ms >= next_stream_rtt_ping_steady_ms) {
-                        ping_sequence = stream_rtt_telemetry_snapshot.last_sent_ping_sequence + 1;
-                        should_send_ping = true;
-                    }
-                }
-            }
-
-            if (channel_open && should_send_ping) {
-                auto ping_message = make_control_message(
-                    redclaw::protocol::StreamControlMessageTypeV1::kPing);
-                ping_message.log_cursor = ping_sequence;
-
-                std::string ping_error;
-                if (send_control_message(ping_message, &ping_error)) {
-                    std::lock_guard<std::mutex> lock(callback_mutex);
-                    stream_rtt_telemetry_snapshot.last_sent_ping_sequence = ping_sequence;
-                    stream_rtt_telemetry_snapshot.in_flight_ping_sequence = ping_sequence;
-                    stream_rtt_telemetry_snapshot.in_flight_ping_sent_steady_ms = now_ms;
-                    ++stream_rtt_telemetry_snapshot.ping_sent_count;
-                    next_stream_rtt_ping_steady_ms = now_ms + kDesktopStreamRttPingIntervalMs;
-                } else {
-                    std::lock_guard<std::mutex> lock(callback_mutex);
-                    next_stream_rtt_ping_steady_ms = now_ms + kDesktopStreamRttPingIntervalMs;
-                    append_timeline(
-                        redclaw::render::RuntimeStatusSeverity::kWarning,
-                        "stream",
-                        "stream RTT ping send failed: " + ping_error);
-                }
-            }
         }
 
         bool stream_adaptation_session_active = false;
+        std::uint64_t ping_sequence = 0;
         if (desktop_video && options.role == RuntimeRole::kHost) {
             std::lock_guard<std::mutex> lock(callback_mutex);
             stream_adaptation_session_active = stream_media_channel_open
                 && stream_control_channel_open
                 && !saw_failed_state
                 && required_channel_closed_at_ms == 0;
+            if (stream_adaptation_session_active && stream_required_channels_ready
+                && runtime_loop_now_ms >= stream_rtt_telemetry_snapshot.next_ping_steady_ms) {
+                ping_sequence = stream_rtt_telemetry_snapshot.begin_due_ping(
+                    now_steady_ms(),
+                    stream_adaptive_control_snapshot.target_fps);
+            }
+        }
+        if (ping_sequence != 0) {
+            auto ping_message = make_control_message(
+                redclaw::protocol::StreamControlMessageTypeV1::kPing);
+            ping_message.log_cursor = ping_sequence;
+            std::string ping_error;
+            const bool sent = send_control_message(ping_message, &ping_error);
+            std::lock_guard<std::mutex> lock(callback_mutex);
+            if (sent) {
+                ++stream_rtt_telemetry_snapshot.ping_sent_count;
+            } else {
+                if (stream_rtt_telemetry_snapshot.in_flight_ping_sequence == ping_sequence) {
+                    stream_rtt_telemetry_snapshot.clear_pending_ping();
+                }
+                append_timeline(
+                    redclaw::render::RuntimeStatusSeverity::kWarning,
+                    "stream",
+                    "stream RTT ping send failed: " + ping_error);
+            }
         }
         redclaw::session::DesktopSourceActivitySnapshot adaptation_source_snapshot;
         bool source_settled = false;

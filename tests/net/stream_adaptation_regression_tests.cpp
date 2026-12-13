@@ -5,6 +5,29 @@
 #include "../../src/runtime/stream_adaptive_control_state.h"
 
 namespace redclaw::net {
+TEST(StreamAdaptationRegression, PingDeadlineDoesNotSkipAnEarlyHeartbeatOrLockToOneFps) {
+    runtime::StreamRttTelemetry rtt;
+    ASSERT_EQ(rtt.begin_due_ping(1004, 30), 1U);
+    rtt.clear_pending_ping();
+    EXPECT_EQ(rtt.begin_due_ping(2000, 30), 0U);
+    ASSERT_EQ(rtt.begin_due_ping(2004, 1), 2U);
+    for (unsigned i = 1; i <= 4; ++i) {
+        const auto due = 2004 + i * 1250;
+        rtt.clear_pending_ping();
+        EXPECT_EQ(rtt.begin_due_ping(due - 1, 1), 0U);
+        ASSERT_EQ(rtt.begin_due_ping(due, 1), 2U + i);
+    }
+    EXPECT_EQ(rtt.begin_due_ping(8254, 1), 0U);
+    EXPECT_EQ(rtt.begin_due_ping(10003, 1), 0U);
+    EXPECT_EQ(rtt.ping_timeout_count, 0U);
+    EXPECT_EQ(rtt.begin_due_ping(10004, 30), 7U);
+    EXPECT_EQ(rtt.ping_timeout_count, 1U);
+    rtt.clear_pending_ping();
+    EXPECT_EQ(rtt.begin_due_ping(15000, 30), 8U);
+    rtt.clear_pending_ping();
+    EXPECT_EQ(rtt.begin_due_ping(15001, 30), 0U);
+}
+
 class DrainingMediaProbe : public testing::Test {
 protected:
     void seed() {
@@ -107,6 +130,29 @@ TEST_F(DrainingMediaProbe, CrossRevisionQueueSurgeNeedsIndependentFreshRttPressu
             EXPECT_FALSE(surge.budget_cut);
         }
     }
+}
+
+TEST_F(DrainingMediaProbe, PreviousRevisionProofDoesNotDelayANewLowRateMeasurement) {
+    seed();
+    sample.demand.target_fps = 1;
+    const auto first = observe(3000, 1, 2);
+    ASSERT_TRUE(first.probe);
+    const auto measured = finish(3600, 2, first.recovery_probe.generation);
+    ASSERT_TRUE(measured.clear_probe_budget);
+    ASSERT_GT(measured.budget_target_fps, 3U);
+    sample.demand.target_fps = 3;
+    ++sample.rate_revision;
+    sample.demand.probe_end_sequence = 0;
+    const auto early = observe(4500, 1, 15);
+    EXPECT_FALSE(early.probe);
+    EXPECT_FALSE(early.budget_probed);
+    const auto reopened = observe(5500, 1, 4);
+    ASSERT_TRUE(reopened.probe);
+    EXPECT_FALSE(reopened.budget_probed);
+    EXPECT_GT(reopened.recovery_probe.generation, first.recovery_probe.generation);
+    const auto proof = finish(5900, 1, reopened.recovery_probe.generation);
+    EXPECT_TRUE(proof.clear_probe_budget);
+    EXPECT_GE(proof.budget_target_fps, 12U);
 }
 
 TEST_F(DrainingMediaProbe, MatchedTrainDuringOneRttPulseWaitsForAHealthyClearPath) {

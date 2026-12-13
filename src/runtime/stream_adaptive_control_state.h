@@ -5,6 +5,52 @@
 namespace redclaw::runtime {
 inline constexpr std::uint32_t kDesktopStreamTargetFps = 30;
 
+// Serialize these fields under the Host callback mutex. Reserve a sequence
+// before sending, then release the lock for transport I/O.
+struct StreamRttTelemetry {
+    std::uint64_t next_ping_steady_ms = 0;
+    std::uint64_t last_sent_ping_sequence = 0;
+    std::uint64_t in_flight_ping_sequence = 0;
+    std::uint64_t in_flight_ping_sent_steady_ms = 0;
+    std::uint32_t ping_sent_count = 0;
+    std::uint32_t ping_ack_count = 0;
+    std::uint64_t last_ack_steady_ms = 0;
+    std::uint32_t ping_timeout_count = 0;
+    std::uint64_t total_rtt_ms = 0;
+    std::uint32_t last_rtt_ms = 0;
+    std::uint32_t min_rtt_ms = 0;
+    std::uint32_t max_rtt_ms = 0;
+    std::uint32_t smoothed_rtt_ms = 0;
+
+    void clear_pending_ping() {
+        in_flight_ping_sequence = 0;
+        in_flight_ping_sent_steady_ms = 0;
+    }
+
+    // Check independently of the statistics heartbeat. At low cadence
+    // sample successive quarters of a frame period. No catch-up bursts.
+    [[nodiscard]] std::uint64_t begin_due_ping(std::uint64_t now_ms, std::uint32_t target_fps) {
+        constexpr std::uint64_t interval_ms = 1000;
+        constexpr std::uint64_t timeout_ms = 3000;
+        if (now_ms < next_ping_steady_ms) {
+            return 0;
+        }
+        if (in_flight_ping_sequence != 0) {
+            if (now_ms < in_flight_ping_sent_steady_ms
+                || now_ms - in_flight_ping_sent_steady_ms < timeout_ms) {
+                return 0;
+            }
+            ++ping_timeout_count;
+        }
+        const auto offset_ms = target_fps >= 1 && target_fps <= net::kClearLowFpsProbeCeiling
+            ? interval_ms / (4 * target_fps) : 0;
+        next_ping_steady_ms = now_ms + interval_ms + offset_ms;
+        in_flight_ping_sent_steady_ms = now_ms;
+        in_flight_ping_sequence = ++last_sent_ping_sequence;
+        return in_flight_ping_sequence;
+    }
+};
+
 struct StreamAdaptiveControlState {
     std::uint64_t rate_revision = 1;
     std::uint32_t target_fps = kDesktopStreamTargetFps;
