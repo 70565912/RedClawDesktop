@@ -431,6 +431,46 @@ TEST_F(DrainingMediaProbe, WeakOrUnhealthySingleFramesKeepControlProtection) {
     EXPECT_EQ(observe(13000, 1, 200).pacing_bitrate_kbps, 128U);
 }
 
+TEST_F(DrainingMediaProbe, ProtectedQueueJitterPermitsMeasurementWithoutARelease) {
+    seed();
+    sample.demand.target_fps = 30;
+    ASSERT_EQ(observe(3000, 826, 591).cap_reason, "protect_control_path");
+    sample.demand.target_fps = 1;
+    ++sample.rate_revision;
+    sample.transport.matched_packet_kbps = 500;
+    EXPECT_FALSE(observe(4000, 1, 58).probe);
+    EXPECT_FALSE(observe(5000, 1, 58).probe);
+    const auto next = observe(6000, 1, 65);
+    EXPECT_TRUE(next.probe);
+    EXPECT_FALSE(next.budget_probed);
+    EXPECT_EQ(next.recovery_probe.baseline_rate_kbps, 128U);
+}
+
+TEST_F(DrainingMediaProbe, PlaybackHoldNeedsMatchedLosslessDeliveryBeforeMeasuring) {
+    seed();
+    sample.demand.target_fps = 1;
+    (void)observe(4000, 1, 48);
+    const auto eligible = [&](unsigned presented) {
+        return runtime::can_probe_during_playback_hold(sample, 2000, 1, 1, presented);
+    };
+    ASSERT_TRUE(eligible(1));
+    EXPECT_FALSE(eligible(0));
+    sample.now_steady_ms = 3999;
+    EXPECT_FALSE(eligible(1));
+    sample.now_steady_ms = 4000;
+    sample.transport.bounded_queue_excess_ms = 23;
+    EXPECT_FALSE(eligible(1));
+    sample.transport.bounded_queue_excess_ms = 0;
+    sample.transport.loss_per_mille = 1;
+    EXPECT_FALSE(eligible(1));
+    sample.transport.loss_per_mille = 0;
+    sample.buffered_amount = 1;
+    EXPECT_FALSE(eligible(1));
+    sample.buffered_amount = 0;
+    ++sample.rate_revision;
+    EXPECT_FALSE(eligible(1));
+}
+
 TEST_F(DrainingMediaProbe, FallingQueueAndNewMatchedFeedbackCanExerciseCadenceBeforeDrainCompletes) {
     seed();
     EXPECT_FALSE(observe(3000, 465, 555).probe);
@@ -1524,6 +1564,71 @@ TEST_F(DeliveryTrial, MeasuredLowRateCanSurviveOneConflictingPingButNeedsNewDeli
     EXPECT_TRUE(result.trial_confirmed);
     EXPECT_EQ(result.trial_observed_ms, 5000U);
     EXPECT_EQ(result.trial_delivered_frames, 30U);
+}
+
+TEST_F(DeliveryTrial, PlaybackHoldCanMeasureWithoutOpeningATrial) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    sample.probed_target_fps = 16;
+    sample.clear_probe_generation = 2;
+    sample.trial_blocked = true;
+    sample.network_stable = false;
+    for (unsigned i = 0; i < 3; ++i) {
+        EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    }
+    sample.trial_blocked = false;
+    sample.network_stable = true;
+    EXPECT_EQ(tick(1, 1).target_fps, 16U);
+}
+
+TEST_F(DeliveryTrial, ClearingPingCanDrainOneElevatedTwoFpsSampleWithoutConfirmingIt) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    sample.probed_target_fps = 2;
+    sample.media_queue_ms = 28;
+    ASSERT_EQ(tick(1, 1).target_fps, 2U);
+    sample.current_target_fps = 2;
+    ++sample.rate_revision;
+    sample.rtt_recovery_state = RttRecoveryState::kWatching;
+    sample.healthy_media_rtt_queue_ms = 136;
+    sample.media_queue_ms = 35;
+    ASSERT_TRUE(tick(2, 2).trial_active);
+    sample.rtt_recovery_state = RttRecoveryState::kPressure;
+    sample.network_stable = false;
+    sample.healthy_media_rtt_queue_ms = 79;
+    sample.media_queue_ms = 49;
+    ASSERT_TRUE(tick(2, 2).trial_active);
+    sample.network_stable = true;
+    sample.healthy_media_rtt_queue_ms = 20;
+    sample.media_queue_ms = 62;
+    const auto clearing = tick(2, 2);
+    ASSERT_TRUE(clearing.trial_active);
+    ASSERT_FALSE(clearing.trial_confirmed);
+    sample.media_queue_ms = 76;
+    EXPECT_EQ(tick(2, 2).trial_rollback, FrameRateTrialRollback::kQueueGrowth);
+}
+
+TEST_F(DeliveryTrial, DeliveringRttPlateauReducesLoadOnlyWhenQueueIsSmall) {
+    for (const auto delay : {9U, 47U}) {
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.probed_target_fps = 9;
+        sample.network_stable = true;
+        sample.rtt_recovery_state = RttRecoveryState::kClear;
+        sample.media_queue_ms = 36;
+        ASSERT_EQ(tick(1, 1).target_fps, 9U);
+        sample.current_target_fps = 9;
+        ++sample.rate_revision;
+        sample.rtt_recovery_state = RttRecoveryState::kPressure;
+        sample.network_stable = false;
+        sample.healthy_media_rtt_queue_ms = 107;
+        sample.media_queue_ms = delay;
+        ASSERT_TRUE(tick(9, 9).trial_active);
+        sample.healthy_media_rtt_queue_ms = 113;
+        const auto reduction = tick(9, 9);
+        EXPECT_EQ(reduction.target_fps, delay == 9 ? 6U : 1U);
+        EXPECT_FALSE(reduction.trial_confirmed);
+    }
 }
 
 TEST_F(DeliveryTrial, ConflictingPingCannotMaskSustainedPressureOrMissingDelivery) {

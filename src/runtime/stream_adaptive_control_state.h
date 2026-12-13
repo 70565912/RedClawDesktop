@@ -5,6 +5,27 @@
 namespace redclaw::runtime {
 inline constexpr std::uint32_t kDesktopStreamTargetFps = 30;
 
+// While the five-second playback hold still blocks a cadence increase,
+// a complete low-rate frame can be used to measure the recovered path.
+// The caller separately checks the source, revision and playback identity.
+inline bool can_probe_during_playback_hold(
+    const net::MediaCongestionSample& sample,
+    std::uint64_t starvation_ms,
+    std::uint64_t sent,
+    std::uint64_t decoded,
+    std::uint64_t presented) noexcept {
+    const auto& t = sample.transport;
+    return starvation_ms != 0 && sample.now_steady_ms >= starvation_ms
+        && sample.now_steady_ms - starvation_ms >= 2000
+        && sample.demand.target_fps > 0 && sample.demand.target_fps <= 3
+        && sent != 0 && decoded >= sent && presented >= sent
+        && sample.rtt_fresh && sample.rtt_queue_delay_ms < net::kRttRecoveryClearBelowMs
+        && sample.buffered_amount == 0 && !sample.recovery_budget_blocked
+        && t.rate_revision == sample.rate_revision && t.loss_per_mille == 0
+        && t.feedback_fresh && t.matched_feedback_id != 0 && t.matched_feedback_id == t.feedback_sample_id
+        && std::uint64_t{t.queue_delay_ms} + t.bounded_queue_excess_ms <= 500U / net::kBitrateFirstMinFps;
+}
+
 // Serialize these fields under the Host callback mutex. Reserve a sequence
 // before sending, then release the lock for transport I/O.
 struct StreamRttTelemetry {

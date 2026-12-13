@@ -267,8 +267,14 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 && sample.media_queue_ms <= std::uint64_t{trial_.elevated_queue_min_ms} + kSubframeQueueJitterMs;
             const bool delayed_at_open = trial_.initial_queue_ms >= frame_ms
                 || (subframe && trial_.initial_queue_ms > kSubframeQueueJitterMs);
+            // The first clearing ACK still carries the pressure state
+            // until hysteresis completes. Check actual delivery below
+            // before allowing this one sample to survive.
+            const bool clearing_ack = rtt_pressure && !sample.reused_rtt_ack
+                && sample.healthy_media_rtt_queue_ms && ping_ms < kRttRecoveryClearBelowMs && small_delay;
             const bool paced_delivery = trial_.budget_trial && (delayed_at_open || small_delay)
-                && sample.network_stable && (rtt_clear || rtt_watching) && sample.native_send_queue_empty
+                && sample.network_stable && (rtt_clear || rtt_watching || clearing_ack)
+                && sample.native_send_queue_empty
                 && sample.revision_consistent && playback_eligible && valid_delivery_slice(sample)
                 && completed != 0 && (completed + (subframe ? 1 : 0)) * 10000
                     >= std::uint64_t{trial_.candidate_fps} * sample.window_ms * 9
@@ -346,13 +352,16 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             const bool rtt_within_frame = rtt_pressure && fully_delivered
                 && ping_ms <= 1000U / trial_.candidate_fps
                 && (!trial_.deferred_rtt_pressure || ping_ms < kRttRecoveryClearBelowMs);
-            // Two consecutive delivering samples with falling Ping delay
-            // justify reducing the load once. Keep the last confirmed
-            // fallback, and leave enough time to prove the smaller step.
+            // After a deferred Ping at an interactive rate, a plateau
+            // within sampling jitter still needs a load reduction. Only
+            // allow this with less than a quarter frame of media delay.
+            const bool plateau = trial_.deferred_rtt_pressure && trial_.last_delivered_rtt_ms != 0
+                && trial_.candidate_fps >= kBitrateFirstMinFps && sample.media_queue_ms <= service_ms / 4
+                && ping_ms <= trial_.last_delivered_rtt_ms + kSubframeQueueJitterMs;
             const auto reduced_fps = trial_.candidate_fps * 3 / 4;
             const bool reduce_trial = fully_delivered && rtt_pressure && !rtt_within_frame
                 && !trial_.reduced_for_rtt && trial_.baseline_fps <= kLowFpsRecoveryCeiling
-                && reduced_fps > trial_.baseline_fps && ping_ms < trial_.last_delivered_rtt_ms
+                && reduced_fps > trial_.baseline_fps && (ping_ms < trial_.last_delivered_rtt_ms || plateau)
                 && ping_ms * reduced_fps <= 1000
                 && trial_.elapsed_ms + kMinimumDecodeWindowMs <= kFrameRateTrialDeadlineMs;
             trial_.last_delivered_rtt_ms = delivered_during_delay && (completed + 1) * 10000 >= rate_threshold

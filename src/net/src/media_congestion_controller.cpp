@@ -311,8 +311,9 @@ bool MediaCongestionController::periodic_queue_pressure_locked(const MediaConges
 
 bool MediaCongestionController::protected_probe_ready_locked(const MediaCongestionSample& sample) {
     // At 1 FPS the whole packet's serialization delay can exceed the old
-    // 30 FPS allowance indefinitely. Require two separate, non-growing
-    // observations before letting the bounded cadence probe measure capacity.
+    // 30 FPS allowance indefinitely. Require two separate observations
+    // within the existing jitter bound before probing. This does not
+    // grant capacity or count as a declining queue.
     const auto& t = sample.transport;
     // On a spaced frame, the last small fragment pays the full ACK latency.
     // A valid non-idle delivery span can also justify measuring capacity.
@@ -332,10 +333,15 @@ bool MediaCongestionController::protected_probe_ready_locked(const MediaCongesti
         media_queue_drain_ = {};
         return false;
     }
-    const auto previous_id = media_queue_drain_.feedback_id;
+    const auto previous = media_queue_drain_;
     observe_media_queue_locked(sample);
-    return media_queue_drain_.feedback_id > previous_id
-        && media_queue_drain_.last_ms - media_queue_drain_.first_ms >= kDrainMinimumSpanMs;
+    const auto& current = media_queue_drain_;
+    if (current.feedback_id <= previous.feedback_id || previous.feedback_id == 0) {
+        return false;
+    }
+    const auto span = current.last_ms - previous.first_ms;
+    return span >= kDrainMinimumSpanMs && span <= kDrainObservationWindowMs
+        && current.last_queue_ms <= previous.last_queue_ms + kDrainQueueJitterMs;
 }
 
 MediaCongestionDecision MediaCongestionController::update_locked(

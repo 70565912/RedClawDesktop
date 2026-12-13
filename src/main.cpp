@@ -9759,13 +9759,13 @@ int run_runtime_mode(
                     && admission_telemetry.rejected_wire_bytes != 0;
                 congestion_sample.media_channel_open = media_transport_stats.open;
                 congestion_sample.buffered_amount = media_transport_stats.buffered_amount;
-                const bool media_path_healthy = transport_estimate.feedback_fresh
-                    && !recent_playback_starvation
+                const bool transport_healthy = transport_estimate.feedback_fresh
                     && transmit_failures_delta == 0
                     && transmit_backpressure_delta == 0
                     && encoder_backpressure_delta == 0
                     && encode_budget_pressure
                         == redclaw::net::AvailableEncodeBudgetPressure::kStable;
+                const bool media_path_healthy = transport_healthy && !recent_playback_starvation;
                 const bool recovery_path_healthy = media_path_healthy && low_rtt_sample;
                 const bool playback_identity_changed = receiver_stats.playback_feedback_version == 1
                     && last_stream_receiver_stats_snapshot.playback_feedback_version == 1
@@ -9789,13 +9789,20 @@ int run_runtime_mode(
                 }
                 // The controller owns the RTT gate. A healthy train can finish
                 // during an isolated RTT observation without granting a trial.
-                const bool healthy_playback_path = media_path_healthy && rtt_sample_fresh && !send_pressure
+                const bool healthy_playback_path = transport_healthy && rtt_sample_fresh && !send_pressure
                     && !receiver_stats.playback_paused
                     && !playback_identity_changed && receiver_stats.playback_feedback_version == 1
                     && redclaw::protocol::decode_capacity_feedback_is_valid(receiver_stats, last_stream_receiver_stats_snapshot)
                     && receiver_dropped_delta == 0
                     && adaptation_source_snapshot.state == redclaw::session::DesktopSourceActivityState::kActive;
-                congestion_sample.cadence_probe_allowed = healthy_playback_path && receiver_stats_match_current_revision;
+                congestion_sample.cadence_probe_allowed = healthy_playback_path && receiver_stats_match_current_revision
+                    && (!recent_playback_starvation || (receiver_reassembly_timeout_delta == 0
+                        && redclaw::runtime::can_probe_during_playback_hold(
+                            congestion_sample,
+                            adaptive_control.last_playback_starvation_ms,
+                            transmitted_frames.value_or(0),
+                            receiver_decoded_delta,
+                            presented_delta)));
                 const auto congestion_decision = stream_congestion_controller.update(congestion_sample);
                 // During an isolated RTT watch, healthy media can still
                 // contribute delivery evidence. Probes and confirmation
@@ -9854,7 +9861,7 @@ int run_runtime_mode(
                         .probed_target_fps = congestion_decision.budget_probed ? congestion_decision.budget_target_fps : 0,
                         .clear_probe_generation = congestion_decision.clear_probe_budget
                             ? congestion_decision.recovery_probe.generation : 0,
-                        .healthy_media_rtt_queue_ms = healthy_playback_path
+                        .healthy_media_rtt_queue_ms = healthy_playback_path && !recent_playback_starvation
                                 && rtt_signal.valid && !rtt_signal.severe_pressure
                                 && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable
                                 && transport_estimate.loss_per_mille == 0
