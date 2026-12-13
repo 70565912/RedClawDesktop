@@ -6,9 +6,13 @@
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QJsonDocument>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QThread>
+#if defined(_WIN32)
+#include <qt_windows.h>
+#endif
 
 using redclaw::ui::GuiDiagnosticWriter;
 using namespace std::chrono_literals;
@@ -98,7 +102,53 @@ TEST(GuiDiagnosticWriter, AtomicWriteFailureIsVisibleAndNeverClaimsPersistence) 
     const auto status = writer.snapshot();
     EXPECT_EQ(status["status_persisted_version"].toInteger(), 0);
     EXPECT_EQ(status["failures"].toInteger(), 1);
+    EXPECT_EQ(status["first_failure_stage"].toString(), "status");
     EXPECT_FALSE(status["evidence_integrity"].toBool());
+}
+
+#if defined(_WIN32)
+TEST(GuiDiagnosticWriter, TransientReadLockPreservesTheAtomicStatusAndBarrier) {
+    QTemporaryDir directory;
+    const auto path = directory.filePath("status.json");
+    QString error;
+    ASSERT_TRUE(GuiDiagnosticWriter::write_status(path, {{"value", 1}}, &error));
+    const auto handle = CreateFileW(path.toStdWString().c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+    GuiDiagnosticWriter writer([](const auto&, QString*) { return true; });
+    std::atomic<bool> writing = false;
+    const auto version = writer.submit_status(path, [&] {
+        writing = true;
+        return QJsonObject{{"value", 2}};
+    });
+    bool complete = false;
+    EXPECT_TRUE(writer.after_pending({}, [&](bool ok, const QString&) {
+        EXPECT_TRUE(ok);
+        complete = true;
+    }));
+    EXPECT_TRUE(pump_until([&] { return writing.load(); }));
+    std::this_thread::sleep_for(18ms);
+    CloseHandle(handle);
+    ASSERT_TRUE(pump_until([&] { return complete; }));
+    const auto status = writer.snapshot();
+    EXPECT_EQ(status["status_persisted_version"].toInteger(), version);
+    EXPECT_TRUE(status["evidence_integrity"].toBool());
+    QFile result(path);
+    ASSERT_TRUE(result.open(QIODevice::ReadOnly));
+    EXPECT_EQ(QJsonDocument::fromJson(result.readAll()).object()["value"].toInt(), 2);
+}
+#endif
+
+TEST(GuiDiagnosticWriter, AnEarlierLossStillRejectsASuccessfulExport) {
+    GuiDiagnosticWriter writer([](const auto&, QString*) { return true; });
+    writer.record_external_loss("fixture");
+    bool complete = false;
+    ASSERT_TRUE(writer.after_pending([](QString*) { return true; }, [&](bool ok, const QString&) {
+        EXPECT_FALSE(ok);
+        complete = true;
+    }));
+    ASSERT_TRUE(pump_until([&] { return complete; }));
+    EXPECT_EQ(writer.snapshot()["first_failure_stage"].toString(), "runtime_diagnostics");
 }
 
 TEST(GuiDiagnosticWriter, ExportAndExitBarriersObserveOrderedLogsAndCommittedStatus) {

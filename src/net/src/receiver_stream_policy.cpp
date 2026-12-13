@@ -176,8 +176,14 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     // protected recovery. Actual failed low-rate retries keep their backoff.
     if (sample.current_target_fps <= kLowFpsRecoveryCeiling && low_fps_retry_step_ == 0) {
         trial_cooldown_ms_ = std::min(trial_cooldown_ms_, kLowFpsRetryCooldownsMs.front());
+        failed_trial_fps_ = 0;
     }
     trial_cooldown_ms_ -= std::min(trial_cooldown_ms_, sample.window_ms);
+    decision.retry_remaining_ms = trial_cooldown_ms_;
+    if (trial_cooldown_ms_ == 0 || sample.playback_interrupted || !sample.source_active
+        || sample.source_revision != congestion_ceiling_source_revision_) {
+        failed_trial_fps_ = 0;
+    }
     if (trial_.baseline_fps != 0) {
         if (decision.target_fps == trial_.candidate_fps) {
             decision.trial_initial_queue_ms = trial_.initial_queue_ms;
@@ -338,6 +344,13 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 } else {
                     trial_cooldown_ms_ = kLowFpsRetryCooldownsMs.back();
                 }
+                decision.retry_remaining_ms = trial_cooldown_ms_;
+                if (network_pressure_rollback && trial_.budget_trial && !quick_retry_used_
+                    && trial_cooldown_ms_ > kLowFpsRetryCooldownsMs.front()) {
+                    failed_trial_fps_ = trial_.candidate_fps;
+                    last_clear_trial_probe_generation_ = std::max(
+                        last_clear_trial_probe_generation_, sample.clear_probe_generation);
+                }
             } else if (healthy_landing_eligible) {
                 // Path is healthy and tracking sender, just below the full
                 // candidate target. Land at measured throughput without a 1 FPS
@@ -436,7 +449,11 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     window.elapsed_ms += sample.window_ms;
     window.reassembled += sample.reassembled_frames;
     window.decoded += sample.decoded_frames;
-    if (rtt_clear) {
+    if (failed_trial_fps_ != 0 && (!rtt_clear || !fresh_matched || !sample.network_stable
+            || sample.hard_pressure || sample.trial_blocked || !sample.native_send_queue_empty
+            || !sample.displayable_caught_up || !valid_delivery_slice(sample))) {
+        window.delivery = {};
+    } else if (rtt_clear) {
         window.delivery.observe(sample);
     }
     if (sample.decoded_frames != 0 && window.progress_samples < kDecodeProgressSamplesPerWindow) {
@@ -465,7 +482,20 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     if (retry_delivery_fps_ > decision.target_fps) {
         probed_fps = std::min(probed_fps, retry_delivery_fps_);
     }
-    if (budget_mode && may_increase && fresh_matched && probed_fps > decision.target_fps
+    // A new clear-path measurement can exercise one intermediate rate
+    // during a long cooldown. A repeat attempt needs a larger measurement
+    // or a strictly lower candidate. The original fallback stays in force.
+    const bool intermediate = failed_trial_fps_ > decision.target_fps + (low_fps ? 1U : 0U)
+        && !quick_retry_used_
+        && trial_cooldown_ms_ != 0 && fresh_clear_probe && healthy_for_increase
+        && sample.displayable_caught_up && window.delivery.elapsed_ms >= 2000
+        && sample.media_queue_ms <= 1000U / kBitrateFirstMinFps
+        && probed_fps > decision.target_fps + 1;
+    if (intermediate) {
+        const auto half_step = decision.target_fps + (probed_fps - decision.target_fps) / 2;
+        probed_fps = std::min(half_step, failed_trial_fps_ - (low_fps ? 1U : 0U));
+    }
+    if (budget_mode && (may_increase || intermediate) && fresh_matched && probed_fps > decision.target_fps
         && !sample.hard_pressure && window.delivery.elapsed_ms >= 1000
         && window.delivery.tracks_sender() && window.delivery.delivered() != 0
         && (sample.displayable_caught_up || window.decoded + 1 >= window.reassembled)) {
@@ -482,6 +512,13 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             .sliding = {},
         };
         decision.target_fps = probed_fps;
+        if (intermediate) {
+            decision.intermediate_retry = true;
+            decision.retry_remaining_ms = 0;
+            trial_cooldown_ms_ = 0;
+            failed_trial_fps_ = 0;
+            quick_retry_used_ = true;
+        }
         if (fresh_clear_probe) {
             last_clear_trial_probe_generation_ = sample.clear_probe_generation;
         }
@@ -613,6 +650,7 @@ void ReceiverDecodeCapacityController::reset() {
     congestion_ceiling_source_revision_ = 0;
     restore_guard_samples_ = 0;
     trial_cooldown_ms_ = last_trial_feedback_id_ = 0;
+    failed_trial_fps_ = 0;
     last_clear_trial_probe_generation_ = 0;
     low_fps_retry_step_ = 0;
     quick_retry_used_ = false;

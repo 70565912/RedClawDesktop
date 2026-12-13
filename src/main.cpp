@@ -9832,7 +9832,9 @@ int run_runtime_mode(
                     congestion_sample.mean_frame_wire_bytes = static_cast<std::uint32_t>(
                         std::min<std::uint64_t>(bytes / *transmitted_frames, UINT32_MAX));
                 }
-                congestion_sample.cadence_probe_allowed = recovery_path_healthy && !send_pressure
+                // The controller owns the RTT gate. A healthy train can finish
+                // during an isolated RTT observation without granting a trial.
+                congestion_sample.cadence_probe_allowed = media_path_healthy && rtt_sample_fresh && !send_pressure
                     && receiver_stats_match_current_revision && !receiver_stats.playback_paused
                     && !playback_identity_changed && receiver_stats.playback_feedback_version == 1
                     && redclaw::protocol::decode_capacity_feedback_is_valid(receiver_stats, last_stream_receiver_stats_snapshot)
@@ -10010,6 +10012,10 @@ int run_runtime_mode(
                               << " budget_cut=" << congestion_decision.budget_cut
                               << " probe_generation=" << congestion_decision.recovery_probe.generation
                               << " probe_phase=" << static_cast<int>(congestion_decision.recovery_probe.phase)
+                              << " probe_stop=" << static_cast<int>(congestion_decision.recovery_probe.stop)
+                              << " retry_remaining_ms=" << receiver_decode_capacity.retry_remaining_ms
+                              << " intermediate_retry=" << receiver_decode_capacity.intermediate_retry
+                              << " rtt_state=" << static_cast<int>(congestion_decision.rtt_recovery.state)
                               << " probe_packets_sent=" << pacer_telemetry.probe_packets_sent
                               << " probe_end_sequence=" << pacer_telemetry.probe_end_sequence
                               << " probe_feedback_generation=" << transport_estimate.probe_generation

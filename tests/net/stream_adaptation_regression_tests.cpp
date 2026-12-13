@@ -63,6 +63,56 @@ protected:
     MediaCongestionSample sample;
 };
 
+TEST_F(DrainingMediaProbe, MatchedTrainDuringOneRttPulseWaitsForAHealthyClearPath) {
+    for (unsigned scenario = 0; scenario < 6; ++scenario) {
+        SCOPED_TRACE(scenario);
+        controller.reset();
+        sample = {};
+        seed();
+        sample.demand.target_fps = 1;
+        sample.cadence_probe_allowed = false;
+        (void)observe(3000, 1, 2);
+        sample.cadence_probe_allowed = true;
+        const auto opening = observe(4000, 1, 62);
+        ASSERT_TRUE(opening.probe);
+        sample.demand.probe_end_sequence = 16;
+        sample.transport.latest_acknowledged_sequence = 16;
+        sample.transport.probe_generation = opening.recovery_probe.generation;
+        sample.transport.probe_acknowledged_bytes = 9150;
+        sample.transport.probe_delivery_bitrate_kbps = 1118;
+        sample.transport.probe_rate_valid = true;
+        if (scenario == 5) sample.transport.loss_per_mille = 1;
+        const auto pulse = observe(4800, 88, 57);
+        EXPECT_FALSE(pulse.budget_probed);
+        EXPECT_EQ(pulse.pacing_bitrate_kbps, opening.recovery_probe.baseline_rate_kbps);
+        sample.transport.loss_per_mille = 0;
+        if (scenario == 2) ++sample.rate_revision;
+        if (scenario == 3) sample.native_send_queue_blocked = true;
+        const auto next = observe(5600, scenario == 1 ? 91 : 2, 54);
+        EXPECT_FALSE(next.budget_probed);
+        sample.native_send_queue_blocked = false;
+        const auto clear = observe(scenario == 4 ? 10000 : 6400, 1, 51);
+        if (scenario == 0) {
+            EXPECT_TRUE(clear.clear_probe_budget);
+            EXPECT_EQ(clear.recovery_probe.generation, opening.recovery_probe.generation);
+            EXPECT_GT(clear.budget_target_fps, 1U);
+            ++sample.rate_revision;
+            sample.recovery_budget_blocked = true;
+            const auto recovery = observe(7000, 1, 2);
+            ASSERT_TRUE(recovery.probe);
+            ASSERT_GT(recovery.recovery_probe.generation, opening.recovery_probe.generation);
+            ASSERT_EQ(recovery.recovery_probe.cadence_probe_kbps, 0U);
+            EXPECT_FALSE(recovery.budget_probed);
+            sample.recovery_budget_blocked = false;
+            const auto unmeasured = observe(7100, 1, 2);
+            EXPECT_FALSE(unmeasured.budget_probed);
+            EXPECT_FALSE(unmeasured.clear_probe_budget);
+        } else {
+            EXPECT_FALSE(clear.budget_probed);
+        }
+    }
+}
+
 TEST_F(DrainingMediaProbe, ProtectedSingleFramesCanReopenOnlyAMeasuredProbe) {
     seed();
     sample.demand.target_fps = 30;
@@ -130,6 +180,8 @@ TEST_F(DrainingMediaProbe, DelayedPathRetainsHeadroomForVariableFrameCosts) {
     sample.transport.probe_rate_valid = true;
     const auto measured = observe(6500, 1, 52);
     ASSERT_TRUE(measured.clear_probe_budget);
+    EXPECT_NE(measured.low_rate_burst_kbps, 0U);
+    EXPECT_GT(measured.pacing_bitrate_kbps, 128U);
     EXPECT_EQ(measured.budget_target_fps, 7U);
     const auto clear = observe(6800, 1, 3);
     ASSERT_TRUE(clear.clear_probe_budget);
@@ -1223,6 +1275,77 @@ protected:
     ReceiverDecodeCapacityController receiver;
     ReceiverDecodeCapacitySample sample;
 };
+
+TEST_F(DeliveryTrial, NewCapacityCanTestOneIntermediateRateDuringLongBackoff) {
+    receiver.reset();
+    sample.current_target_fps = 5;
+    sample.probed_target_fps = 6;
+    sample.clear_probe_generation = 7;
+    ASSERT_EQ(tick(5, 5).target_fps, 6U);
+    sample.current_target_fps = 6;
+    ++sample.rate_revision;
+    sample.rtt_recovery_state = RttRecoveryState::kPressure;
+    EXPECT_EQ(tick(6, 6).target_fps, 5U);
+    sample.rtt_recovery_state = RttRecoveryState::kClear;
+    sample.current_target_fps = 5;
+    ++sample.rate_revision;
+    sample.probed_target_fps = 9;
+    for (unsigned i = 0; i < 4; ++i) {
+        EXPECT_EQ(tick(5, 5).target_fps, 5U);
+    }
+    sample.clear_probe_generation = 8;
+    sample.native_send_queue_empty = false;
+    EXPECT_EQ(tick(5, 5).target_fps, 5U);
+    sample.native_send_queue_empty = true;
+    EXPECT_EQ(tick(5, 5).target_fps, 5U);
+    const auto retry = tick(5, 5);
+    EXPECT_TRUE(retry.intermediate_retry);
+    ASSERT_TRUE(retry.trial_active);
+    ASSERT_GT(retry.target_fps, 5U);
+    EXPECT_LT(retry.target_fps, 9U);
+    EXPECT_FALSE(retry.trial_confirmed);
+    sample.current_target_fps = retry.target_fps;
+    ++sample.rate_revision;
+    sample.trial_blocked = true;
+    EXPECT_EQ(tick(0, 0).target_fps, 5U);
+    sample.current_target_fps = 5;
+    ++sample.rate_revision;
+    sample.trial_blocked = false;
+    sample.clear_probe_generation = 9;
+    sample.probed_target_fps = 12;
+    for (unsigned i = 0; i < 10; ++i) {
+        EXPECT_EQ(tick(5, 5).target_fps, 5U);
+    }
+}
+
+TEST_F(DeliveryTrial, RepeatedLowRateFallbackNeedsANewProbeAndASmallerStep) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    for (const unsigned fps : {10U, 7U}) {
+        ++sample.clear_probe_generation;
+        sample.probed_target_fps = fps;
+        ASSERT_EQ(tick(1, 1).target_fps, fps);
+        sample.current_target_fps = fps;
+        ++sample.rate_revision;
+        sample.rtt_recovery_state = RttRecoveryState::kPressure;
+        const auto rollback = tick(fps, fps);
+        EXPECT_EQ(rollback.target_fps, 1U);
+        EXPECT_EQ(rollback.retry_remaining_ms, fps == 10 ? 5000U : 10000U);
+        sample.rtt_recovery_state = RttRecoveryState::kClear;
+        sample.current_target_fps = 1;
+        ++sample.rate_revision;
+        for (unsigned i = 0; i < 4; ++i) {
+            EXPECT_EQ(tick(1, 1).target_fps, 1U);
+        }
+    }
+    ++sample.clear_probe_generation;
+    sample.probed_target_fps = 14;
+    const auto retry = tick(1, 1);
+    ASSERT_TRUE(retry.intermediate_retry);
+    EXPECT_GT(retry.target_fps, 1U);
+    EXPECT_LT(retry.target_fps, 7U);
+    EXPECT_FALSE(retry.trial_confirmed);
+}
 
 TEST_F(DeliveryTrial, ControlProtectionDoesNotInheritHighTrialCooldown) {
     sample.trial_blocked = true;

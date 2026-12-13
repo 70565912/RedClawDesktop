@@ -932,7 +932,7 @@ TEST(AdaptivePacing, ProtectedFrameSharesThePathWithoutSpendingAProbe) {
     EXPECT_EQ(sent[1].frame_id, 2U);
     for (std::size_t i = 2; i < sent.size(); ++i) {
         EXPECT_EQ(sent[i].probe_generation, 0U);
-        const auto minimum_us = sent[i - 1].wire_bytes * 8000ULL / protection.protected_burst_kbps;
+        const auto minimum_us = sent[i - 1].wire_bytes * 8000ULL / protection.low_rate_burst_kbps;
         EXPECT_GE(sent[i].send_begin_us - sent[i - 1].send_begin_us, minimum_us);
     }
     MediaTransportEstimator estimator;

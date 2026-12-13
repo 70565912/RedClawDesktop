@@ -212,6 +212,8 @@ struct ReceiverDecodeCapacityDecision {
     std::uint64_t trial_baseline_millifps = 0;
     bool trial_active = false;
     std::uint32_t trial_initial_queue_ms = 0;
+    std::uint64_t retry_remaining_ms = 0;
+    bool intermediate_retry = false;
     std::uint32_t congestion_ceiling_fps = 0;
 };
 
@@ -275,6 +277,7 @@ private:
     std::uint64_t congestion_ceiling_source_revision_ = 0;
     std::uint32_t restore_guard_samples_ = 0;
     std::uint64_t trial_cooldown_ms_ = 0;
+    std::uint32_t failed_trial_fps_ = 0;
     std::uint64_t last_trial_feedback_id_ = 0;
     std::uint64_t last_clear_trial_probe_generation_ = 0;
     std::size_t low_fps_retry_step_ = 0;
@@ -543,7 +546,27 @@ struct MediaCongestionSample {
     bool cadence_probe_allowed = false;
 };
 
-enum class MediaRecoveryProbePhase { kNone, kProbing, kConfirmed, kCancelled };
+enum class MediaRecoveryProbePhase {
+    kNone,
+    kProbing,
+    kConfirmed,
+    kCancelled,
+    kAwaitingClear,
+};
+
+// Stable numeric diagnostics for the most recent probe generation.
+enum class MediaProbeStop {
+    kNone,
+    kSourceChanged,
+    kControlProtection,
+    kBelowFloor,
+    kTimeout,
+    kPressure,
+    kChannelClosed,
+    kInvalidTrain,
+    kRtt,
+    kIneligible,
+};
 struct MediaRecoveryProbe {
     std::uint64_t generation = 0;
     MediaRecoveryProbePhase phase = MediaRecoveryProbePhase::kNone;
@@ -553,6 +576,7 @@ struct MediaRecoveryProbe {
     // Nonzero for a bounded train on an ordinary desktop frame. This is the
     // requested test rate. Only matched packet arrivals establish a budget.
     std::uint32_t cadence_probe_kbps = 0;
+    MediaProbeStop stop = MediaProbeStop::kNone;
 };
 
 struct RttRecoveryObservation {
@@ -567,8 +591,8 @@ struct MediaCongestionDecision {
     std::uint64_t decision_revision = 0;
     MediaNetworkPressure pressure = MediaNetworkPressure::kStable;
     std::uint32_t pacing_bitrate_kbps = 0;
-    // Limit a protected frame's packet burst without adding any byte credit.
-    std::uint32_t protected_burst_kbps = 0;
+    // Limit a low-rate frame's burst without adding any byte credit.
+    std::uint32_t low_rate_burst_kbps = 0;
     bool probe = false;
     bool backoff = false;
     bool isolated_loss = false;
@@ -604,6 +628,7 @@ struct MediaCongestionDecision {
 // already carries any per-codec scaling. Headroom lets motion bursts and
 // keyframes exceed the average encoder rate without waiting on the token bucket.
 inline constexpr std::uint32_t kMediaPacingFloorHeadroomPercent = 125;
+inline constexpr std::uint32_t kClearLowFpsProbeCeiling = 14;
 [[nodiscard]] std::uint32_t resolve_media_pacing_floor_kbps(
     std::uint32_t encoder_target_kbps, std::uint32_t encoder_max_kbps);
 
@@ -675,6 +700,9 @@ private:
     std::uint32_t media_budget_kbps_ = 0;
     std::uint32_t frame_wire_bytes_ = 0;
     std::uint64_t budget_probe_ack_ms_ = 0;
+    // Only kAwaitingClear holds a rate. The original ACK starts the budget TTL.
+    std::uint32_t held_probe_kbps_ = 0;
+    std::uint64_t held_feedback_id_ = 0;
     std::uint64_t last_presentation_ms_ = 0;
     std::uint64_t cadence_probe_revision_ = 0;
     std::uint32_t cadence_probe_ceiling_fps_ = 0;

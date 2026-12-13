@@ -321,7 +321,7 @@ struct DesktopMediaSendPacer::Impl {
         std::string error;
         std::size_t packet_bytes = 16 * 1024;
         std::uint64_t planned_cadence_generation = 0;
-        std::uint32_t protected_burst_kbps = 0;
+        std::uint32_t low_rate_burst_kbps = 0;
         {
             std::lock_guard lock(mutex);
             if (recovery_probe.phase == MediaRecoveryProbePhase::kProbing
@@ -334,13 +334,15 @@ struct DesktopMediaSendPacer::Impl {
                 if (frame.payload.size() <= recovery_probe.wire_budget_bytes) {
                     packet_bytes = std::min(packet_bytes, (frame.payload.size() + 3) / 4 + kFragmentHeaderBytes);
                 }
-            } else if (policy.protected_burst_kbps != 0 && frame.target_fps == 1
+            } else if (policy.low_rate_burst_kbps != 0 && frame.target_fps <= kClearLowFpsProbeCeiling
                 && !frame.recovery_frame && !frame.optional_quality_refresh && !frame.quality_still_refresh
                 && frame.payload.size() >= 4 * 1024 && frame.payload.size() <= packet_bytes - 4 * kFragmentHeaderBytes) {
                 // A whole low-cadence frame can otherwise block the next ping.
                 // Bound the extra headers to three and keep one flight sufficient.
                 packet_bytes = (frame.payload.size() + 3) / 4 + kFragmentHeaderBytes;
-                protected_burst_kbps = policy.protected_burst_kbps;
+                const auto offered_bytes = (frame.payload.size() + 4 * kFragmentHeaderBytes) * frame.target_fps;
+                low_rate_burst_kbps = std::max(policy.low_rate_burst_kbps, static_cast<std::uint32_t>(
+                    offered_bytes * kMediaPacingFloorHeadroomPercent / (125 * 100)));
             }
         }
         if (!build_encoded_video_fragment_plan(view, packet_bytes, &plan, &error)) {
@@ -565,7 +567,7 @@ struct DesktopMediaSendPacer::Impl {
                         || recovery_probe.generation == planned_cadence_generation)
                     && telemetry.probe_wire_bytes + wire_bytes <= probe_limit;
                 probe_generation = probe_packet ? recovery_probe.generation : 0;
-                spacing_kbps = probe_packet ? recovery_probe.cadence_probe_kbps : protected_burst_kbps;
+                spacing_kbps = probe_packet ? recovery_probe.cadence_probe_kbps : low_rate_burst_kbps;
                 const auto effective_rate_kbps = probe_packet
                     ? (recovery_probe.cadence_probe_kbps != 0
                         ? recovery_probe.cadence_probe_kbps : telemetry.pacing_bitrate_kbps)

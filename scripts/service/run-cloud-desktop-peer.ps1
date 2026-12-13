@@ -433,6 +433,10 @@ try {
                         if ($response.status.diagnostic_writer) {
                             $receipt.trace_writer_failures = [long]$response.status.diagnostic_writer.failures
                             $receipt.trace_writer_dropped = [long]$response.status.diagnostic_writer.log_dropped
+                            $failedStage = $response.status.diagnostic_writer.first_failure_stage
+                            if ($failedStage -cin @('status','log','barrier_work','runtime_diagnostics')) {
+                                $receipt.trace_writer_first_failure = $failedStage
+                            }
                         }
                         throw 'Trace request failed.'
                     }
@@ -526,6 +530,7 @@ try {
                     'feedback_id','sent_revision','feedback_revision','send_us','recv_us','ack_host_us','log_host_us',
                     'anchor_send_us','anchor_recv_us','queue_ms','raw_queue_ms','feedback_bound_ms','handoff_to_feedback_us',
                     'probe_phase','probe_packets_sent','probe_end_sequence','probe_feedback_generation',
+                    'probe_stop','retry_remaining_ms','intermediate_retry','rtt_state',
                     'probe_ack_bytes','probe_delivery_kbps','probe_rate_valid','latest_ack_sequence',
                     'budget_probed','probe_generation','cadence_probe_kbps','buffered');
                     rollback = $_ -match '\btrial_rollback=(?!none\b)\w+'
