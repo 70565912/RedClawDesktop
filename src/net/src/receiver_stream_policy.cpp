@@ -201,11 +201,12 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             const bool small_delay = trial_.candidate_fps <= kClearLowFpsProbeCeiling
                 && sample.media_queue_ms <= service_ms / 2;
             const bool transition_watch = trial_.budget_trial
-                && (trial_.baseline_fps <= kLowFpsRecoveryCeiling || small_delay)
-                && trial_.elapsed_ms == sample.window_ms && !sample.revision_consistent
+                && trial_.elapsed_ms == sample.window_ms && sample.window_ms != 0
+                && (!sample.revision_consistent || !sample.transmitted_frames)
                 && sample.network_stable && rtt_clear && sample.native_send_queue_empty
-                && sample.media_queue_ms <= std::min(1000U / kBitrateFirstMinFps,
-                    1000U / trial_.candidate_fps + frame_ms);
+                && (sample.media_queue_ms <= service_ms
+                    || (trial_.baseline_fps <= kLowFpsRecoveryCeiling
+                        && sample.media_queue_ms <= std::min(1000U / kBitrateFirstMinFps, service_ms + frame_ms)));
             const bool elevated = sample.media_queue_ms > std::uint64_t{trial_.initial_queue_ms} + frame_ms;
             // On a measured slow path a complete frame can occupy the link
             // for longer than a capture tick. Only tolerate that delay while
@@ -232,7 +233,9 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             const bool watching_growth = elevated && (trial_.elevated_queue_ms == 0 || elevated_rise);
             // The last value identifies a plateau. The minimum prevents a
             // series of small increases from walking the allowance upwards.
-            if (fresh_matched) {
+            // A cross-revision interval has no send delta. Its queue is
+            // bounded above, but cannot establish the new rate's slope.
+            if (fresh_matched && !transition_watch) {
                 trial_.elevated_queue_ms = elevated ? sample.media_queue_ms : 0;
                 trial_.elevated_queue_min_ms = trial_.elevated_queue_min_ms == 0
                     ? trial_.elevated_queue_ms : std::min(trial_.elevated_queue_min_ms, trial_.elevated_queue_ms);
@@ -280,6 +283,19 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             const bool current_sample_delivered = sample.transmitted_frames.value_or(0) != 0
                 && sample.decoded_frames != 0 && sample.presented_frames != 0
                 && sample.window_ms != 0 && sample.window_ms <= 10000;
+            // At low cadence a Ping can wait behind one serialized frame.
+            // Allow one conflicting observation, plus the clearing ACK
+            // during hysteresis. Pressure breaks delivery continuity above.
+            const bool rtt_within_frame = rtt_pressure && trial_.budget_trial
+                && trial_.candidate_fps <= kClearLowFpsProbeCeiling && within_deadline
+                && sample.healthy_media_rtt_queue_ms && fresh_matched && sample.native_send_queue_empty
+                && *sample.healthy_media_rtt_queue_ms <= 1000U / trial_.candidate_fps
+                && *sample.healthy_media_rtt_queue_ms < kRttRecoverySevereMs
+                && (!trial_.deferred_rtt_pressure || *sample.healthy_media_rtt_queue_ms < kRttRecoveryClearBelowMs)
+                && sample.media_queue_ms <= service_ms / 2 && sample.displayable_caught_up
+                && playback_eligible && sample.revision_consistent && valid_delivery_slice(sample)
+                && completed == *sample.transmitted_frames && current_sample_delivered
+                && completed * 10000 >= std::uint64_t{trial_.candidate_fps} * sample.window_ms * 9;
             const bool healthy_landing_eligible = trial_.budget_trial && !confirmed
                 && confirmation_eligible && current_sample_delivered && !playback_interrupted
                 && !sample.hard_pressure && !sample.trial_blocked
@@ -296,7 +312,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 decision.trial_rollback = FrameRateTrialRollback::kTransportPressure;
             } else if (growing_queue) {
                 decision.trial_rollback = FrameRateTrialRollback::kQueueGrowth;
-            } else if (rtt_pressure) {
+            } else if (rtt_pressure && !rtt_within_frame) {
                 decision.trial_rollback = FrameRateTrialRollback::kRttPressure;
             } else if (!confirmed && !healthy_landing_eligible
                        && trial_.elapsed_ms >= kFrameRateTrialDeadlineMs) {
@@ -379,13 +395,16 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 restore_guard_samples_ = kRestoreGuardSamples;
                 congestion_ceiling_source_revision_ = trial_.source_revision;
             } else if (!confirmed) {
+                trial_.deferred_rtt_pressure |= rtt_within_frame;
                 DeliveryWindow current_delivery;
                 current_delivery.observe(sample);
                 // Finish a working intermediate trial before a modest step.
                 // Otherwise congestion on that step can discard nearly five
                 // seconds of delivery and take us all the way back to 1 FPS.
                 const bool reaches_recovery_milestone =
-                    (trial_.candidate_fps < kBitrateFirstMinFps && measured_candidate >= kFirstRecoveryMilestoneFps)
+                    (trial_.candidate_fps < kBitrateFirstMinFps && measured_candidate >= kFirstRecoveryMilestoneFps
+                        && (low_fps_retry_step_ == 0 || std::uint64_t{measured_candidate} * 3 / 4
+                            >= kFirstRecoveryMilestoneFps))
                     || (trial_.candidate_fps < 24 && measured_candidate >= 24);
                 if (trial_.budget_trial && fresh_clear_probe && reaches_recovery_milestone
                     && sample.media_queue_ms <= frame_ms
@@ -394,6 +413,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                     // The lower trial remains provisional. Only delivery at
                     // the replacement cadence can confirm it.
                     trial_.candidate_fps = measured_candidate;
+                    trial_.deferred_rtt_pressure = false;
                     last_trial_budget_fps_ = sample.probed_target_fps;
                     trial_.initial_queue_ms = sample.media_queue_ms;
                     trial_.elevated_queue_ms = 0;
@@ -528,10 +548,14 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
         && !quick_retry_budget_fps_ && last_trial_budget_fps_ >= failed_trial_fps_
         && last_trial_budget_fps_ <= kLowFpsRecoveryCeiling
         && reserved_fps >= kFirstRecoveryMilestoneFps && sample.media_queue_ms <= 1000U / reserved_fps;
+    // A stronger train can justify a lower retry too. Requiring half the
+    // new estimate to exceed the failed rate excluded safe smaller steps.
+    const auto half_budget = probed_fps / 2;
     const bool stronger_probe = quick_retry_budget_fps_.value_or(0) != 0
         && probed_fps > *quick_retry_budget_fps_
         && (low_fps ? probed_fps >= kFirstRecoveryMilestoneFps && probed_fps > failed_trial_fps_
-                    : probed_fps / 2 > failed_trial_fps_)
+                    : half_budget > decision.target_fps
+                        && (half_budget > failed_trial_fps_ || failed_trial_fps_ > decision.target_fps + 1))
         && window.delivery.elapsed_ms >= kMinimumDecodeWindowMs
         && sample.media_queue_ms <= kSubframeQueueJitterMs;
     const bool intermediate = (new_range || failed_trial_fps_ > decision.target_fps + (low_fps ? 1U : 0U))
@@ -545,7 +569,8 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
         if (new_range) {
             probed_fps = reserved_fps;
         } else if (stronger_probe) {
-            probed_fps = low_fps ? std::min(probed_fps / 2, failed_trial_fps_ - 1) : probed_fps / 2;
+            probed_fps = low_fps || half_budget == failed_trial_fps_
+                ? std::min(half_budget, failed_trial_fps_ - 1) : half_budget;
         } else {
             probed_fps = std::min(half_step, failed_trial_fps_ - (low_fps ? 1U : 0U));
         }

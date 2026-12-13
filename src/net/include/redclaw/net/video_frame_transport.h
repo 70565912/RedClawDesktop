@@ -128,8 +128,11 @@ struct ReceiverAssemblyQuality {
     std::uint32_t fps_scale_percent = 100;
 };
 
-// Host-local RTT eligibility for starting or confirming a frame-rate trial.
-// Watching and unverified feedback defer confirmation. Pressure ends the trial.
+inline constexpr std::uint32_t kRttRecoveryClearBelowMs = 40;
+inline constexpr std::uint32_t kRttRecoverySevereMs = 200;
+
+// Only clear RTT can confirm an increase. A low-rate budget trial may
+// defer rollback for one conflicting Ping if delivery is independently healthy.
 enum class RttRecoveryState {
     kUnverified,
     kWatching,
@@ -174,6 +177,9 @@ struct ReceiverDecodeCapacitySample {
     // Generation of a completed cadence probe usable on a clear path.
     // Zero leaves any historical congestion ceiling in force.
     std::uint64_t clear_probe_generation = 0;
+    // Only a new, non-severe Ping ACK on an independently healthy media
+    // path can distinguish a brief RTT excursion from a stalled sender.
+    std::optional<std::uint32_t> healthy_media_rtt_queue_ms;
 };
 
 enum class FrameRateTrialRollback {
@@ -258,6 +264,7 @@ private:
         std::uint32_t baseline_fps = 0;
         std::uint32_t candidate_fps = 0;
         bool budget_trial = false;
+        bool deferred_rtt_pressure = false;
         std::uint32_t initial_queue_ms = 0;
         std::uint32_t elevated_queue_ms = 0;
         std::uint32_t elevated_queue_min_ms = 0;

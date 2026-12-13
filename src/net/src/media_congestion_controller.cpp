@@ -67,9 +67,7 @@ constexpr std::uint64_t kRttRecoveryFreshMs = 3000;
 constexpr std::uint64_t kRttRecoveryWindowMs = 6000;
 constexpr std::uint64_t kRttRecoveryMinimumSpanMs = 1000;
 constexpr std::uint64_t kRttRecoveryMinimumPairMs = 250;
-constexpr std::uint32_t kRttRecoveryClearBelowMs = 40;
 constexpr std::uint32_t kRttRecoveryPressureMs = 60;
-constexpr std::uint32_t kRttRecoverySevereMs = 200;
 constexpr double kRttRecoveryRisingMsPerSecond = 15.0;
 }
 

@@ -130,9 +130,9 @@ constexpr std::uint64_t kDesktopStreamAdaptiveReconfigureCooldownMs = 2000;
 constexpr std::uint64_t kDesktopStreamEncoderStartRetryCooldownMs = 5000;
 // Rate limit for rebuilding a running H.264 encoder as HEVC.
 constexpr std::uint64_t kDesktopStreamCodecUpgradeMinEncoderAgeMs = 2000;
-constexpr std::uint32_t kDesktopStreamAdaptiveReliefQueueDelayMs = 40;
+constexpr auto kDesktopStreamAdaptiveReliefQueueDelayMs = redclaw::net::kRttRecoveryClearBelowMs;
 constexpr std::uint32_t kDesktopStreamAdaptiveHighQueueDelayMs = 120;
-constexpr std::uint32_t kDesktopStreamAdaptiveSevereQueueDelayMs = 200;
+constexpr auto kDesktopStreamAdaptiveSevereQueueDelayMs = redclaw::net::kRttRecoverySevereMs;
 constexpr std::uint32_t kDesktopStreamAdaptivePressureWindowThreshold = 3;
 constexpr std::uint32_t kDesktopStreamAdaptiveReliefWindowThreshold = 2;
 constexpr std::uint32_t kDesktopStreamAdaptiveBackpressureReconfigureThreshold = 6;
@@ -9853,6 +9853,11 @@ int run_runtime_mode(
                         .probed_target_fps = congestion_decision.budget_probed ? congestion_decision.budget_target_fps : 0,
                         .clear_probe_generation = congestion_decision.clear_probe_budget
                             ? congestion_decision.recovery_probe.generation : 0,
+                        .healthy_media_rtt_queue_ms = congestion_sample.cadence_probe_allowed
+                                && fresh_rtt_sample && rtt_signal.valid && !rtt_signal.severe_pressure
+                                && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable
+                                && transport_estimate.loss_per_mille == 0 && receiver_reassembly_timeout_delta == 0
+                            ? std::optional{rtt_signal.queue_delay_ms} : std::nullopt,
                     });
                 stream_media_pacer.update_policy(
                     congestion_decision,
