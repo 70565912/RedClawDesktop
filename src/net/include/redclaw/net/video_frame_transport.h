@@ -294,6 +294,7 @@ private:
         std::uint64_t decoded = 0;
         std::uint32_t progress_samples = 0;
         DeliveryWindow delivery;
+        SlidingDeliveryWindow recent_playback;
     } decode_window_;
     std::uint64_t healthy_ms_ = 0;
     std::uint64_t rate_revision_ = 0;

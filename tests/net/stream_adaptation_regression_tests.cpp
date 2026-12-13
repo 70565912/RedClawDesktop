@@ -1438,6 +1438,52 @@ TEST_F(DeliveryTrial, NewCapacityCanTestOneIntermediateRateDuringLongBackoff) {
     EXPECT_FALSE(reopened.trial_confirmed);
 }
 
+TEST_F(DeliveryTrial, FreshLowRateDeliveryCanReplaceTheInitialLossGap) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    for (unsigned i = 0; i < 3; ++i) {
+        ASSERT_EQ(tick(1, 0).target_fps, 1U);
+    }
+    sample.probed_target_fps = 14;
+    sample.clear_probe_generation = 1;
+    for (unsigned i = 0; i < 4; ++i) {
+        ASSERT_EQ(tick(1, 1).target_fps, 1U);
+    }
+    sample.trial_blocked = true;
+    EXPECT_EQ(tick(1, 1).target_fps, 1U);
+    sample.trial_blocked = false;
+    ++sample.clear_probe_generation;
+    for (unsigned i = 0; i < 4; ++i) {
+        ASSERT_EQ(tick(1, 1).target_fps, 1U);
+    }
+    const auto retry = tick(1, 1);
+    EXPECT_EQ(retry.target_fps, 14U);
+    EXPECT_TRUE(retry.trial_active);
+    EXPECT_FALSE(retry.trial_confirmed);
+}
+
+TEST_F(DeliveryTrial, MidRateRevisionSkipsOnlyOneBoundedTransitionAndNeedsFiveRealSeconds) {
+    receiver.reset();
+    sample.current_target_fps = 7;
+    sample.media_queue_ms = 7;
+    sample.probed_target_fps = 9;
+    sample.clear_probe_generation = 1;
+    ASSERT_EQ(tick(7, 7).target_fps, 9U);
+    sample.current_target_fps = 9;
+    ++sample.rate_revision;
+    sample.revision_consistent = false;
+    sample.media_queue_ms = 51;
+    ASSERT_TRUE(tick(0, 8).trial_active);
+    sample.revision_consistent = true;
+    sample.media_queue_ms = 44;
+    for (unsigned i = 0; i < 4; ++i) {
+        ASSERT_TRUE(tick(9, 9).trial_active);
+    }
+    const auto confirmed = tick(9, 9);
+    EXPECT_TRUE(confirmed.trial_confirmed);
+    EXPECT_EQ(confirmed.trial_delivered_frames, 45U);
+}
+
 TEST_F(DeliveryTrial, EmptyPathCannotAbsorbANewFullFrameOfQueue) {
     receiver.reset();
     sample.current_target_fps = 1;

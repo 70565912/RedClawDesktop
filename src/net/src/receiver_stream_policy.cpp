@@ -195,7 +195,11 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             // new rate. Allow one bounded serialization transient on a clear
             // low-rate jump. The original queue baseline and deadline stand.
             const auto frame_ms = 1000U / std::max(1U, sample.maximum_target_fps);
-            const bool transition_watch = trial_.budget_trial && trial_.baseline_fps <= kLowFpsRecoveryCeiling
+            const auto service_ms = std::min(1000U / trial_.candidate_fps, 1000U / kBitrateFirstMinFps);
+            const bool small_delay = trial_.candidate_fps <= kClearLowFpsProbeCeiling
+                && sample.media_queue_ms <= service_ms / 2;
+            const bool transition_watch = trial_.budget_trial
+                && (trial_.baseline_fps <= kLowFpsRecoveryCeiling || small_delay)
                 && trial_.elapsed_ms == sample.window_ms && !sample.revision_consistent
                 && sample.network_stable && rtt_clear && sample.native_send_queue_empty
                 && sample.media_queue_ms <= std::min(1000U / kBitrateFirstMinFps,
@@ -204,7 +208,6 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             // On a measured slow path a complete frame can occupy the link
             // for longer than a capture tick. Only tolerate that delay while
             // this rate is actually reaching the display and the queue levels off.
-            const auto service_ms = std::min(1000U / trial_.candidate_fps, 1000U / kBitrateFirstMinFps);
             const bool subframe = sample.media_queue_ms <= service_ms;
             const auto completed = std::min({sample.transmitted_frames.value_or(0),
                 sample.decoded_frames, sample.presented_frames});
@@ -216,7 +219,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 && sample.media_queue_ms <= std::uint64_t{trial_.elevated_queue_min_ms} + kSubframeQueueJitterMs;
             const bool delayed_at_open = trial_.initial_queue_ms >= frame_ms
                 || (subframe && trial_.initial_queue_ms > kSubframeQueueJitterMs);
-            const bool paced_delivery = trial_.budget_trial && delayed_at_open
+            const bool paced_delivery = trial_.budget_trial && (delayed_at_open || small_delay)
                 && sample.network_stable && (rtt_clear || rtt_watching) && sample.native_send_queue_empty
                 && sample.revision_consistent && playback_eligible && valid_delivery_slice(sample)
                 && completed != 0 && (completed + (subframe ? 1 : 0)) * 10000
@@ -448,24 +451,42 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
     if (!playback_eligible || !sample.revision_consistent || !sample.source_active || sample.window_ms == 0
         || sample.window_ms > 10000 || sample.reassembled_frames > kMaximumWindowFrameDelta
         || sample.decoded_frames > kMaximumWindowFrameDelta) {
+        decode_window_.recent_playback.count = 0;
         return decision;
     }
     auto& window = decode_window_;
     window.elapsed_ms += sample.window_ms;
     window.reassembled += sample.reassembled_frames;
     window.decoded += sample.decoded_frames;
-    if (failed_trial_fps_ != 0 && (!rtt_clear || !fresh_matched || !sample.network_stable
-            || sample.hard_pressure || sample.trial_blocked || !sample.native_send_queue_empty
-            || !sample.displayable_caught_up || !valid_delivery_slice(sample))) {
+    const bool low_fps = decision.target_fps <= kLowFpsRecoveryCeiling;
+    const bool clean_playback = rtt_clear && fresh_matched && sample.network_stable
+        && !sample.hard_pressure && !sample.trial_blocked && sample.native_send_queue_empty
+        && sample.displayable_caught_up && valid_delivery_slice(sample);
+    if (failed_trial_fps_ != 0 && !clean_playback) {
         window.delivery = {};
     } else if (rtt_clear) {
         window.delivery.observe(sample);
+    }
+    // Several missing presentations during loss can poison the entire
+    // 30-second decode window at 1 FPS. Only a complete healthy tail and a
+    // fresh probe can replace that baseline for a reversible trial.
+    auto opening_delivery = window.delivery;
+    if (low_fps && clean_playback && sample.presentation_feedback_available) {
+        window.recent_playback.observe(sample);
+        if (fresh_clear_probe && !opening_delivery.tracks_sender()) {
+            const auto recent = window.recent_playback.tail_window(kMinimumDecodeWindowMs);
+            if (recent.elapsed_ms >= kMinimumDecodeWindowMs && recent.tracks_sender()
+                && recent.delivered() * 10000 >= std::uint64_t{decision.target_fps} * recent.elapsed_ms * 9) {
+                opening_delivery = recent;
+            }
+        }
+    } else {
+        window.recent_playback.count = 0;
     }
     if (sample.decoded_frames != 0 && window.progress_samples < kDecodeProgressSamplesPerWindow) {
         ++window.progress_samples;
     }
     if (sample.displayable_caught_up) pressure_windows_ = 0;
-    const bool low_fps = decision.target_fps <= kLowFpsRecoveryCeiling;
     const bool trial_eligible = fresh_trial && !sample.trial_blocked && sample.presented_frames != 0;
     const bool stable_increase = sample.network_stable && (!sample.presentation_feedback_available
         || (fresh_matched && !sample.trial_blocked && sample.presented_frames != 0));
@@ -509,8 +530,8 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             : std::min(half_step, failed_trial_fps_ - (low_fps ? 1U : 0U));
     }
     if (budget_mode && (may_increase || intermediate) && fresh_matched && probed_fps > decision.target_fps
-        && !sample.hard_pressure && window.delivery.elapsed_ms >= 1000
-        && window.delivery.tracks_sender() && window.delivery.delivered() != 0
+        && !sample.hard_pressure && opening_delivery.elapsed_ms >= 1000
+        && opening_delivery.tracks_sender() && opening_delivery.delivered() != 0
         && (sample.displayable_caught_up || window.decoded + 1 >= window.reassembled)) {
         trial_ = {
             .baseline_fps = decision.target_fps,
@@ -518,7 +539,7 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             .budget_trial = true,
             .initial_queue_ms = sample.media_queue_ms,
             .source_revision = sample.source_revision,
-            .baseline_millifps = window.delivery.delivered() * 1000000 / window.delivery.elapsed_ms,
+            .baseline_millifps = opening_delivery.delivered() * 1000000 / opening_delivery.elapsed_ms,
             .elapsed_ms = 0,
             .observed_rate_revision = 0,
             .delivery = {},
