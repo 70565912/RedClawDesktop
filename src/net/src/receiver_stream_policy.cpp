@@ -156,6 +156,7 @@ void ReceiverDecodeCapacityController::FrameRateTrial::change_candidate(
     std::uint32_t queue_ms,
     bool reduction) noexcept {
     candidate_fps = fps;
+    clipped_clear_probe = false;
     reduced_for_rtt = reduction;
     deferred_rtt_pressure = reduction;
     last_delivered_rtt_ms = 0;
@@ -499,13 +500,16 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 // Finish a working intermediate trial before a modest step.
                 // Otherwise congestion on that step can discard nearly five
                 // seconds of delivery and take us all the way back to 1 FPS.
-                // Repeated failures need a confirmed fallback before another
-                // short train can displace a working low-rate trial.
+                // A stale 2 FPS ceiling can survive the entire deep cap.
+                // Only corroborate a clipped opening on a different clear
+                // train, with at least as much wire capacity at the new rate.
+                const bool corroborated = trial_.clipped_clear_probe
+                    && sample.probed_budget_kbps >= last_trial_budget_kbps_;
                 // A drained path can already be delivering the first
                 // interactive step. A new train with a quarter in reserve
                 // can test the next milestone without waiting for expiry.
                 const bool needs_drain = intermediate_rate || trial_.candidate_fps >= kBitrateFirstMinFps;
-                const bool interactive_recovery = needs_drain
+                const bool interactive_recovery = (needs_drain || corroborated)
                     && trial_.candidate_fps < kFirstRecoveryMilestoneFps
                     && std::uint64_t{measured_candidate} * 3 / 4 >= kFirstRecoveryMilestoneFps
                     && sample.media_queue_ms <= kSubframeQueueJitterMs
@@ -730,6 +734,9 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
             .baseline_fps = decision.target_fps,
             .candidate_fps = probed_fps,
             .budget_trial = true,
+            .clipped_clear_probe = low_fps_retry_step_ >= 2 && may_increase && fresh_clear_probe
+                && probed_fps <= kLowFpsRecoveryCeiling && probed_fps == congestion_ceiling_fps_
+                && sample.probed_target_fps >= kFirstRecoveryMilestoneFps && sample.probed_budget_kbps != 0,
             .initial_queue_ms = sample.media_queue_ms,
             .source_revision = sample.source_revision,
             .baseline_millifps = opening_delivery.delivered() * 1000000 / opening_delivery.elapsed_ms,

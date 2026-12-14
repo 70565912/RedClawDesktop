@@ -268,6 +268,9 @@ private:
         std::uint32_t baseline_fps = 0;
         std::uint32_t candidate_fps = 0;
         bool budget_trial = false;
+        // A clear opening train was clipped by the previous low-rate
+        // ceiling after the full cooldown. A second train must corroborate it.
+        bool clipped_clear_probe = false;
         bool deferred_rtt_pressure = false;
         bool reduced_for_rtt = false;
         std::uint32_t last_delivered_rtt_ms = 0;

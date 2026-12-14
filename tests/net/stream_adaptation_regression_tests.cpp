@@ -1780,6 +1780,78 @@ TEST_F(DeliveryTrial, ConfirmedIntermediateRateCanRetryOneSmallerStepWithSustain
     }
 }
 
+TEST_F(DeliveryTrial, RepeatedLowCeilingRequiresTwoIndependentMeasurementsToAccelerate) {
+    for (const bool interrupt : {false, true}) {
+        receiver.reset();
+        sample = {};
+        sample.source_active = true;
+        sample.revision_consistent = true;
+        sample.presentation_feedback_available = true;
+        sample.network_stable = true;
+        sample.displayable_caught_up = true;
+        sample.maximum_target_fps = 30;
+        sample.window_ms = 1000;
+        sample.source_revision = 1;
+        sample.rate_revision = 1;
+        sample.wire_bytes_per_frame = 8295;
+        for (const unsigned fps : {4U, 3U}) {
+            sample.current_target_fps = 1;
+            sample.probed_target_fps = fps;
+            sample.probed_budget_kbps = 504;
+            ++sample.clear_probe_generation;
+            ASSERT_EQ(tick(1, 1).target_fps, fps);
+            sample.current_target_fps = fps;
+            ++sample.rate_revision;
+            sample.trial_blocked = true;
+            const auto failed = tick(fps, fps);
+            ASSERT_EQ(failed.target_fps, 1U);
+            ASSERT_EQ(failed.congestion_ceiling_fps, fps - 1);
+            sample.trial_blocked = false;
+            sample.current_target_fps = 1;
+            ++sample.rate_revision;
+            sample.probed_target_fps = 0;
+            sample.probed_budget_kbps = 0;
+            for (unsigned remaining = failed.retry_remaining_ms; remaining > 1000; remaining -= 1000) {
+                ASSERT_EQ(tick(1, 1).target_fps, 1U);
+            }
+        }
+        sample.media_queue_ms = 48;
+        sample.probed_target_fps = 12;
+        sample.probed_budget_kbps = 1120;
+        ++sample.clear_probe_generation;
+        ASSERT_EQ(tick(1, 1).target_fps, 2U);
+        sample.current_target_fps = 2;
+        ++sample.rate_revision;
+        sample.probed_target_fps = 16;
+        sample.media_queue_ms = 6;
+        sample.probed_budget_kbps = 1130;
+        ASSERT_EQ(tick(2, 2).target_fps, 2U);
+        ASSERT_EQ(tick(2, 2).target_fps, 2U);
+        ++sample.clear_probe_generation;
+        sample.probed_budget_kbps = 1100;
+        ASSERT_EQ(tick(2, 2).target_fps, 2U);
+        ++sample.clear_probe_generation;
+        sample.probed_budget_kbps = 1130;
+        const auto accelerated = tick(2, 2);
+        ASSERT_EQ(accelerated.target_fps, 16U);
+        ASSERT_TRUE(accelerated.trial_active);
+        EXPECT_FALSE(accelerated.trial_confirmed);
+        sample.current_target_fps = 16;
+        ++sample.rate_revision;
+        if (interrupt) {
+            sample.hard_pressure = true;
+            EXPECT_EQ(tick(16, 14).target_fps, 1U);
+        } else {
+            for (unsigned i = 0; i < 4; ++i) {
+                ASSERT_TRUE(tick(16, 16).trial_active);
+            }
+            const auto confirmed = tick(16, 16);
+            EXPECT_TRUE(confirmed.trial_confirmed);
+            EXPECT_EQ(confirmed.trial_delivered_frames, 80U);
+        }
+    }
+}
+
 TEST_F(DeliveryTrial, MissingSendBoundaryCannotEstablishAQueueSlopeOrConfirmDelivery) {
     for (const auto initial : {4U, 1U}) {
         receiver.reset();
