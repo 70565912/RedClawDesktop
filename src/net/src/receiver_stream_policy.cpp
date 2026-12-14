@@ -191,12 +191,14 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
         && rtt_clear && fresh_matched && sample.network_stable && sample.native_send_queue_empty
         && !sample.hard_pressure && !sample.trial_blocked;
     auto measured_candidate = std::min(sample.maximum_target_fps, sample.probed_target_fps);
-    // Keep the intermediate ceiling through replacements of an unconfirmed
-    // trial. A genuinely larger budget can still jump ahead after uncapping.
+    // Keep the intermediate ceiling through replacements and the first
+    // guarded steps after low-rate confirmation. A recovered path can
+    // still reach the interactive milestone without waiting.
     const auto baseline = trial_.baseline_fps != 0 ? trial_.baseline_fps : decision.target_fps;
     if (baseline <= kLowFpsRecoveryCeiling && congestion_ceiling_fps_ > baseline
         && congestion_ceiling_source_revision_ == sample.source_revision
-        && (std::uint64_t{measured_candidate} * 3 / 4 <= congestion_ceiling_fps_
+        && ((restore_guard_samples_ != 0 && measured_candidate < kFirstRecoveryMilestoneFps)
+            || std::uint64_t{measured_candidate} * 3 / 4 <= congestion_ceiling_fps_
             || (low_fps_retry_step_ != 0
                 && std::uint64_t{measured_candidate} * 3 / 4 < kFirstRecoveryMilestoneFps))) {
         measured_candidate = std::min(measured_candidate, congestion_ceiling_fps_);
@@ -510,10 +512,18 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 // Otherwise congestion on that step can discard nearly five
                 // seconds of delivery and take us all the way back to 1 FPS.
                 // A stale 2 FPS ceiling can survive the entire deep cap.
-                // Only corroborate a clipped opening on a different clear
-                // train, with at least as much wire capacity at the new rate.
-                const bool corroborated = trial_.clipped_clear_probe
+                // With no residual delay, compare independent trains in
+                // whole frames at the current wire cost. A small kbps drop
+                // must not cost even one frame of usable capacity.
+                bool corroborated = trial_.clipped_clear_probe
                     && sample.probed_budget_kbps >= last_trial_budget_kbps_;
+                if (trial_.clipped_clear_probe && !corroborated && fresh_clear_probe
+                    && sample.media_queue_ms == 0 && sample.wire_bytes_per_frame != 0) {
+                    const auto cost = sample.wire_bytes_per_frame;
+                    const auto previous = std::uint64_t{last_trial_budget_kbps_} * 125 / cost;
+                    const auto current = std::uint64_t{sample.probed_budget_kbps} * 125 / cost;
+                    corroborated = current == previous && current >= measured_candidate;
+                }
                 // A drained path can already be delivering the first
                 // interactive step. A new train with a quarter in reserve
                 // can test the next milestone without waiting for expiry.

@@ -1781,7 +1781,13 @@ TEST_F(DeliveryTrial, ConfirmedIntermediateRateCanRetryOneSmallerStepWithSustain
 }
 
 TEST_F(DeliveryTrial, RepeatedLowCeilingRequiresTwoIndependentMeasurementsToAccelerate) {
-    for (const bool interrupt : {false, true}) {
+    struct Case {
+        bool drained;
+        bool interrupt;
+    };
+    for (const auto [drained, interrupt] : {Case{false, false}, Case{false, true},
+                                           Case{true, false}, Case{true, true}}) {
+        const auto retry_kbps = drained ? 1168U : 1130U;
         receiver.reset();
         sample = {};
         sample.source_active = true;
@@ -1816,22 +1822,23 @@ TEST_F(DeliveryTrial, RepeatedLowCeilingRequiresTwoIndependentMeasurementsToAcce
             }
         }
         sample.media_queue_ms = 48;
-        sample.probed_target_fps = 12;
-        sample.probed_budget_kbps = 1120;
+        sample.probed_target_fps = drained ? 13 : 12;
+        sample.probed_budget_kbps = drained ? 1171 : 1120;
         ++sample.clear_probe_generation;
         ASSERT_EQ(tick(1, 1).target_fps, 2U);
         sample.current_target_fps = 2;
         ++sample.rate_revision;
         sample.probed_target_fps = 16;
-        sample.media_queue_ms = 6;
-        sample.probed_budget_kbps = 1130;
+        sample.media_queue_ms = drained ? 0 : 6;
+        sample.wire_bytes_per_frame = drained ? 8780 : 8295;
+        sample.probed_budget_kbps = retry_kbps;
         ASSERT_EQ(tick(2, 2).target_fps, 2U);
         ASSERT_EQ(tick(2, 2).target_fps, 2U);
         ++sample.clear_probe_generation;
         sample.probed_budget_kbps = 1100;
         ASSERT_EQ(tick(2, 2).target_fps, 2U);
         ++sample.clear_probe_generation;
-        sample.probed_budget_kbps = 1130;
+        sample.probed_budget_kbps = retry_kbps;
         const auto accelerated = tick(2, 2);
         ASSERT_EQ(accelerated.target_fps, 16U);
         ASSERT_TRUE(accelerated.trial_active);
@@ -1849,6 +1856,43 @@ TEST_F(DeliveryTrial, RepeatedLowCeilingRequiresTwoIndependentMeasurementsToAcce
             EXPECT_TRUE(confirmed.trial_confirmed);
             EXPECT_EQ(confirmed.trial_delivered_frames, 80U);
         }
+    }
+}
+
+TEST_F(DeliveryTrial, JustConfirmedLowRateUsesRemainingCeilingUntilCapacityChanges) {
+    for (const auto measured : {8U, 16U}) {
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.probed_target_fps = 4;
+        sample.probed_budget_kbps = 624;
+        sample.wire_bytes_per_frame = 8713;
+        ++sample.clear_probe_generation;
+        ASSERT_EQ(tick(1, 1).target_fps, 4U);
+        sample.current_target_fps = 4;
+        ++sample.rate_revision;
+        sample.trial_blocked = true;
+        ASSERT_EQ(tick(4, 3).congestion_ceiling_fps, 3U);
+        sample.trial_blocked = false;
+        sample.current_target_fps = 1;
+        ++sample.rate_revision;
+        sample.probed_target_fps = 2;
+        ++sample.clear_probe_generation;
+        for (unsigned i = 0; i < 4; ++i) {
+            ASSERT_EQ(tick(1, 1).target_fps, 1U);
+        }
+        ASSERT_EQ(tick(1, 1).target_fps, 2U);
+        sample.current_target_fps = 2;
+        ++sample.rate_revision;
+        for (unsigned i = 0; i < 4; ++i) {
+            ASSERT_TRUE(tick(2, 2).trial_active);
+        }
+        ASSERT_TRUE(tick(2, 2).trial_confirmed);
+        ++sample.clear_probe_generation;
+        sample.probed_target_fps = measured;
+        sample.probed_budget_kbps = measured == 8 ? 616 : 1200;
+        const auto next = tick(2, 2);
+        ASSERT_TRUE(next.trial_active);
+        EXPECT_EQ(next.target_fps, measured == 8 ? 3U : 16U);
     }
 }
 
