@@ -2118,6 +2118,85 @@ TEST_F(DeliveryTrial, PressureStepWaitsOnlyOneTransitionForTheNewRate) {
     }
 }
 
+TEST_F(DeliveryTrial, PressureStepWaitsForOneBoundedIntervalWhenPingDrainsFasterThanMediaRises) {
+    struct Transition {
+        unsigned fps;
+        unsigned ping_before;
+        unsigned ping_at_reduction;
+        unsigned queue_at_reduction;
+        unsigned next_ping;
+        unsigned next_queue;
+        bool wait;
+    };
+    const Transition samples[] = {
+        {6, 80, 78, 27, 11, 37, true},
+        {5, 192, 124, 26, 88, 35, true},
+        {5, 192, 124, 26, 95, 35, false},
+        {6, 80, 78, 10, 11, 47, false},
+        {6, 80, 78, 27, 80, 30, false},
+    };
+    for (const auto& s : samples) {
+        SCOPED_TRACE(s.next_ping);
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.probed_target_fps = s.fps;
+        sample.media_queue_ms = s.queue_at_reduction;
+        sample.revision_consistent = true;
+        sample.rtt_recovery_state = RttRecoveryState::kClear;
+        ASSERT_EQ(tick(1, 1).target_fps, s.fps);
+        sample.current_target_fps = s.fps;
+        ++sample.rate_revision;
+        sample.rtt_recovery_state = RttRecoveryState::kPressure;
+        sample.healthy_media_rtt_queue_ms = s.ping_before;
+        ASSERT_TRUE(tick(s.fps, s.fps).trial_active);
+        sample.healthy_media_rtt_queue_ms = s.ping_at_reduction;
+        const auto lower = s.fps * 3 / 4;
+        ASSERT_EQ(tick(s.fps, s.fps).target_fps, lower);
+        sample.current_target_fps = lower;
+        ++sample.rate_revision;
+        sample.revision_consistent = false;
+        sample.healthy_media_rtt_queue_ms = s.next_ping;
+        sample.media_queue_ms = s.next_queue;
+        const auto mixed = tick(0, lower);
+        EXPECT_FALSE(mixed.trial_confirmed);
+        if (!s.wait) {
+            EXPECT_EQ(mixed.target_fps, 1U);
+            continue;
+        }
+        ASSERT_TRUE(mixed.trial_active);
+        sample.revision_consistent = true;
+        sample.rtt_recovery_state = RttRecoveryState::kClear;
+        sample.media_queue_ms = 18;
+        for (unsigned i = 0; i < 4; ++i) {
+            ASSERT_TRUE(tick(lower, lower).trial_active);
+        }
+        const auto confirmed = tick(lower, lower);
+        EXPECT_TRUE(confirmed.trial_confirmed);
+        EXPECT_EQ(confirmed.trial_delivered_frames, lower * 5);
+    }
+}
+
+TEST_F(DeliveryTrial, PressureStepKeepsAUsableLowerTrialOnlyWithinAQuarterPeriod) {
+    for (const auto queue : {33U, 38U}) {
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.probed_target_fps = 7;
+        sample.media_queue_ms = 35;
+        sample.rtt_recovery_state = RttRecoveryState::kClear;
+        ASSERT_EQ(tick(1, 1).target_fps, 7U);
+        sample.current_target_fps = 7;
+        ++sample.rate_revision;
+        sample.rtt_recovery_state = RttRecoveryState::kPressure;
+        sample.healthy_media_rtt_queue_ms = 83;
+        ASSERT_TRUE(tick(7, 7).trial_active);
+        sample.healthy_media_rtt_queue_ms = 86;
+        sample.media_queue_ms = queue;
+        const auto result = tick(7, 7);
+        EXPECT_EQ(result.target_fps, queue == 33 ? 5U : 1U);
+        EXPECT_FALSE(result.trial_confirmed);
+    }
+}
+
 TEST_F(DeliveryTrial, PressureStepNeverCountsAReusedAckAsDeliveryEvidence) {
     receiver.reset();
     sample.current_target_fps = 1;
