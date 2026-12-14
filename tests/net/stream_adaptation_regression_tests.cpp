@@ -1508,6 +1508,159 @@ protected:
     ReceiverDecodeCapacitySample sample;
 };
 
+TEST_F(DeliveryTrial, FirstMeasuredStepConfirmsBeforeAnotherLimitedTrainCanRaiseIt) {
+    for (const auto delay : {18U, 70U}) {
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.wire_bytes_per_frame = 8951;
+        sample.probed_budget_kbps = delay == 18 ? 812 : 1187;
+        sample.probed_target_fps = 9;
+        sample.clear_probe_generation = 1;
+        sample.media_queue_ms = delay;
+        sample.trial_blocked = false;
+        const auto first = tick(1, 1);
+        ASSERT_EQ(first.target_fps, 6U);
+        ASSERT_TRUE(first.trial_active);
+        EXPECT_FALSE(first.trial_confirmed);
+
+        sample.current_target_fps = 6;
+        ++sample.rate_revision;
+        sample.revision_consistent = false;
+        sample.transmitted_frames.reset();
+        ++sample.matched_feedback_id;
+        EXPECT_TRUE(receiver.update(sample).trial_active);
+        sample.revision_consistent = true;
+        sample.probed_target_fps = 12;
+        sample.probed_budget_kbps = 1100;
+        sample.media_queue_ms = 12;
+        ++sample.clear_probe_generation;
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto pending = tick(6, 6);
+            ASSERT_EQ(pending.target_fps, 6U);
+            ASSERT_TRUE(pending.trial_active);
+            EXPECT_FALSE(pending.trial_confirmed);
+        }
+        const auto confirmed = tick(6, 6);
+        ASSERT_TRUE(confirmed.trial_confirmed);
+        ASSERT_EQ(confirmed.target_fps, 6U);
+        EXPECT_EQ(confirmed.trial_observed_ms, 5000U);
+        EXPECT_EQ(confirmed.trial_delivered_frames, 30U);
+
+        ++sample.clear_probe_generation;
+        ASSERT_EQ(tick(6, 6).target_fps, 12U);
+        sample.current_target_fps = 12;
+        ++sample.rate_revision;
+        sample.trial_blocked = true;
+        const auto rollback = tick(12, 10);
+        EXPECT_EQ(rollback.trial_rollback, FrameRateTrialRollback::kTransportPressure);
+        EXPECT_EQ(rollback.target_fps, 6U);
+        MediaCongestionDecision protection;
+        protection.budget_cut = true;
+        protection.budget_target_fps = 1;
+        EXPECT_EQ(select_stream_target_fps(12, false, protection, rollback), 1U);
+    }
+}
+
+TEST_F(DeliveryTrial, FirstMeasuredStepRequiresDeliveryAndHonorsRealPressure) {
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.probed_budget_kbps = 812;
+        sample.probed_target_fps = 9;
+        sample.clear_probe_generation = 1;
+        sample.media_queue_ms = 18;
+        sample.hard_pressure = false;
+        sample.trial_blocked = false;
+        sample.rtt_recovery_state = RttRecoveryState::kClear;
+        ASSERT_EQ(tick(1, 1).target_fps, 6U);
+        sample.current_target_fps = 6;
+        ++sample.rate_revision;
+        for (unsigned i = 0; i < 4; ++i) {
+            ASSERT_TRUE(tick(6, 6).trial_active);
+        }
+        sample.hard_pressure = mode == 0;
+        sample.trial_blocked = mode == 1;
+        if (mode == 2) {
+            sample.rtt_recovery_state = RttRecoveryState::kPressure;
+            sample.healthy_media_rtt_queue_ms = 207;
+        }
+        if (mode == 3) {
+            sample.media_queue_ms = 190;
+        }
+        const auto failure = tick(6, 6);
+        EXPECT_EQ(failure.target_fps, 1U);
+        EXPECT_FALSE(failure.trial_confirmed);
+        EXPECT_NE(failure.trial_rollback, FrameRateTrialRollback::kNone);
+    }
+}
+
+TEST_F(DeliveryTrial, FirstMeasuredStepPreservesClearPathAndSmallBudgets) {
+    struct Probe {
+        unsigned fps;
+        unsigned delay_ms;
+        unsigned expected;
+    };
+    for (const auto [fps, delay_ms, expected] : {
+             Probe{2, 23, 2}, Probe{3, 23, 3}, Probe{4, 23, 4}, Probe{5, 23, 4},
+             Probe{8, 23, 6}, Probe{11, 23, 8}, Probe{16, 8, 16}}) {
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.media_queue_ms = delay_ms;
+        sample.probed_target_fps = fps;
+        sample.probed_budget_kbps = 1000;
+        sample.clear_probe_generation = 1;
+        const auto opened = tick(1, 1);
+        EXPECT_EQ(opened.target_fps, expected);
+    }
+}
+
+TEST_F(DeliveryTrial, FirstMeasuredStepCannotBankAnUnpresentedRate) {
+    receiver.reset();
+    sample.current_target_fps = 3;
+    sample.probed_target_fps = 8;
+    sample.probed_budget_kbps = 777;
+    sample.clear_probe_generation = 1;
+    sample.media_queue_ms = 20;
+    ASSERT_EQ(tick(3, 3).target_fps, 6U);
+    sample.current_target_fps = 6;
+    ++sample.rate_revision;
+    for (unsigned i = 0; i < 14; ++i) {
+        const auto incomplete = tick(6, 3);
+        ASSERT_TRUE(incomplete.trial_active);
+        ASSERT_FALSE(incomplete.trial_confirmed);
+    }
+    const auto timeout = tick(6, 3);
+    EXPECT_EQ(timeout.target_fps, 3U);
+    EXPECT_EQ(timeout.trial_rollback, FrameRateTrialRollback::kConfirmationTimeout);
+}
+
+TEST_F(DeliveryTrial, FirstMeasuredStepCanAccelerateOnlyAfterDrainAndSustainedPlayback) {
+    receiver.reset();
+    sample.current_target_fps = 1;
+    sample.probed_budget_kbps = 812;
+    sample.probed_target_fps = 9;
+    sample.clear_probe_generation = 1;
+    sample.media_queue_ms = 18;
+    ASSERT_EQ(tick(1, 1).target_fps, 6U);
+    sample.current_target_fps = 6;
+    ++sample.rate_revision;
+    sample.probed_target_fps = 17;
+    sample.probed_budget_kbps = 1700;
+    ++sample.clear_probe_generation;
+    sample.media_queue_ms = 1;
+    EXPECT_EQ(tick(6, 6).target_fps, 6U);
+    sample.media_queue_ms = 15;
+    EXPECT_EQ(tick(6, 6).target_fps, 6U);
+    sample.media_queue_ms = 1;
+    const auto accelerated = tick(6, 6);
+    ASSERT_EQ(accelerated.target_fps, 17U);
+    EXPECT_FALSE(accelerated.trial_confirmed);
+    sample.current_target_fps = 17;
+    ++sample.rate_revision;
+    sample.hard_pressure = true;
+    EXPECT_EQ(tick(17, 15).target_fps, 1U);
+}
+
 TEST_F(DeliveryTrial, MissingSendBoundaryCannotEstablishAQueueSlopeOrConfirmDelivery) {
     for (const auto initial : {4U, 1U}) {
         receiver.reset();

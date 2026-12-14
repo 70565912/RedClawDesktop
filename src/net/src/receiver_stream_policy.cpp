@@ -484,13 +484,19 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                 // A drained path can already be delivering the first
                 // interactive step. A new train with a quarter in reserve
                 // can test the next milestone without waiting for expiry.
-                const bool interactive_recovery = trial_.candidate_fps >= kBitrateFirstMinFps
+                const bool intermediate_rate = low_fps_retry_step_ == 0
+                    && trial_.baseline_fps <= kLowFpsRecoveryCeiling
+                    && trial_.initial_queue_ms > kSubframeQueueJitterMs
+                    && trial_.candidate_fps > kLowFpsRecoveryCeiling
+                    && trial_.candidate_fps < last_trial_budget_fps_;
+                const bool needs_drain = intermediate_rate || trial_.candidate_fps >= kBitrateFirstMinFps;
+                const bool interactive_recovery = needs_drain
                     && trial_.candidate_fps < kFirstRecoveryMilestoneFps
                     && std::uint64_t{measured_candidate} * 3 / 4 >= kFirstRecoveryMilestoneFps
                     && sample.media_queue_ms <= kSubframeQueueJitterMs
                     && delivery.sustains(trial_.candidate_fps, 1500);
                 const bool reaches_recovery_milestone = interactive_recovery
-                    || (trial_.candidate_fps < kBitrateFirstMinFps && measured_candidate >= kFirstRecoveryMilestoneFps
+                    || (!needs_drain && measured_candidate >= kFirstRecoveryMilestoneFps
                         && (low_fps_retry_step_ == 0 || (low_fps_retry_step_ == 1
                             && std::uint64_t{measured_candidate} * 3 / 4 >= kFirstRecoveryMilestoneFps)))
                     || (trial_.candidate_fps < 24 && measured_candidate >= 24);
@@ -679,6 +685,13 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
         } else {
             probed_fps = std::min(half_step, failed_trial_fps_ - (low_fps ? 1U : 0U));
         }
+    } else if (low_fps && low_fps_retry_step_ == 0 && sample.probed_budget_kbps != 0
+        && sample.media_queue_ms > kSubframeQueueJitterMs && probed_fps > kLowFpsRecoveryCeiling + 1) {
+        // A short train can fit between sparse frames even when the link
+        // cannot sustain that cadence. Test the backed-off rate first so
+        // five seconds of real delivery can establish a useful fallback.
+        // Preserve the original measurement below for retry comparisons.
+        probed_fps = std::max(kLowFpsRecoveryCeiling + 1, reserved_fps);
     }
     if (budget_mode && (may_increase || intermediate) && fresh_matched && probed_fps > decision.target_fps
         && !sample.hard_pressure && opening_delivery.elapsed_ms >= 1000
