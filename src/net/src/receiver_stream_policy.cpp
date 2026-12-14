@@ -438,11 +438,15 @@ ReceiverDecodeCapacityDecision ReceiverDecodeCapacityController::update(
                     decision.trial_rollback == FrameRateTrialRollback::kTransportPressure
                     || decision.trial_rollback == FrameRateTrialRollback::kQueueGrowth
                     || decision.trial_rollback == FrameRateTrialRollback::kRttPressure;
-                if (trial_.budget_trial && network_pressure_rollback) {
-                    // Lower the remembered recovery ceiling when a fast jump
-                    // immediately hits real network congestion.
-                    const auto recurrence_ceiling = std::max<std::uint32_t>(
-                        1, (trial_.candidate_fps * 3) / 4);
+                // Expiry after an RTT reduction does not erase the pressure
+                // that caused it. Retest at most the reduced rate on the
+                // same path. A new pressure event still cuts it further.
+                const bool expired_reduction = trial_.reduced_for_rtt
+                    && decision.trial_rollback == FrameRateTrialRollback::kInsufficientEvidence;
+                if (trial_.budget_trial && (network_pressure_rollback || expired_reduction)) {
+                    const auto recurrence_ceiling = expired_reduction
+                        ? trial_.candidate_fps
+                        : std::max<std::uint32_t>(1, (trial_.candidate_fps * 3) / 4);
                     congestion_ceiling_fps_ = congestion_ceiling_fps_ == 0
                         ? recurrence_ceiling : std::min(congestion_ceiling_fps_, recurrence_ceiling);
                     congestion_ceiling_source_revision_ = trial_.source_revision;

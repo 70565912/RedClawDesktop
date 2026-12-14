@@ -2048,6 +2048,87 @@ TEST_F(DeliveryTrial, FallingPressureReducesADeliveringTrialAndNeedsFiveNewSecon
     }
 }
 
+TEST_F(DeliveryTrial, ExpiredPressureStepBoundsTheRetryWithoutConfirmingIt) {
+    for (const auto budget : {3U, 11U, 16U}) {
+        SCOPED_TRACE(budget);
+        receiver.reset();
+        sample.current_target_fps = 1;
+        sample.window_ms = 1000;
+        sample.wire_bytes_per_frame = 8518;
+        sample.probed_budget_kbps = 804;
+        sample.probed_target_fps = 9;
+        sample.media_queue_ms = 36;
+        sample.clear_probe_generation = 1;
+        ASSERT_EQ(tick(1, 1).target_fps, 6U);
+
+        sample.current_target_fps = 6;
+        ++sample.rate_revision;
+        sample.revision_consistent = false;
+        sample.media_queue_ms = 16;
+        ASSERT_TRUE(tick(0, 5).trial_active);
+        sample.revision_consistent = true;
+        sample.window_ms = 998;
+        for (unsigned i = 0; i < 5; ++i) {
+            ASSERT_TRUE(tick(6, 6).trial_active);
+        }
+        sample.window_ms = 1000;
+        sample.rtt_recovery_state = RttRecoveryState::kWatching;
+        sample.healthy_media_rtt_queue_ms = 139;
+        ASSERT_TRUE(tick(6, 6).trial_active);
+        sample.rtt_recovery_state = RttRecoveryState::kPressure;
+        sample.network_stable = false;
+        sample.healthy_media_rtt_queue_ms = 119;
+        ASSERT_EQ(tick(6, 6).target_fps, 6U);
+        sample.healthy_media_rtt_queue_ms = 103;
+        ASSERT_EQ(tick(6, 6).target_fps, 4U);
+
+        sample.current_target_fps = 4;
+        ++sample.rate_revision;
+        sample.revision_consistent = false;
+        sample.media_queue_ms = 9;
+        sample.healthy_media_rtt_queue_ms = 27;
+        ASSERT_TRUE(tick(0, 5).trial_active);
+        sample.revision_consistent = true;
+        sample.rtt_recovery_state = RttRecoveryState::kClear;
+        sample.network_stable = true;
+        sample.healthy_media_rtt_queue_ms = 1;
+        sample.window_ms = 996;
+        for (unsigned i = 0; i < 4; ++i) {
+            ASSERT_TRUE(tick(4, 4).trial_active);
+        }
+        sample.window_ms = 1027;
+        const auto expired = tick(4, 5);
+        ASSERT_EQ(expired.trial_rollback, FrameRateTrialRollback::kInsufficientEvidence);
+        EXPECT_EQ(expired.trial_observed_ms, 3984U);
+        EXPECT_EQ(expired.trial_delivered_frames, 16U);
+        EXPECT_EQ(expired.target_fps, 1U);
+        EXPECT_FALSE(expired.trial_confirmed);
+        EXPECT_EQ(expired.retry_remaining_ms, 5000U);
+        EXPECT_EQ(expired.congestion_ceiling_fps, 4U);
+
+        sample.current_target_fps = 1;
+        ++sample.rate_revision;
+        sample.media_queue_ms = 8;
+        sample.window_ms = 1000;
+        sample.probed_target_fps = budget;
+        sample.probed_budget_kbps = budget * 90;
+        for (unsigned i = 0; i < 4; ++i) {
+            ASSERT_EQ(tick(1, 1).target_fps, 1U);
+        }
+        ++sample.clear_probe_generation;
+        const auto retry = tick(1, 1);
+        const auto expected = budget == 11 ? 4U : budget;
+        ASSERT_EQ(retry.target_fps, expected);
+        ASSERT_TRUE(retry.trial_active);
+        sample.current_target_fps = expected;
+        ++sample.rate_revision;
+        for (unsigned i = 0; i < 4; ++i) {
+            ASSERT_TRUE(tick(expected, expected).trial_active);
+        }
+        EXPECT_TRUE(tick(expected, expected).trial_confirmed);
+    }
+}
+
 TEST_F(DeliveryTrial, PressureStepCannotHideLossRisingDelayOrASecondBadStep) {
     for (unsigned scenario = 0; scenario < 6; ++scenario) {
         SCOPED_TRACE(scenario);
