@@ -19,6 +19,7 @@ $receipt = [ordered]@{ role = $Role; local_udp_port = $LocalPort; complete = $fa
 $policy = 'RedClawLink-' + [guid]::NewGuid().ToString('N')
 function Add-LinkChange([string]$Stage, [long]$BitsPerSecond = 0) {
     $receipt.events += [ordered]@{
+        steady_us = [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000000.0 / [Diagnostics.Stopwatch]::Frequency)
         utc = [DateTimeOffset]::UtcNow.ToString('o')
         stage = $Stage
         bits_per_second = $BitsPerSecond

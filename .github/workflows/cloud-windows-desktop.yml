@@ -256,6 +256,31 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # Publish the deep-cap observation while the same peers continue the other profiles.
+      # Preserve the original aggregate failure after running every requested profile.
+      - name: Record the 77 and 32 KiB per second profile
+        id: cap
+        if: matrix.lane != 'loopback' && startsWith(env.DESKTOP_PROFILES, 'cap')
+        continue-on-error: true
+        shell: pwsh
+        env:
+          DESKTOP_ROLE: ${{ matrix.lane }}
+          GH_TOKEN: ${{ github.token }}
+        run: pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName cap
+
+      - name: Upload early cap observation
+        if: steps.cap.outcome == 'success' || steps.cap.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cap-observation-${{ matrix.lane }}
+          path: |
+            ${{ runner.temp }}/redclaw-peer-evidence/cap/${{ matrix.lane }}.json
+            ${{ runner.temp }}/redclaw-peer-evidence/cap/link-${{ matrix.lane }}.json
+            ${{ runner.temp }}/redclaw-peer-evidence/cap/timeline-${{ matrix.lane }}.bin
+            ${{ runner.temp }}/redclaw-peer-evidence/cap/packet-stages.csv
+          if-no-files-found: warn
+          retention-days: 2
+
       - name: Verify public DHT and ICE and run the desktop scenarios
         if: matrix.lane != 'loopback'
         shell: pwsh
@@ -265,6 +290,10 @@ jobs:
         run: |
           $failed = @()
           foreach ($profileName in $env:DESKTOP_PROFILES.Split(' ')) {
+            if ($profileName -eq 'cap') {
+              if ('${{ steps.cap.outcome }}' -ne 'success') { $failed += $profileName }
+              continue
+            }
             Write-Host "Running $profileName on $env:DESKTOP_ROLE"
             pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName
             if ($LASTEXITCODE) { $failed += $profileName }
@@ -280,6 +309,8 @@ jobs:
             ${{ runner.temp }}/redclaw-peer-evidence/*/${{ matrix.lane }}.json
             ${{ runner.temp }}/redclaw-peer-evidence/*/scenes.json
             ${{ runner.temp }}/redclaw-peer-evidence/*/link-${{ matrix.lane }}.json
+            ${{ runner.temp }}/redclaw-peer-evidence/*/timeline-${{ matrix.lane }}.bin
+            ${{ runner.temp }}/redclaw-peer-evidence/cap/packet-stages.csv
             ${{ runner.temp }}/redclaw-peer-evidence/*/board-static.png
             ${{ runner.temp }}/redclaw-peer-evidence/*/board-resumed.png
           if-no-files-found: error

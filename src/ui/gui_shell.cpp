@@ -1,4 +1,5 @@
 #include "gui_shell.h"
+#include "redclaw/diag/peer_timeline.h"
 #include "runtime/runtime_options.h"
 #include "playback/capture_playback_state.h"
 #include "playback/playback_frame_progress.h"
@@ -3797,6 +3798,8 @@ bool launch_gui_shell(
       if (draw == PlaybackFrameProgress::Draw::kNewFrame) {
         ++direct_frame_presented_frames;
         app.latency.record(GuiStage::kDisplayedFrame, 0);
+        redclaw::diag::record_peer_event(
+            redclaw::diag::PeerEvent::kPresented, frame_id, 0, generation, direct_frame_presented_frames);
       } else app.latency.record(GuiStage::kRedraw, 0);
       receiver_rendered_frames = direct_frame_presented_frames;
       if (!first_presentation_reported) {

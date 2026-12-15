@@ -237,6 +237,9 @@ $runtime = $null
 $scene = $null
 $linkFixture = $null
 $traceJob = $null
+$timeline = $null
+$packetTrace = $null
+. (Join-Path $PSScriptRoot 'cloud-peer-timeline.ps1')
 try {
     $peerDirectory = Join-Path $root 'peer-key'
     # Each public key is available only after its Runner finishes staging the candidate.
@@ -345,6 +348,10 @@ try {
     $launch.UseShellExecute = $false
     $launch.RedirectStandardOutput = $true
     $launch.RedirectStandardError = $true
+    if ($Phase -eq 'RunNetwork') {
+        $timeline = New-PeerTimeline
+        $launch.Environment['REDCLAW_QA_TIMELINE_V1'] = $timeline.Name
+    }
     foreach ($option in $options) { $launch.ArgumentList.Add($option) }
     $runtime = [Diagnostics.Process]::Start($launch)
     $null = $runtime.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
@@ -421,6 +428,17 @@ try {
                     $linkFixture = [Diagnostics.Process]::Start($linkLaunch)
                     $null = $linkFixture.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
                     $null = $linkFixture.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
+                    if ($ProfileName -eq 'cap' -and $Role -eq 'host') {
+                        try {
+                            $packetTrace = Start-CapPacketTrace $root $status.runtime_pid
+                            $receipt.packet_trace_started = [bool]$packetTrace
+                            if ($packetTrace) {
+                                $receipt.qos_components = @(& pktmon list --all 2>$null | ForEach-Object {
+                                    if ($_ -match '^\s*(\d+)\s+.*(?:QoS Packet Scheduler|ms_pacer|psched)') { [int]$Matches[1] }
+                                })
+                            }
+                        } catch { $receipt.packet_trace_started = $false }
+                    }
                 }
             }
         }
@@ -518,7 +536,7 @@ try {
                 $reason = [regex]::Match($_, '\btrial_rollback=(none|playback_interrupted|transport_pressure|rtt_pressure|media_queue_growth|confirmation_timeout|insufficient_evidence|sender_underfilled)\b')
                 [ordered]@{ utc = $utc; fields = Read-NumericFields $_ @(
                     'captured','transmitted','received','encoded_frames_reassembled','media_fragments_received',
-                    'decision_ms','delivery_valid','measured_delivery_kbps','matched_packet_kbps',
+                    'decision_ms','rtt_sample','sequence','frame_id','delivery_valid','measured_delivery_kbps','matched_packet_kbps',
                     'trial_active','trial_initial_queue_ms','media_queue_ms','queue_excess_ms','queue_allowance_us',
                     'matched_feedback','feedback_fresh','revision_consistent','sent_known','sent_delta','decoded_delta',
                     'presented_delta','backoff','reduce_fps','starvation','ping_timeouts','blocked','encoder_pressure',
@@ -557,7 +575,6 @@ try {
 } finally {
     if ($traceJob) { Remove-Job -Job $traceJob -Force }
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }
-    $receipt | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $evidence "$Role.json") -Encoding utf8
     if ($runtime -and -not $runtime.HasExited) {
         $runtime.Kill($true)
         $runtime.WaitForExit()
@@ -566,4 +583,17 @@ try {
         $scene.Kill()
         $scene.WaitForExit()
     }
+    if ($timeline) {
+        $receipt.timeline = Export-PeerTimeline $timeline (Join-Path $evidence "timeline-$Role.bin")
+    }
+    if ($packetTrace) {
+        try {
+            Export-CapPacketTrace $packetTrace (Join-Path $evidence 'packet-stages.csv')
+            $receipt.packet_trace_exported = $true
+        } catch {
+            $receipt.packet_trace_exported = $false
+            $receipt.packet_trace_error_line = $_.InvocationInfo.ScriptLineNumber
+        }
+    }
+    $receipt | ConvertTo-Json -Depth 9 | Set-Content -LiteralPath (Join-Path $evidence "$Role.json") -Encoding utf8
 }

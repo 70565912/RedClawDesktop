@@ -3,6 +3,7 @@
 #define NOMINMAX
 #endif
 #include "direct_frame_receiver.h"
+#include "redclaw/diag/peer_timeline.h"
 #include "redclaw/helper/direct_frame_shared_memory.h"
 #include "redclaw/protocol/hevc_access_unit.h"
 #include "redclaw/render/d3d11_video_device.h"
@@ -705,6 +706,7 @@ class DirectFramePipeServer::Impl final {
     redclaw::render::DecodedVideoFrame decoded = std::move(*frame);
     std::string decode_error;
     bool frame_ready = false;
+    redclaw::diag::record_peer_event(redclaw::diag::PeerEvent::kDecodeBegin, header.frame_id);
     bool decode_ok = decoder_.decode_frame_view(
             header.format == redclaw::helper::kDirectFrameFormatH264
                 ? redclaw::render::EncodedVideoCodec::kH264
@@ -762,6 +764,8 @@ class DirectFramePipeServer::Impl final {
         }
       }
     }
+    redclaw::diag::record_peer_event(
+        redclaw::diag::PeerEvent::kDecodeEnd, header.frame_id, 0, decode_ok, frame_ready);
     if (!decode_ok) {
       *frame = std::move(decoded);
       {

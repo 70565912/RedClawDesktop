@@ -73,6 +73,7 @@
 #include "redclaw/service/upnp_port_mapping.h"
 #include "redclaw/diag/diag_module.h"
 #include "redclaw/diag/host_frame_trace_file.h"
+#include "redclaw/diag/peer_timeline.h"
 #include "redclaw/helper/direct_frame_shared_memory.h"
 #include "redclaw/helper/runtime_profile.h"
 #include "ui/gui_shell.h"
@@ -92,6 +93,8 @@
 #include "runtime/runtime_loop_wake.h"
 
 namespace {
+using redclaw::diag::PeerEvent;
+using redclaw::diag::record_peer_event;
 using redclaw::runtime::kDesktopStreamTargetFps;
 using redclaw::runtime::StreamAdaptiveControlState;
 using redclaw::runtime::StreamRttTelemetry;
@@ -3732,6 +3735,8 @@ int run_runtime_mode(
             };
         },
         [&](const redclaw::net::SentMediaTransportPacket& packet) {
+            record_peer_event(PeerEvent::kFragmentSent, packet.transport_sequence, packet.steady_send_us,
+                packet.frame_id, packet.wire_bytes, packet.send_begin_us, packet.rate_revision, packet.first_packet);
             (void)stream_transport_estimator.record_sent(packet);
             std::lock_guard lock(callback_mutex);
             ++stream_media_fragments_sent;
@@ -4892,6 +4897,8 @@ int run_runtime_mode(
         message.observed_rate_revision = feedback->observed_rate_revision;
         message.media_transport_arrivals.reserve(feedback->arrivals.size());
         for (const auto& arrival : feedback->arrivals) {
+            record_peer_event(PeerEvent::kFeedbackMember, arrival.transport_sequence, 0,
+                feedback->feedback_id, arrival.receiver_steady_us);
             message.media_transport_arrivals.push_back({
                 .transport_sequence = arrival.transport_sequence,
                 .receiver_steady_us = arrival.receiver_steady_us,
@@ -4909,6 +4916,7 @@ int run_runtime_mode(
         }
         std::lock_guard<std::mutex> lock(callback_mutex);
         ++stream_transport_feedback_sent_total;
+        record_peer_event(PeerEvent::kFeedbackSent, feedback->feedback_id, 0, feedback->arrivals.size());
         return true;
     };
 
@@ -5020,6 +5028,7 @@ int run_runtime_mode(
                 (void)transfer_bridge.receive_control(control); runtime_loop_wake.notify(); return;
             }
             if (control.type == redclaw::protocol::StreamControlMessageTypeV1::kPing) {
+                record_peer_event(PeerEvent::kPingReceived, control.log_cursor, received_monotonic_us);
                 auto pong = make_control_message(redclaw::protocol::StreamControlMessageTypeV1::kPong);
                 pong.log_cursor = control.log_cursor;
                 std::string send_error;
@@ -5029,12 +5038,15 @@ int run_runtime_mode(
                         redclaw::render::RuntimeStatusSeverity::kWarning,
                         "stream",
                         "stream RTT pong send failed: " + send_error);
+                } else {
+                    record_peer_event(PeerEvent::kPongSent, control.log_cursor);
                 }
                 return;
             }
             if (control.type == redclaw::protocol::StreamControlMessageTypeV1::kPong
                 && desktop_video && options.role == RuntimeRole::kHost) {
                 const std::uint64_t now_ms = now_steady_ms();
+                record_peer_event(PeerEvent::kPongReceived, control.log_cursor, received_monotonic_us, now_ms);
                 std::lock_guard<std::mutex> lock(callback_mutex);
                 if (stream_required_channels_ready
                     && stream_media_channel_open
@@ -5064,6 +5076,9 @@ int run_runtime_mode(
                     }
                     stream_rtt_telemetry_snapshot.max_rtt_ms = (std::max)(
                         stream_rtt_telemetry_snapshot.max_rtt_ms, rtt_ms);
+                    record_peer_event(PeerEvent::kRttAccepted, control.log_cursor, 0,
+                        stream_rtt_telemetry_snapshot.ping_ack_count, rtt_ms,
+                        stream_rtt_telemetry_snapshot.min_rtt_ms);
                 }
                 return;
             }
@@ -5143,6 +5158,8 @@ int run_runtime_mode(
                     feedback,
                     host_steady_us,
                     current_rate_revision);
+                record_peer_event(PeerEvent::kFeedbackReceived, feedback.feedback_id, host_steady_us,
+                    feedback.arrivals.size(), applied);
                 const auto estimate = stream_transport_estimator.snapshot(
                     host_steady_us,
                     smoothed_rtt_ms);
@@ -5468,6 +5485,7 @@ int run_runtime_mode(
             || !desktop_video || options.role != RuntimeRole::kController) {
             return;
         }
+        const auto fragment_arrival_us = redclaw::net::media_trace_now_us();
         {
             std::lock_guard<std::mutex> lock(callback_mutex);
             stream_received_wire_bytes += message.size();
@@ -5536,6 +5554,8 @@ int run_runtime_mode(
         }
 
         const std::uint64_t receiver_steady_us = now_steady_ms() * 1000ULL;
+        record_peer_event(PeerEvent::kFragmentReceived, fragment.transport_sequence, fragment_arrival_us,
+            fragment.frame_id, message.size(), fragment.fragment_index, fragment.fragment_count, fragment.rate_revision);
         bool arrival_recorded = false;
         {
             std::lock_guard<std::mutex> feedback_lock(stream_transport_feedback_mutex);
@@ -5623,6 +5643,8 @@ int run_runtime_mode(
 
         redclaw::render::EncodedVideoFrame encoded_frame;
         encoded_frame.frame_id = reassembly_result.frame.frame_id;
+        record_peer_event(PeerEvent::kAssembled, encoded_frame.frame_id, 0,
+            reassembly_result.frame.payload.size(), locally_discarded);
         encoded_frame.codec = encoded_video_codec_from_binary(reassembly_result.frame.codec);
         if (encoded_frame.codec == redclaw::render::EncodedVideoCodec::kUnknown) {
             std::lock_guard<std::mutex> lock(callback_mutex);
@@ -7524,6 +7546,8 @@ int run_runtime_mode(
         paced_frame.content_rect_height = encoded_content.height;
         const bool submitted_quality_still = paced_frame.quality_still_refresh;
         paced_frame.payload = std::move(encoded_frame.payload);
+        record_peer_event(PeerEvent::kEncoded, frame_id, 0, paced_frame.payload.size(),
+            paced_frame.target_fps, paced_frame.rate_revision, paced_frame.keyframe);
         const auto quality_payload_bytes = submitted_quality_still ? paced_frame.payload.size() : 0;
         set_stream_worker_stage(
             &stream_encoder_worker_stage,
@@ -9435,6 +9459,11 @@ int run_runtime_mode(
                 ping_sequence = stream_rtt_telemetry_snapshot.begin_due_ping(
                     now_steady_ms(),
                     stream_adaptive_control_snapshot.target_fps);
+                if (ping_sequence != 0) {
+                    record_peer_event(PeerEvent::kPing, ping_sequence, 0,
+                        stream_rtt_telemetry_snapshot.in_flight_ping_sent_steady_ms,
+                        stream_adaptive_control_snapshot.target_fps);
+                }
             }
         }
         if (ping_sequence != 0) {
@@ -9443,6 +9472,7 @@ int run_runtime_mode(
             ping_message.log_cursor = ping_sequence;
             std::string ping_error;
             const bool sent = send_control_message(ping_message, &ping_error);
+            record_peer_event(PeerEvent::kPingSent, ping_sequence, 0, sent);
             std::lock_guard<std::mutex> lock(callback_mutex);
             if (sent) {
                 ++stream_rtt_telemetry_snapshot.ping_sent_count;
