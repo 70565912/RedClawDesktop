@@ -1,4 +1,5 @@
 #include "runtime/navigation_thumbnail_worker.h"
+#include "redclaw/diag/peer_timeline.h"
 #include "redclaw/net/video_frame_transport.h"
 #include <chrono>
 #include <condition_variable>
@@ -85,6 +86,14 @@ public:
                         // Never hold the queue mutex across transport calls.
                         sent = job.sender(packet);
                         sending_us = elapsed_us(started);
+                        diag::record_peer_event(
+                            diag::PeerEvent::kNavigationSent,
+                            job.revision,
+                            std::chrono::duration_cast<std::chrono::microseconds>(started.time_since_epoch()).count(),
+                            packet.size(),
+                            jpeg.size(),
+                            sending_us,
+                            sent);
                     }
                 }
             } catch (...) { ok = false; }

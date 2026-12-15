@@ -536,6 +536,7 @@ try {
                 $reason = [regex]::Match($_, '\btrial_rollback=(none|playback_interrupted|transport_pressure|rtt_pressure|media_queue_growth|confirmation_timeout|insufficient_evidence|sender_underfilled)\b')
                 [ordered]@{ utc = $utc; fields = Read-NumericFields $_ @(
                     'captured','transmitted','received','encoded_frames_reassembled','media_fragments_received',
+                    'thumbnail_submitted','thumbnail_sent','thumbnail_failed','thumbnail_discarded',
                     'decision_ms','rtt_sample','sequence','frame_id','delivery_valid','measured_delivery_kbps','matched_packet_kbps',
                     'trial_active','trial_initial_queue_ms','media_queue_ms','queue_excess_ms','queue_allowance_us',
                     'matched_feedback','feedback_fresh','revision_consistent','sent_known','sent_delta','decoded_delta',

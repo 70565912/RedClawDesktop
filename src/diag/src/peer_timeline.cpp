@@ -62,6 +62,13 @@ void record_peer_event(
     row[5] = third;
     row[6] = fourth;
     row[7] = fifth;
+    if (kind == PeerEvent::kPing) {
+        // Align Windows packet event UTC with this process's monotonic clock.
+        FILETIME time{};
+        GetSystemTimePreciseAsFileTime(&time);
+        const auto ticks = (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+        row[7] = (ticks - 116444736000000000ULL) / 10;
+    }
     // A killed writer leaves a zero tag, detectable independently of overflow.
     InterlockedExchange64(row, static_cast<LONG64>(kind));
 }

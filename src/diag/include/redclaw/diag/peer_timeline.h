@@ -22,6 +22,9 @@ enum class PeerEvent : std::uint64_t {
     kFeedbackSent,
     kFeedbackReceived,
     kEncoded,
+    kNavigationSent,
+    kNavigationReceived,
+    kHostControlSent,
 };
 
 // Safe on concurrent GUI and runtime threads. The test harness owns the shared

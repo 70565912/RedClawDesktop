@@ -3435,6 +3435,10 @@ int run_runtime_mode(
             redclaw::net::DataChannelKind::kControl,
             {reinterpret_cast<const std::uint8_t*>(serialized.data()), serialized.size()},
             error_detail);
+        if (options.role == RuntimeRole::kHost) {
+            record_peer_event(PeerEvent::kHostControlSent, message.message_id, 0, serialized.size(), sent,
+                message.type == redclaw::protocol::StreamControlMessageTypeV1::kPing ? message.log_cursor : 0);
+        }
         input_qa_receipts.command(redclaw::runtime::InputQaStage::kSendEnd, message);
         return sent;
     };
@@ -5468,6 +5472,8 @@ int run_runtime_mode(
             }
 #ifdef _WIN32
             std::string pipe_error;
+            record_peer_event(PeerEvent::kNavigationReceived, thumbnail.thumbnail_revision, 0,
+                message.size(), thumbnail.jpeg.size());
             const auto status = navigation_frame_pipe.write_navigation_thumbnail(
                 thumbnail, &pipe_error);
             if (status != DirectFramePipeWriteStatus::kWritten
