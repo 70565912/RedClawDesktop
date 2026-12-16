@@ -4,7 +4,8 @@ param(
     [ValidateSet('host', 'controller')]
     [string]$Role,
     [Parameter(Mandatory)]
-    [ValidateSet('cap','ref1100','ref840','ref1000','curve','curve2','curve3','varying','network','loss','scenes')]
+    [ValidateSet('cap','ref1100','ref840','ref1000','curve','curve2','curve3','varying','network','loss','scenes',
+        'overview','crophidden','cropvisible')]
     [string]$ProfileName,
     [switch]$Prepare
 )
@@ -351,6 +352,9 @@ try {
     if ($Phase -eq 'RunNetwork') {
         $timeline = New-PeerTimeline
         $launch.Environment['REDCLAW_QA_TIMELINE_V1'] = $timeline.Name
+        if ($Role -eq 'controller' -and $ProfileName -in @('overview','crophidden','cropvisible')) {
+            $launch.Environment['REDCLAW_QA_OVERVIEW'] = $ProfileName
+        }
     }
     foreach ($option in $options) { $launch.ArgumentList.Add($option) }
     $runtime = [Diagnostics.Process]::Start($launch)
@@ -428,7 +432,7 @@ try {
                     $linkFixture = [Diagnostics.Process]::Start($linkLaunch)
                     $null = $linkFixture.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
                     $null = $linkFixture.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-                    if ($ProfileName -eq 'cap' -and $Role -eq 'host') {
+                    if ($ProfileName -in @('cap','overview','crophidden','cropvisible') -and $Role -eq 'host') {
                         try {
                             $packetTrace = Start-CapPacketTrace $root $status.runtime_pid
                             $receipt.packet_trace_started = [bool]$packetTrace

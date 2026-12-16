@@ -317,6 +317,10 @@ message StreamControlMessageV1 {
   // Optional. The keyframe id actually presented, not a later displayable
   // keyframe. Zero means the peer did not report one.
   uint64 presented_keyframe_id = 101;
+  // Optional v1. Controller Hello/Capabilities advertise local overview
+  // support and current demand. Host confirms the version in its catalog.
+  uint32 navigation_preview_version = 102;
+  bool navigation_preview_visible = 103;
 }
 
 message WorkspaceControlV1 {

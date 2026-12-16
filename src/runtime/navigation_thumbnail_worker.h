@@ -23,6 +23,15 @@ public:
     ~NavigationThumbnailWorker();
     NavigationThumbnailWorker(const NavigationThumbnailWorker&) = delete;
     NavigationThumbnailWorker& operator=(const NavigationThumbnailWorker&) = delete;
+    enum class Demand {
+        kLegacy,
+        kHidden,
+        kVisible
+    };
+
+    // A new peer must advertise local previews before full-screen JPEGs
+    // can be suppressed. Cancels unpublished work on visibility changes.
+    void set_demand(Demand demand);
     void set_sender(Sender sender);
     void invalidate();
     [[nodiscard]] bool wants_frame(std::uint64_t now_ms) const;

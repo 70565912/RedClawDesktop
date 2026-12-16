@@ -33,6 +33,8 @@ permissions:
 env:
   # Each reference and each replay gets a fresh peer session on the same two builds.
   DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'cap ref1100 ref840 ref1000 curve curve2 curve3 varying scenes' || inputs.profile }}
+  # Extra pairs are recorded separately from the unchanged acceptance list.
+  NAVIGATION_PROFILES: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[navigation-study]') && 'overview crophidden cropvisible' || '' }}
 
 jobs:
   desktop-probe:
@@ -243,7 +245,8 @@ jobs:
         env:
           DESKTOP_ROLE: ${{ matrix.lane }}
         run: |
-          foreach ($profileName in $env:DESKTOP_PROFILES.Split(' ')) {
+          $cases = ($env:DESKTOP_PROFILES + ' ' + $env:NAVIGATION_PROFILES).Trim()
+          foreach ($profileName in $cases.Split(' ')) {
             ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName -Prepare
           }
 
@@ -300,6 +303,19 @@ jobs:
           }
           if ($failed) { throw "Failed desktop scenarios $failed" }
 
+      - name: Compare full display and cropped navigation using the cap fixture
+        if: always() && !cancelled() && matrix.lane != 'loopback' && env.NAVIGATION_PROFILES != '' && steps.cap.outcome == 'success'
+        shell: pwsh
+        env:
+          DESKTOP_ROLE: ${{ matrix.lane }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          foreach ($profileName in $env:NAVIGATION_PROFILES.Split(' ')) {
+            pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName
+            if ($LASTEXITCODE) { Write-Warning "Incomplete observation $profileName" }
+          }
+          exit 0
+
       - name: Upload allowlisted cross-runner counters
         if: always() && matrix.lane != 'loopback'
         uses: actions/upload-artifact@v4
@@ -310,7 +326,7 @@ jobs:
             ${{ runner.temp }}/redclaw-peer-evidence/*/scenes.json
             ${{ runner.temp }}/redclaw-peer-evidence/*/link-${{ matrix.lane }}.json
             ${{ runner.temp }}/redclaw-peer-evidence/*/timeline-${{ matrix.lane }}.bin
-            ${{ runner.temp }}/redclaw-peer-evidence/cap/packet-stages.csv
+            ${{ runner.temp }}/redclaw-peer-evidence/*/packet-stages.csv
             ${{ runner.temp }}/redclaw-peer-evidence/*/board-static.png
             ${{ runner.temp }}/redclaw-peer-evidence/*/board-resumed.png
           if-no-files-found: error

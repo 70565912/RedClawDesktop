@@ -3796,6 +3796,7 @@ bool launch_gui_shell(
       const auto draw = playback_progress.record_draw(generation, frame_id, keyframe);
       if (draw == PlaybackFrameProgress::Draw::kRetired) return;
       if (draw == PlaybackFrameProgress::Draw::kNewFrame) {
+        desktop_navigation_panel->presented(frame_id, revision);
         ++direct_frame_presented_frames;
         app.latency.record(GuiStage::kDisplayedFrame, 0);
         redclaw::diag::record_peer_event(
@@ -3964,7 +3965,8 @@ bool launch_gui_shell(
   QObject::connect(playback_timer, &QTimer::timeout, refresh_playback_preview);
 
 #if defined(_WIN32)
-  auto* displayable_feedback_timer = new QTimer(session_page);
+    std::optional<bool> reported_navigation_visibility;
+    auto* displayable_feedback_timer = new QTimer(session_page);
   displayable_feedback_timer->setInterval(250);
   QObject::connect(displayable_feedback_timer, &QTimer::timeout, [&]() {
     if (!direct_frame_stream_enabled || !direct_frame_pipe_server.is_running()) {
@@ -3976,6 +3978,35 @@ bool launch_gui_shell(
     receiver_decoded_frames = transport.decoded_frames;
     receiver_rendered_frames = direct_frame_presented_frames;
     (void)send_displayable_stats(false);
+    if (desktop_navigation_panel->negotiated_preview()) {
+        const bool visible = desktop_navigation_panel->overview_visible();
+        if (reported_navigation_visibility != visible) {
+            redclaw::protocol::StreamControlMessageV1 demand;
+            demand.type = redclaw::protocol::StreamControlMessageTypeV1::kCapabilities;
+            demand.session_epoch = "local";
+            demand.message_id = ++gui_control_message_id;
+            demand.sent_at_ms = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
+            demand.navigation_preview_version = 1;
+            demand.navigation_preview_visible = visible;
+            QString error;
+            if (controller.send_control_message(demand, &error)) {
+                reported_navigation_visibility = visible;
+                redclaw::diag::record_peer_event(
+                    redclaw::diag::PeerEvent::kOverviewVisibility, demand.message_id, 0, visible);
+            }
+        }
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (desktop_navigation_panel->local_preview_due(now)) {
+            auto overview = playback_window_canvas->navigation_preview();
+            if (!overview.isNull()) {
+                const auto size = overview.size();
+                desktop_navigation_panel->publish_local_preview(std::move(overview), now);
+                redclaw::diag::record_peer_event(redclaw::diag::PeerEvent::kLocalOverview,
+                    latest_presented_frame_id, 0, size.width(), size.height());
+            }
+        }
+    }
   });
   displayable_feedback_timer->start();
 #endif
@@ -4425,11 +4456,32 @@ bool launch_gui_shell(
                 control.desktop_displays, control.display_catalog_revision,
                 control.capture_region_command_version);
             desktop_navigation_panel->set_transport_available(true);
+#if defined(_WIN32)
+            desktop_navigation_panel->observe_preview_source(control);
+            reported_navigation_visibility.reset();
+#ifndef NDEBUG
+            if (gui_auto_start.enable_debug_control && gui_auto_start.role == "controller"
+                && qEnvironmentVariableIsSet("REDCLAW_QA_TIMELINE_V1")) {
+                const auto mode = qEnvironmentVariable("REDCLAW_QA_OVERVIEW");
+                if (mode == "overview" || mode == "cropvisible") {
+                    task_workspace->set_task_visible(DesktopTask::kNavigation, true);
+                }
+                if ((mode == "crophidden" || mode == "cropvisible")
+                    && control.region_left == 0 && control.region_right == 65535
+                    && !desktop_navigation_panel->pending_region_revision()) {
+                    desktop_navigation_panel->request_test_region();
+                }
+            }
+#endif
+#endif
             return;
           }
           if (control.type
               == redclaw::protocol::StreamControlMessageTypeV1::kCaptureRegionApplied) {
             desktop_navigation_panel->apply_region_applied(control);
+            redclaw::diag::record_peer_event(redclaw::diag::PeerEvent::kOverviewRegion,
+                control.capture_region_revision, 0, control.region_left, control.region_top,
+                control.region_right, control.region_bottom);
 #if defined(_WIN32) && !defined(NDEBUG)
             if (qa_input_probe) qa_input_probe->set_region(control);
 #endif

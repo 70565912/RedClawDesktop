@@ -282,6 +282,68 @@ class D3D11PlaybackWidget final : public QWidget, public PlaybackCanvas {
     return device_.Get();
   }
 
+    QImage navigation_preview() override {
+        if (!frame_has_presented_ || !context_ || !device_) {
+            return {};
+        }
+        const bool native = retained_surface_.d3d11_surface != nullptr;
+        if (!native && !cpu_frame_.srv) {
+            return {};
+        }
+        const auto& picture = retained_surface_;
+        const int w = native ? (picture.content_rect_width ? picture.content_rect_width : picture.width)
+                             : cpu_frame_.width;
+        const int h = native ? (picture.content_rect_height ? picture.content_rect_height : picture.height)
+                             : cpu_frame_.height;
+        const QSize size = QSize(w, h).scaled(320, 320, Qt::KeepAspectRatio);
+        if (size.isEmpty()) {
+            return {};
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(size.width());
+        desc.Height = static_cast<UINT>(size.height());
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET;
+        ComPtr<ID3D11Texture2D> overview_texture;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &overview_texture))) {
+            return {};
+        }
+        if (native) {
+            if (present_d3d11_surface(picture, nullptr, false, overview_texture.Get(), size)
+                != PresentOutcome::kPresented) {
+                return {};
+            }
+        } else {
+            ComPtr<ID3D11RenderTargetView> target;
+            if (FAILED(device_->CreateRenderTargetView(overview_texture.Get(), nullptr, &target))) {
+                return {};
+            }
+            draw_texture(cpu_frame_, target.Get(), size);
+            context_->OMSetRenderTargets(0, nullptr, nullptr);
+        }
+        // Read back only the bounded image. Never retain a second decode
+        // lease or sample a swap-chain buffer after Present.
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        ComPtr<ID3D11Texture2D> staging;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &staging))) {
+            return {};
+        }
+        context_->CopyResource(staging.Get(), overview_texture.Get());
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+            return {};
+        }
+        QImage preview = QImage(static_cast<const uchar*>(mapped.pData),
+            size.width(), size.height(), mapped.RowPitch, QImage::Format_RGB32).copy();
+        context_->Unmap(staging.Get(), 0);
+        return preview;
+    }
+
   PresentOutcome present_frame(const DirectFrameData& frame, QString* error_detail) override {
     if (!presentation_allowed()) {
       if (error_detail != nullptr) error_detail->clear();
@@ -1161,7 +1223,11 @@ class D3D11PlaybackWidget final : public QWidget, public PlaybackCanvas {
   }
 
   PresentOutcome present_d3d11_surface(
-      const DirectFrameData& frame, QString* error_detail, bool redraw = false) {
+      const DirectFrameData& frame,
+      QString* error_detail,
+      bool redraw = false,
+      ID3D11Texture2D* overview = nullptr,
+      QSize overview_size = {}) {
     GuiLatencyScope preparation(GuiStage::kPresentPrepare);
     const auto& surface = frame.d3d11_surface;
     const bool shared = surface && surface->shared_handle != nullptr;
@@ -1174,7 +1240,16 @@ class D3D11PlaybackWidget final : public QWidget, public PlaybackCanvas {
     if (!ensure_video_processor(frame.width, frame.height, error_detail)) {
       return PresentOutcome::kFailed;
     }
-    ID3D11VideoProcessorOutputView* output_view = video_output_view(error_detail);
+    ComPtr<ID3D11VideoProcessorOutputView> preview_view;
+    if (overview) {
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc{};
+        desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (FAILED(video_device_->CreateVideoProcessorOutputView(
+                overview, video_processor_enumerator_.Get(), &desc, &preview_view))) {
+            return PresentOutcome::kFailed;
+        }
+    }
+    auto* output_view = overview ? preview_view.Get() : video_output_view(error_detail);
     if (output_view == nullptr) {
       return PresentOutcome::kFailed;
     }
@@ -1197,8 +1272,10 @@ class D3D11PlaybackWidget final : public QWidget, public PlaybackCanvas {
         ? frame.height : frame.content_rect_height);
     const RECT source_rect{
         source_x, source_y, source_x + source_width, source_y + source_height};
-    const int output_width = std::max(1, video_output_size_.width());
-    const int output_height = std::max(1, video_output_size_.height());
+    const QSize target_size = overview ? overview_size : video_output_size_;
+    const int output_width = std::max(1, target_size.width());
+    const int output_height = std::max(1, target_size.height());
+
     const double scale = std::min(
         static_cast<double>(output_width) / source_width,
         static_cast<double>(output_height) / source_height);
@@ -1284,6 +1361,9 @@ class D3D11PlaybackWidget final : public QWidget, public PlaybackCanvas {
       return PresentOutcome::kFailed;
     }
 
+    if (overview) {
+        return PresentOutcome::kPresented;
+    }
     return present_swap_chain(redraw ? 0 : DXGI_PRESENT_DO_NOT_WAIT, error_detail, redraw);
   }
 
@@ -1446,15 +1526,13 @@ class D3D11PlaybackWidget final : public QWidget, public PlaybackCanvas {
     return ensure_swap_chain(error_detail);
   }
 
-  void update_vertices(const CpuPicture& frame) {
+  void update_vertices(const CpuPicture& frame, const QSize& size) {
     if (!vertex_buffer_ || frame.width == 0 || frame.height == 0 || width() <= 0 || height() <= 0) {
       return;
     }
 
-    // Use physical pixels so the letterbox/pillarbox geometry is correct on
-    // high-DPI displays where logical and physical dimensions diverge.
-    const int phys_w = qRound(width()  * devicePixelRatioF());
-    const int phys_h = qRound(height() * devicePixelRatioF());
+    const int phys_w = size.width();
+    const int phys_h = size.height();
     const float widget_aspect = static_cast<float>(phys_w) / static_cast<float>(phys_h);
     const float frame_aspect  = static_cast<float>(frame.width) / static_cast<float>(frame.height);
     float x = 1.0F;
@@ -1481,28 +1559,19 @@ class D3D11PlaybackWidget final : public QWidget, public PlaybackCanvas {
     }
   }
 
-  PresentOutcome render(const CpuPicture& frame, QString* error_detail, bool redraw = false) {
-    if (!presentation_allowed()) return PresentOutcome::kBusyDrop;
-    GuiLatencyScope preparation(GuiStage::kPresentPrepare);
-    if (!context_ || !swap_chain_ || !render_target_ || !frame.srv) {
-      if (error_detail) *error_detail = "CPU-transfer presentation resources are unavailable";
-      return PresentOutcome::kFailed;
-    }
+  void draw_texture(const CpuPicture& frame, ID3D11RenderTargetView* target, const QSize& size) {
+    update_vertices(frame, size);
+    context_->ClearRenderTargetView(target, desktop_theme::kCanvasClear.data());
 
-    update_vertices(frame);
-    context_->ClearRenderTargetView(render_target_.Get(), desktop_theme::kCanvasClear.data());
-
-    // Use physical pixel dimensions so the viewport matches the actual DXGI
-    // back-buffer size on high-DPI displays (e.g. 125 % / 150 % scaling).
-    const int phys_w = qRound(width()  * devicePixelRatioF());
-    const int phys_h = qRound(height() * devicePixelRatioF());
+    const int phys_w = size.width();
+    const int phys_h = size.height();
     D3D11_VIEWPORT viewport{};
     viewport.Width    = static_cast<FLOAT>(std::max(1, phys_w));
     viewport.Height   = static_cast<FLOAT>(std::max(1, phys_h));
     viewport.MinDepth = 0.0F;
     viewport.MaxDepth = 1.0F;
     context_->RSSetViewports(1, &viewport);
-    context_->OMSetRenderTargets(1, render_target_.GetAddressOf(), nullptr);
+    context_->OMSetRenderTargets(1, &target, nullptr);
 
     constexpr UINT stride = sizeof(Vertex);
     constexpr UINT offset = 0;
@@ -1519,6 +1588,18 @@ class D3D11PlaybackWidget final : public QWidget, public PlaybackCanvas {
 
     ID3D11ShaderResourceView* null_srv = nullptr;
     context_->PSSetShaderResources(0, 1, &null_srv);
+  }
+
+  PresentOutcome render(const CpuPicture& frame, QString* error_detail, bool redraw = false) {
+    if (!presentation_allowed()) return PresentOutcome::kBusyDrop;
+    GuiLatencyScope preparation(GuiStage::kPresentPrepare);
+    if (!context_ || !swap_chain_ || !render_target_ || !frame.srv) {
+      if (error_detail) *error_detail = "CPU-transfer presentation resources are unavailable";
+      return PresentOutcome::kFailed;
+    }
+
+    draw_texture(frame, render_target_.Get(),
+        QSize(qRound(width() * devicePixelRatioF()), qRound(height() * devicePixelRatioF())));
     // Present(0, …): no vsync wait – frame delivery rate drives the refresh.
     preparation.finish();
     return present_swap_chain(0, error_detail, redraw);

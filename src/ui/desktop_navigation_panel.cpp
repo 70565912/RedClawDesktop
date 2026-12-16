@@ -90,6 +90,17 @@ class NavigationSelectionWidget final : public QWidget {
     }
   }
 
+    void set_local_thumbnail(QImage image) {
+        memories_[display_id_].thumbnail = std::move(image);
+        update();
+    }
+
+#ifndef NDEBUG
+    void select_test_region() {
+        memories_[display_id_].region = QRectF(.25, .25, .50, .50);
+    }
+#endif
+
   void reset_session() {
     if (dragging_) releaseMouse();
     dragging_ = false;
@@ -383,10 +394,80 @@ void DesktopNavigationPanel::set_display_catalog(
   status_label_->setText(transport_available_ ? ready_navigation_text(displays_.size()) : QString::fromUtf8("等待导航通道"));
 }
 
+void DesktopNavigationPanel::observe_preview_source(
+    const redclaw::protocol::StreamControlMessageV1& catalog) {
+    if (catalog.display_catalog_revision != catalog_revision_ || pending_region_revision_
+        || catalog.capture_region_revision < preview_region_) {
+        return;
+    }
+    preview_supported_ = catalog.navigation_preview_version == 1;
+    if (!preview_supported_) {
+        return;
+    }
+    const auto id = QString::fromStdString(catalog.display_id);
+    const auto found = std::find_if(displays_.begin(), displays_.end(), [&](const auto& display) {
+        return QString::fromStdString(display.display_id) == id;
+    });
+    if (found == displays_.end() || !catalog.capture_region_revision
+        || catalog.region_left >= catalog.region_right || catalog.region_top >= catalog.region_bottom) {
+        full_display_ = false;
+        return;
+    }
+    select_display(static_cast<int>(found - displays_.begin()), false);
+    confirmed_display_id_ = id;
+    confirmed_by_host_ = true;
+    preview_region_ = catalog.capture_region_revision;
+    full_display_ = !catalog.region_left && !catalog.region_top
+        && catalog.region_right == 65535 && catalog.region_bottom == 65535;
+    selection_widget_->set_confirmed_region(QRectF(
+        catalog.region_left / 65535., catalog.region_top / 65535.,
+        (catalog.region_right - catalog.region_left) / 65535.,
+        (catalog.region_bottom - catalog.region_top) / 65535.));
+    sampled_id_ = 0;
+    observe_capture_region_revision(preview_region_);
+}
+
+void DesktopNavigationPanel::presented(std::uint64_t frame_id, std::uint64_t region_revision) {
+    presented_id_ = frame_id;
+    presented_region_ = region_revision;
+}
+
+bool DesktopNavigationPanel::overview_visible() const {
+    return transport_available_ && isVisible() && !window()->isMinimized();
+}
+
+bool DesktopNavigationPanel::local_preview_due(qint64 now_ms) const {
+    return preview_supported_ && full_display_ && overview_visible()
+        && confirmed_display_id_ == selected_display_id() && !pending_region_revision_
+        && preview_region_ && presented_region_ == preview_region_
+        && presented_id_ && sampled_id_ != presented_id_
+        && (!sampled_id_ || now_ms - sampled_at_ms_ >= 1000);
+}
+
+void DesktopNavigationPanel::publish_local_preview(QImage image, qint64 now_ms) {
+    if (image.isNull() || !local_preview_due(now_ms)) {
+        return;
+    }
+    sampled_id_ = presented_id_;
+    sampled_at_ms_ = now_ms;
+    selection_widget_->set_local_thumbnail(std::move(image));
+}
+
+#ifndef NDEBUG
+void DesktopNavigationPanel::request_test_region() {
+    selection_widget_->select_test_region();
+    commit_current_selection();
+}
+#endif
+
 void DesktopNavigationPanel::set_thumbnail(
     const std::string& display_id,
     const QImage& thumbnail,
     std::uint64_t thumbnail_revision) {
+    if (preview_supported_ && (full_display_ || !overview_visible()
+        || QString::fromStdString(display_id) != confirmed_display_id_)) {
+        return;
+    }
   selection_widget_->set_thumbnail(
       QString::fromStdString(display_id), thumbnail, thumbnail_revision);
 }
@@ -411,6 +492,10 @@ void DesktopNavigationPanel::apply_region_applied(
       static_cast<qreal>(message.region_top) / 65535.0,
       static_cast<qreal>(message.region_right - message.region_left) / 65535.0,
       static_cast<qreal>(message.region_bottom - message.region_top) / 65535.0);
+    preview_region_ = message.capture_region_revision;
+    full_display_ = !message.region_left && !message.region_top
+        && message.region_right == 65535 && message.region_bottom == 65535;
+    sampled_id_ = 0;
   selection_widget_->set_confirmed_region(confirmed);
   confirmed_display_id_ = QString::fromStdString(message.display_id);
   confirmed_by_host_ = true;
@@ -436,6 +521,12 @@ void DesktopNavigationPanel::set_transport_available(bool available) {
     pending_region_revision_ = 0;
     next_region_revision_ = 2;
     confirmed_by_host_ = false;
+    preview_supported_ = false;
+    full_display_ = false;
+    preview_region_ = 0;
+    presented_region_ = 0;
+    sampled_id_ = 0;
+    presented_id_ = 0;
     selection_widget_->reset_session();
   }
   transport_available_ = available;
@@ -468,6 +559,9 @@ std::uint64_t DesktopNavigationPanel::pending_region_revision() const {
 QJsonObject DesktopNavigationPanel::diagnostic_snapshot() const {
   auto snapshot = selection_widget_->thumbnail_snapshot();
   snapshot.insert("version", 1);
+    snapshot.insert("local_preview_frame", qint64(sampled_id_));
+    snapshot.insert("preview_capability", preview_supported_);
+    snapshot.insert("full_display", full_display_);
   snapshot.insert("display_id", selected_display_id());
   snapshot.insert("catalog_revision", qint64(catalog_revision_));
   snapshot.insert("capture_region_command_version", int(command_version_));

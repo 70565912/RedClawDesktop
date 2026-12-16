@@ -2838,6 +2838,7 @@ int run_runtime_mode(
     redclaw::capture::CaptureRegionSelection stream_capture_region_rollback_region;
     std::uint64_t stream_capture_region_revision = 1;
     std::uint64_t stream_navigation_catalog_revision = 1;
+    std::atomic_bool local_navigation_visible{false};
     std::uint64_t stream_last_display_catalog_check_ms = 0;
     redclaw::protocol::StreamControlMessageV1 stream_receiver_stats_snapshot;
     std::uint64_t stream_received_wire_bytes = 0;
@@ -3405,6 +3406,10 @@ int run_runtime_mode(
         if (options.role == RuntimeRole::kController
             && (message.type == redclaw::protocol::StreamControlMessageTypeV1::kHello
                 || message.type == redclaw::protocol::StreamControlMessageTypeV1::kCapabilities)) {
+            if (!options.stream_navigation_pipe.empty()) {
+                message.navigation_preview_version = 1;
+                message.navigation_preview_visible = local_navigation_visible.load();
+            }
             redclaw::protocol::stamp_video_decode_capabilities(
                 message, local_video_decode, local_video_codec_change_reason);
         }
@@ -3489,7 +3494,9 @@ int run_runtime_mode(
             [](std::string_view line) { std::cout << "Runtime " << line << '\n'; }
         }, !options.disable_system_clipboard);
 
+    using NavigationDemand = redclaw::runtime::NavigationThumbnailWorker::Demand;
     redclaw::runtime::NavigationThumbnailWorker navigation_thumbnails(desktop_video && options.role == RuntimeRole::kHost);
+    navigation_thumbnails.set_demand(NavigationDemand::kHidden);
     redclaw::runtime::AudioStreamRuntime audio_runtime(
         options.role == RuntimeRole::kHost,
         [&ice_wrapper](std::span<const std::uint8_t> packet) {
@@ -3682,6 +3689,18 @@ int run_runtime_mode(
             redclaw::protocol::StreamControlMessageTypeV1::kDesktopDisplayCatalog);
         catalog.display_catalog_revision = stream_navigation_catalog_revision;
         catalog.capture_region_command_version = redclaw::protocol::kCaptureRegionCommandVersion;
+        {
+            std::lock_guard<std::mutex> lock(callback_mutex);
+            if (stream_selected_display) {
+                catalog.navigation_preview_version = 1;
+                catalog.display_id = stream_selected_display->id;
+                catalog.capture_region_revision = stream_active_capture_region.revision;
+                catalog.region_left = stream_active_capture_region.left;
+                catalog.region_top = stream_active_capture_region.top;
+                catalog.region_right = stream_active_capture_region.right;
+                catalog.region_bottom = stream_active_capture_region.bottom;
+            }
+        }
         catalog.desktop_displays.reserve(stream_capture_displays.size());
         for (const auto& display : stream_capture_displays) {
             catalog.desktop_displays.push_back({
@@ -4544,6 +4563,7 @@ int run_runtime_mode(
                 stream_media_channel_open = false;
             } else if (kind == redclaw::net::DataChannelKind::kControl) {
                 stream_control_channel_open = false;
+                navigation_thumbnails.set_demand(NavigationDemand::kHidden);
                 stream_qa_pending_incomplete_feedback.reset();
             }
             stream_required_channels_ready = false;
@@ -4985,6 +5005,14 @@ int run_runtime_mode(
 
             if (control.type == redclaw::protocol::StreamControlMessageTypeV1::kHello
                 || control.type == redclaw::protocol::StreamControlMessageTypeV1::kCapabilities) {
+                if (options.role == RuntimeRole::kHost
+                    && (control.type == redclaw::protocol::StreamControlMessageTypeV1::kHello
+                        || control.navigation_preview_version == 1)) {
+                    navigation_thumbnails.set_demand(control.navigation_preview_version != 1
+                        ? NavigationDemand::kLegacy
+                        : control.navigation_preview_visible
+                            ? NavigationDemand::kVisible : NavigationDemand::kHidden);
+                }
                 peer_capture_status_version.store(control.capture_status_version >= 1 ? 1U : 0U);
                 terminal_bridge.peer_capability(control.terminal_version, control.session_epoch);
                 transfer_bridge.peer_capability(control.file_transfer_version, control.session_epoch, control.clipboard_version);
@@ -7984,7 +8012,11 @@ int run_runtime_mode(
             }
             if (command.type == redclaw::protocol::StreamControlMessageTypeV1::kCapabilities) {
                 if (options.role == RuntimeRole::kController) {
-                    audio_runtime.set_playback_requested(command.audio_playback_requested);
+                    if (command.navigation_preview_version == 1) {
+                        local_navigation_visible.store(command.navigation_preview_visible);
+                    } else {
+                        audio_runtime.set_playback_requested(command.audio_playback_requested);
+                    }
                     auto outbound = make_local_capabilities();
                     bool control_open = false;
                     {
@@ -8998,6 +9030,8 @@ int run_runtime_mode(
                 signal_snapshot_dirty = false;
                 stream_media_channel_open = false;
                 stream_control_channel_open = false;
+                navigation_thumbnails.set_demand(NavigationDemand::kHidden);
+                local_navigation_visible.store(false);
                 stream_agent_channel_open = false;
                 stream_navigation_channel_open = false;
                 navigation_thumbnails.set_sender({});

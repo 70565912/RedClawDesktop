@@ -27,6 +27,10 @@ class QtPlaybackWidget final : public QWidget, public PlaybackCanvas {
     update();
   }
 
+    QImage navigation_preview() override {
+        return current_image_.scaled(320, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    }
+
   PresentOutcome present_frame(const DirectFrameData& frame, QString* error_detail) override {
     if (frame.width == 0 || frame.height == 0 || frame.pixels.empty()) {
       if (error_detail != nullptr) {

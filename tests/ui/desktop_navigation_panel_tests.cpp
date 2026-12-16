@@ -61,6 +61,37 @@ redclaw::protocol::StreamControlMessageV1 region_message(
   return message;
 }
 
+TEST(DesktopNavigationPanelTests, SamplesPresentedFullPictureOnlyOncePerSecond) {
+    redclaw::ui::DesktopNavigationPanel panel;
+    panel.set_display_catalog(displays(), 1);
+    panel.set_transport_available(true);
+    auto catalog = region_message(
+        redclaw::protocol::StreamControlMessageTypeV1::kDesktopDisplayCatalog,
+        "display-a", 3);
+    catalog.navigation_preview_version = 1;
+    catalog.display_catalog_revision = 1;
+    panel.observe_preview_source(catalog);
+    panel.presented(12, 3);
+    EXPECT_FALSE(panel.local_preview_due(100));
+    panel.show();
+    ASSERT_TRUE(panel.local_preview_due(100));
+    QImage preview(320, 180, QImage::Format_RGB32);
+    preview.fill(Qt::blue);
+    panel.publish_local_preview(preview, 100);
+    EXPECT_FALSE(panel.local_preview_due(2000));
+    panel.presented(13, 3);
+    EXPECT_FALSE(panel.local_preview_due(1099));
+    EXPECT_TRUE(panel.local_preview_due(1100));
+    panel.presented(14, 4);
+    EXPECT_FALSE(panel.local_preview_due(2100));
+    catalog.region_right = 32768;
+    catalog.capture_region_revision = 4;
+    panel.observe_preview_source(catalog);
+    EXPECT_FALSE(panel.local_preview_due(2100));
+    panel.set_transport_available(false);
+    EXPECT_FALSE(panel.negotiated_preview());
+}
+
 TEST(DesktopNavigationPanelTests, SwitchFailureReturnsToConfirmedDisplay) {
   redclaw::ui::DesktopNavigationPanel panel;
   panel.set_display_catalog(displays(), 1);
