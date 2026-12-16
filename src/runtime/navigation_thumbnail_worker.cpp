@@ -38,7 +38,7 @@ public:
         if (enabled) worker = std::thread([this, encode = std::move(encode)] { run(encode); });
     }
     bool due(std::uint64_t now_ms) const {
-        return running && sender && demand != Demand::kHidden
+        return running && sender && demand == Demand::kLegacy
             && (!last_prepare_ms || now_ms >= *last_prepare_ms + 1000);
     }
     void invalidate_locked() {
@@ -139,12 +139,6 @@ void NavigationThumbnailWorker::submit(const capture::CapturedFrame& frame, cons
     {
         std::lock_guard lock(impl_->mutex);
         if (!impl_->due(now_ms)) return;
-        const auto& region = frame.source_region;
-        const bool cropped = region.width && region.height
-            && (region.x || region.y || region.width != frame.width || region.height != frame.height);
-        if (impl_->demand == Demand::kVisible && !cropped) {
-            return;
-        }
         impl_->last_prepare_ms = now_ms;
         job.generation = impl_->generation;
         job.revision = ++impl_->revision;

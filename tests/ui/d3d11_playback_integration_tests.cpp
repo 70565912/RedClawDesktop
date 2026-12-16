@@ -368,6 +368,30 @@ TEST(D3D11Playback, NativeVisibilityBeforeFirstShowDoesNotLeaveAnEmptyLayoutCach
                                        qRound(window.height() * window.devicePixelRatioF())));
 }
 
+TEST(D3D11Playback, OverviewSamplesContentWithoutWindowBarsAndClearsOnReset) {
+    const auto renderer = redclaw::ui::try_create_d3d11_playback_renderer(nullptr);
+    ASSERT_NE(renderer.widget, nullptr);
+    std::unique_ptr<QWidget> owner(renderer.widget);
+    owner->resize(680, 490);
+    owner->show();
+    QCoreApplication::processEvents();
+    EXPECT_TRUE(renderer.canvas->navigation_preview().isNull());
+
+    QImage screen(640, 360, QImage::Format_RGB32);
+    const QColor expected(217, 53, 12);
+    screen.fill(expected);
+    QString error;
+    ASSERT_EQ(renderer.canvas->present_image(screen, &error), redclaw::ui::PresentOutcome::kPresented)
+        << error.toStdString();
+    const auto overview = renderer.canvas->navigation_preview();
+    ASSERT_EQ(overview.size(), QSize(320, 180));
+    for (const QPoint p : {QPoint(1, 1), QPoint(319, 179), QPoint(160, 90)}) {
+        EXPECT_EQ(overview.pixelColor(p), expected);
+    }
+    renderer.canvas->clear_frame();
+    EXPECT_TRUE(renderer.canvas->navigation_preview().isNull());
+}
+
 TEST(D3D11Playback, NewFramesDuringDeferredGeometryUseTheActualOutputResource) {
     const auto renderer = redclaw::ui::try_create_d3d11_playback_renderer(nullptr);
     ASSERT_NE(renderer.widget, nullptr);
@@ -389,6 +413,7 @@ TEST(D3D11Playback, NewFramesDuringDeferredGeometryUseTheActualOutputResource) {
     frame.d3d11_surface->device = device; frame.d3d11_surface->texture = texture.Get();
     frame.d3d11_surface->array_slice = 1; frame.d3d11_surface->dxgi_format = DXGI_FORMAT_NV12;
     ASSERT_NE(renderer.canvas->present_frame(frame, &error), redclaw::ui::PresentOutcome::kFailed) << error.toStdString();
+    EXPECT_EQ(renderer.canvas->navigation_preview().size(), QSize(320, 180));
     renderer.canvas->set_geometry_transaction_active(true);
     owner->resize(1000, 700); QCoreApplication::processEvents();
     error.clear();

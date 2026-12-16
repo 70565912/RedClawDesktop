@@ -34,7 +34,7 @@ env:
   # Each reference and each replay gets a fresh peer session on the same two builds.
   DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'cap ref1100 ref840 ref1000 curve curve2 curve3 varying scenes' || inputs.profile }}
   # Extra pairs are recorded separately from the unchanged acceptance list.
-  NAVIGATION_PROFILES: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[navigation-study]') && 'overview crophidden cropvisible' || '' }}
+  NAVIGATION_PROFILES: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[navigation-study]') && 'overview' || '' }}
 
 jobs:
   desktop-probe:
@@ -303,7 +303,7 @@ jobs:
           }
           if ($failed) { throw "Failed desktop scenarios $failed" }
 
-      - name: Compare full display and cropped navigation using the cap fixture
+      - name: Verify local full display navigation using the cap fixture
         if: always() && !cancelled() && matrix.lane != 'loopback' && env.NAVIGATION_PROFILES != '' && steps.cap.outcome == 'success'
         shell: pwsh
         env:

@@ -3966,6 +3966,7 @@ bool launch_gui_shell(
 
 #if defined(_WIN32)
     std::optional<bool> reported_navigation_visibility;
+    std::uint64_t overview_visibility_event = 0;
     auto* displayable_feedback_timer = new QTimer(session_page);
   displayable_feedback_timer->setInterval(250);
   QObject::connect(displayable_feedback_timer, &QTimer::timeout, [&]() {
@@ -3981,19 +3982,9 @@ bool launch_gui_shell(
     if (desktop_navigation_panel->negotiated_preview()) {
         const bool visible = desktop_navigation_panel->overview_visible();
         if (reported_navigation_visibility != visible) {
-            redclaw::protocol::StreamControlMessageV1 demand;
-            demand.type = redclaw::protocol::StreamControlMessageTypeV1::kCapabilities;
-            demand.session_epoch = "local";
-            demand.message_id = ++gui_control_message_id;
-            demand.sent_at_ms = static_cast<std::uint64_t>(QDateTime::currentMSecsSinceEpoch());
-            demand.navigation_preview_version = 1;
-            demand.navigation_preview_visible = visible;
-            QString error;
-            if (controller.send_control_message(demand, &error)) {
-                reported_navigation_visibility = visible;
-                redclaw::diag::record_peer_event(
-                    redclaw::diag::PeerEvent::kOverviewVisibility, demand.message_id, 0, visible);
-            }
+            reported_navigation_visibility = visible;
+            redclaw::diag::record_peer_event(
+                redclaw::diag::PeerEvent::kOverviewVisibility, ++overview_visibility_event, 0, visible);
         }
         const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -4462,14 +4453,8 @@ bool launch_gui_shell(
 #ifndef NDEBUG
             if (gui_auto_start.enable_debug_control && gui_auto_start.role == "controller"
                 && qEnvironmentVariableIsSet("REDCLAW_QA_TIMELINE_V1")) {
-                const auto mode = qEnvironmentVariable("REDCLAW_QA_OVERVIEW");
-                if (mode == "overview" || mode == "cropvisible") {
+                if (qEnvironmentVariable("REDCLAW_QA_OVERVIEW") == "overview") {
                     task_workspace->set_task_visible(DesktopTask::kNavigation, true);
-                }
-                if ((mode == "crophidden" || mode == "cropvisible")
-                    && control.region_left == 0 && control.region_right == 65535
-                    && !desktop_navigation_panel->pending_region_revision()) {
-                    desktop_navigation_panel->request_test_region();
                 }
             }
 #endif

@@ -5,26 +5,18 @@
 #include <QHash>
 #include <QHBoxLayout>
 #include <QLabel>
-#include <QLineF>
-#include <QMouseEvent>
 #include <QPainter>
-#include <QResizeEvent>
 #include <QToolButton>
 #include <QScrollArea>
 #include <QVBoxLayout>
 
 #include <algorithm>
-#include <array>
-#include <cmath>
 
 namespace redclaw::ui {
 namespace {
 
-constexpr qreal kHandleRadius = 10.0;
-constexpr qreal kVerticalHandleMargin = 12.0;
-
 QString ready_navigation_text(std::size_t count) {
-  return count == 1 ? QString::fromUtf8("1 个显示器 · 拖动预览调整范围")
+  return count == 1 ? QString::fromUtf8("1 个显示器 · 完整桌面")
       : QString::fromUtf8("%1 个显示器 · 点击上方切换").arg(count);
 }
 
@@ -41,42 +33,25 @@ QIcon display_icon(const redclaw::protocol::DesktopDisplayV1& display) {
 }
 
 struct DisplayMemory {
-  QRectF region{0.0, 0.0, 1.0, 1.0};
-  QRectF confirmed_region{0.0, 0.0, 1.0, 1.0};
   QImage thumbnail;
   std::uint64_t thumbnail_revision = 0;
 };
 
-QRectF clamp_region(QRectF region, qreal min_width, qreal min_height) {
-  region = region.normalized();
-  region.setWidth(std::clamp(region.width(), min_width, 1.0));
-  region.setHeight(std::clamp(region.height(), min_height, 1.0));
-  region.moveLeft(std::clamp(region.left(), 0.0, 1.0 - region.width()));
-  region.moveTop(std::clamp(region.top(), 0.0, 1.0 - region.height()));
-  return region;
-}
-
 }  // namespace
 
-class NavigationSelectionWidget final : public QWidget {
- public:
-  explicit NavigationSelectionWidget(DesktopNavigationPanel* panel)
-      : QWidget(panel), panel_(panel) {
-    setMinimumHeight(150);
-    setObjectName("desktopNavigationSelection");
-    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-    setMouseTracking(true);
-    setFocusPolicy(Qt::StrongFocus);
-  }
-
-  void set_display(QString id, QSize source_size) {
-    display_id_ = std::move(id);
-    source_size_ = source_size;
-    if (!memories_.contains(display_id_)) {
-      memories_.insert(display_id_, DisplayMemory{});
+class NavigationPreviewWidget final : public QWidget {
+public:
+    explicit NavigationPreviewWidget(QWidget* parent)
+        : QWidget(parent) {
+        setMinimumHeight(150);
+        setObjectName("desktopNavigationSelection");
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
     }
-    update();
-  }
+
+    void set_display(QString id) {
+        display_id_ = std::move(id);
+        update();
+    }
 
   void set_thumbnail(const QString& id, const QImage& image, std::uint64_t revision) {
     auto& memory = memories_[id];
@@ -95,46 +70,16 @@ class NavigationSelectionWidget final : public QWidget {
         update();
     }
 
-#ifndef NDEBUG
-    void select_test_region() {
-        memories_[display_id_].region = QRectF(.25, .25, .50, .50);
+    void reset_session() {
+        memories_.clear();
+        update();
     }
-#endif
-
-  void reset_session() {
-    if (dragging_) releaseMouse();
-    dragging_ = false;
-    drag_mode_ = DragMode::kNone;
-    for (auto& memory : memories_) {
-      memory.thumbnail = {};
-      memory.thumbnail_revision = 0;
-      memory.region = memory.confirmed_region;
-    }
-    update();
-  }
-
-  [[nodiscard]] QRectF region() const {
-    return memories_.value(display_id_).region;
-  }
 
   [[nodiscard]] QJsonObject thumbnail_snapshot() const {
     const auto memory = memories_.value(display_id_);
     return {{"thumbnail_revision", qint64(memory.thumbnail_revision)},
             {"thumbnail_width", memory.thumbnail.width()},
             {"thumbnail_height", memory.thumbnail.height()}};
-  }
-
-  void set_confirmed_region(const QRectF& region) {
-    auto& memory = memories_[display_id_];
-    memory.region = region;
-    memory.confirmed_region = region;
-    update();
-  }
-
-  void rollback() {
-    auto& memory = memories_[display_id_];
-    memory.region = memory.confirmed_region;
-    update();
   }
 
  protected:
@@ -147,153 +92,15 @@ class NavigationSelectionWidget final : public QWidget {
       painter.drawText(rect(), Qt::AlignCenter, QString::fromUtf8("正在等待桌面预览…"));
       return;
     }
-    const QRectF content = content_rect(memory.thumbnail.size());
+    const QSize scaled = memory.thumbnail.size().scaled(size(), Qt::KeepAspectRatio);
+    QRect content(QPoint(), scaled);
+    content.moveCenter(rect().center());
     painter.drawImage(content, memory.thumbnail);
-    painter.setPen(QPen(QColor(56, 189, 248), 2.0));
-    painter.setBrush(QColor(14, 165, 233, 38));
-    const QRectF selection = normalized_to_widget(memory.region, content);
-    painter.drawRect(selection);
-    painter.setBrush(QColor(224, 242, 254));
-    for (const QPointF& point : handle_points(selection)) {
-      painter.drawRect(QRectF(point.x() - 3, point.y() - 3, 6, 6));
-    }
   }
 
-  void mousePressEvent(QMouseEvent* event) override {
-    if (event->button() != Qt::LeftButton || display_id_.isEmpty()) {
-      return;
-    }
-    const auto memory = memories_.value(display_id_);
-    if (memory.thumbnail.isNull()) {
-      return;
-    }
-    setFocus(Qt::MouseFocusReason);
-    drag_content_rect_ = content_rect(memory.thumbnail.size());
-    if (!drag_content_rect_.contains(event->position())) {
-      return;
-    }
-    drag_start_ = widget_to_normalized(event->position(), drag_content_rect_);
-    drag_region_ = memory.region;
-    drag_mode_ = hit_test(event->position(), normalized_to_widget(drag_region_, drag_content_rect_));
-    dragging_ = drag_mode_ != DragMode::kNone;
-    if (dragging_) {
-      grabMouse();
-    }
-  }
-
-  void mouseMoveEvent(QMouseEvent* event) override {
-    if (!dragging_) {
-      return;
-    }
-    const QPointF current = widget_to_normalized(event->position(), drag_content_rect_);
-    const QPointF delta = current - drag_start_;
-    QRectF next = drag_region_;
-    if (drag_mode_ == DragMode::kMove) {
-      next.moveTopLeft(drag_region_.topLeft() + delta);
-    } else {
-      if (has_left(drag_mode_)) next.setLeft(drag_region_.left() + delta.x());
-      if (has_right(drag_mode_)) next.setRight(drag_region_.right() + delta.x());
-      if (has_top(drag_mode_)) next.setTop(drag_region_.top() + delta.y());
-      if (has_bottom(drag_mode_)) next.setBottom(drag_region_.bottom() + delta.y());
-    }
-    const qreal min_width = source_size_.width() > 0
-        ? std::min(1.0, 64.0 / source_size_.width()) : 1.0;
-    const qreal min_height = source_size_.height() > 0
-        ? std::min(1.0, 64.0 / source_size_.height()) : 1.0;
-    memories_[display_id_].region = clamp_region(next, min_width, min_height);
-    update();
-  }
-
-  void mouseReleaseEvent(QMouseEvent* event) override {
-    if (event->button() != Qt::LeftButton || !dragging_) {
-      return;
-    }
-    dragging_ = false;
-    drag_mode_ = DragMode::kNone;
-    releaseMouse();
-    panel_->commit_current_selection();
-  }
-
- private:
-  enum class DragMode {
-    kNone, kMove, kLeft, kRight, kTop, kBottom,
-    kTopLeft, kTopRight, kBottomLeft, kBottomRight,
-  };
-
-  [[nodiscard]] QRectF content_rect(const QSize& image_size) const {
-    if (image_size.isEmpty()) return {};
-    QRectF bounds(rect());
-    bounds.adjust(0.0, kVerticalHandleMargin, 0.0, -kVerticalHandleMargin);
-    if (bounds.isEmpty()) return {};
-    QSizeF scaled = image_size;
-    scaled.scale(bounds.size(), Qt::KeepAspectRatio);
-    return QRectF(
-        bounds.left() + (bounds.width() - scaled.width()) / 2.0,
-        bounds.top() + (bounds.height() - scaled.height()) / 2.0,
-        scaled.width(), scaled.height());
-  }
-
-  static QRectF normalized_to_widget(const QRectF& region, const QRectF& content) {
-    return QRectF(
-        content.left() + region.left() * content.width(),
-        content.top() + region.top() * content.height(),
-        region.width() * content.width(),
-        region.height() * content.height());
-  }
-
-  static QPointF widget_to_normalized(const QPointF& point, const QRectF& content) {
-    return QPointF(
-        std::clamp((point.x() - content.left()) / content.width(), 0.0, 1.0),
-        std::clamp((point.y() - content.top()) / content.height(), 0.0, 1.0));
-  }
-
-  static std::array<QPointF, 8> handle_points(const QRectF& rect) {
-    return {rect.topLeft(), QPointF(rect.center().x(), rect.top()), rect.topRight(),
-            QPointF(rect.right(), rect.center().y()), rect.bottomRight(),
-            QPointF(rect.center().x(), rect.bottom()), rect.bottomLeft(),
-            QPointF(rect.left(), rect.center().y())};
-  }
-
-  static DragMode hit_test(const QPointF& point, const QRectF& rect) {
-    const auto points = handle_points(rect);
-    const std::array<DragMode, 8> modes = {
-        DragMode::kTopLeft, DragMode::kTop, DragMode::kTopRight,
-        DragMode::kRight, DragMode::kBottomRight, DragMode::kBottom,
-        DragMode::kBottomLeft, DragMode::kLeft};
-    for (std::size_t index = 0; index < points.size(); ++index) {
-      if (QLineF(point, points[index]).length() <= kHandleRadius) {
-        return modes[index];
-      }
-    }
-    return rect.contains(point) ? DragMode::kMove : DragMode::kNone;
-  }
-
-  static bool has_left(DragMode mode) {
-    return mode == DragMode::kLeft || mode == DragMode::kTopLeft
-        || mode == DragMode::kBottomLeft;
-  }
-  static bool has_right(DragMode mode) {
-    return mode == DragMode::kRight || mode == DragMode::kTopRight
-        || mode == DragMode::kBottomRight;
-  }
-  static bool has_top(DragMode mode) {
-    return mode == DragMode::kTop || mode == DragMode::kTopLeft
-        || mode == DragMode::kTopRight;
-  }
-  static bool has_bottom(DragMode mode) {
-    return mode == DragMode::kBottom || mode == DragMode::kBottomLeft
-        || mode == DragMode::kBottomRight;
-  }
-
-  DesktopNavigationPanel* panel_ = nullptr;
-  QHash<QString, DisplayMemory> memories_;
-  QString display_id_;
-  QSize source_size_;
-  bool dragging_ = false;
-  DragMode drag_mode_ = DragMode::kNone;
-  QPointF drag_start_;
-  QRectF drag_region_;
-  QRectF drag_content_rect_;
+private:
+    QHash<QString, DisplayMemory> memories_;
+    QString display_id_;
 };
 
 DesktopNavigationPanel::DesktopNavigationPanel(QWidget* parent)
@@ -320,15 +127,16 @@ DesktopNavigationPanel::DesktopNavigationPanel(QWidget* parent)
   status_label_ = new QLabel(QString::fromUtf8("等待连接"), this);
   status_label_->setObjectName("desktopNavigationStatus");
   status_label_->setStyleSheet("color: #94a3b8;");
-  selection_widget_ = new NavigationSelectionWidget(this);
+  preview_widget_ = new NavigationPreviewWidget(this);
   layout->addWidget(scroll);
   layout->addWidget(resolution_label_);
-  layout->addWidget(selection_widget_, 1);
+  layout->addWidget(preview_widget_, 1);
   layout->addWidget(status_label_);
-  selection_widget_->setToolTip(QString::fromUtf8("拖动预览中的边框可调整显示范围"));
+  preview_widget_->setToolTip(QString::fromUtf8("当前显示器的完整桌面预览"));
   connect(display_buttons_, &QButtonGroup::idClicked,
           this, [this](int index) {
-            const bool already_applied = confirmed_by_host_ && selected_display_id() == confirmed_display_id_;
+            const bool already_applied = confirmed_by_host_ && selected_display_id() == confirmed_display_id_
+                && (!preview_supported_ || full_display_);
             if (index == selected_display_index_ && (pending_region_revision_ != 0 || already_applied)) return;
             select_display(index, true);
           });
@@ -417,12 +225,12 @@ void DesktopNavigationPanel::observe_preview_source(
     confirmed_display_id_ = id;
     confirmed_by_host_ = true;
     preview_region_ = catalog.capture_region_revision;
-    full_display_ = !catalog.region_left && !catalog.region_top
-        && catalog.region_right == 65535 && catalog.region_bottom == 65535;
-    selection_widget_->set_confirmed_region(QRectF(
-        catalog.region_left / 65535., catalog.region_top / 65535.,
-        (catalog.region_right - catalog.region_left) / 65535.,
-        (catalog.region_bottom - catalog.region_top) / 65535.));
+    full_display_ = redclaw::protocol::is_full_display(catalog);
+    if (!full_display_) {
+        // A previous Host may retain a partial view on reconnect. Only an
+        // explicit display choice may extend that view to the entire desktop.
+        status_label_->setText(QString::fromUtf8("对端仍在显示局部画面，点击显示器可切换到完整桌面"));
+    }
     sampled_id_ = 0;
     observe_capture_region_revision(preview_region_);
 }
@@ -450,25 +258,17 @@ void DesktopNavigationPanel::publish_local_preview(QImage image, qint64 now_ms) 
     }
     sampled_id_ = presented_id_;
     sampled_at_ms_ = now_ms;
-    selection_widget_->set_local_thumbnail(std::move(image));
+    preview_widget_->set_local_thumbnail(std::move(image));
 }
-
-#ifndef NDEBUG
-void DesktopNavigationPanel::request_test_region() {
-    selection_widget_->select_test_region();
-    commit_current_selection();
-}
-#endif
 
 void DesktopNavigationPanel::set_thumbnail(
     const std::string& display_id,
     const QImage& thumbnail,
     std::uint64_t thumbnail_revision) {
-    if (preview_supported_ && (full_display_ || !overview_visible()
-        || QString::fromStdString(display_id) != confirmed_display_id_)) {
+    if (preview_supported_) {
         return;
     }
-  selection_widget_->set_thumbnail(
+  preview_widget_->set_thumbnail(
       QString::fromStdString(display_id), thumbnail, thumbnail_revision);
 }
 
@@ -487,27 +287,19 @@ void DesktopNavigationPanel::apply_region_applied(
       || QString::fromStdString(message.display_id) != selected_display_id()) {
     return;
   }
-  const QRectF confirmed(
-      static_cast<qreal>(message.region_left) / 65535.0,
-      static_cast<qreal>(message.region_top) / 65535.0,
-      static_cast<qreal>(message.region_right - message.region_left) / 65535.0,
-      static_cast<qreal>(message.region_bottom - message.region_top) / 65535.0);
     preview_region_ = message.capture_region_revision;
-    full_display_ = !message.region_left && !message.region_top
-        && message.region_right == 65535 && message.region_bottom == 65535;
+    full_display_ = redclaw::protocol::is_full_display(message);
     sampled_id_ = 0;
-  selection_widget_->set_confirmed_region(confirmed);
   confirmed_display_id_ = QString::fromStdString(message.display_id);
   confirmed_by_host_ = true;
   pending_region_revision_ = 0;
-  status_label_->setText(QString::fromUtf8("显示范围已更新"));
+  status_label_->setText(QString::fromUtf8("显示器已切换"));
 }
 
 void DesktopNavigationPanel::apply_region_rejected(
     const redclaw::protocol::StreamControlMessageV1& message) {
   if (pending_region_revision_ == 0
       || redclaw::protocol::capture_region_request_token(message) != pending_region_revision_) return;
-  selection_widget_->rollback();
   pending_region_revision_ = 0;
   restore_confirmed_display();
   status_label_->setText(QString::fromUtf8("切换未完成，已恢复原显示器"));
@@ -527,7 +319,7 @@ void DesktopNavigationPanel::set_transport_available(bool available) {
     presented_region_ = 0;
     sampled_id_ = 0;
     presented_id_ = 0;
-    selection_widget_->reset_session();
+    preview_widget_->reset_session();
   }
   transport_available_ = available;
   update_display_buttons();
@@ -548,16 +340,12 @@ QString DesktopNavigationPanel::confirmed_display_id() const {
   return confirmed_display_id_;
 }
 
-QRectF DesktopNavigationPanel::selected_normalized_region() const {
-  return selection_widget_->region();
-}
-
 std::uint64_t DesktopNavigationPanel::pending_region_revision() const {
   return pending_region_revision_;
 }
 
 QJsonObject DesktopNavigationPanel::diagnostic_snapshot() const {
-  auto snapshot = selection_widget_->thumbnail_snapshot();
+  auto snapshot = preview_widget_->thumbnail_snapshot();
   snapshot.insert("version", 1);
     snapshot.insert("local_preview_frame", qint64(sampled_id_));
     snapshot.insert("preview_capability", preview_supported_);
@@ -581,9 +369,7 @@ void DesktopNavigationPanel::select_display(int index, bool submit) {
   selected_display_index_ = index;
   display_buttons_->button(index)->setChecked(true);
   const auto& display = displays_[static_cast<std::size_t>(index)];
-  selection_widget_->set_display(
-      QString::fromStdString(display.display_id),
-      QSize(static_cast<int>(display.pixel_width), static_cast<int>(display.pixel_height)));
+  preview_widget_->set_display(QString::fromStdString(display.display_id));
   update_display_text();
   if (submit) commit_current_selection();
 }
@@ -592,24 +378,18 @@ void DesktopNavigationPanel::commit_current_selection() {
   if (!transport_available_ || workspace_blocked_ || !request_callback_ || current_display() == nullptr) {
     return;
   }
-  const QRectF region = selection_widget_->region();
-  const auto to_bound = [](qreal value) {
-    return static_cast<std::uint16_t>(
-        std::clamp(std::llround(value * 65535.0), 0LL, 65535LL));
-  };
   const std::uint64_t revision = next_region_revision_++;
   pending_region_revision_ = revision;
   status_label_->setText(QString::fromUtf8("正在切换…"));
   if (request_callback_(
       selected_display_id().toStdString(),
-      to_bound(region.left()),
-      to_bound(region.top()),
-      to_bound(region.right()),
-      to_bound(region.bottom()),
+      0,
+      0,
+      65535,
+      65535,
       revision)) {
     return;
   }
-  selection_widget_->rollback();
   pending_region_revision_ = 0;
   restore_confirmed_display();
   status_label_->setText(QString::fromUtf8("切换请求未发送，已恢复原显示器"));
@@ -626,7 +406,7 @@ void DesktopNavigationPanel::restore_confirmed_display() {
 void DesktopNavigationPanel::update_display_buttons() {
   const bool enabled = transport_available_ && !workspace_blocked_ && !displays_.empty();
   display_picker_->setEnabled(enabled);
-  selection_widget_->setEnabled(enabled);
+  preview_widget_->setEnabled(enabled);
 }
 
 void DesktopNavigationPanel::update_display_text() {

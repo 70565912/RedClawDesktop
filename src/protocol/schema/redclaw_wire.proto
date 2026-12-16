@@ -318,9 +318,11 @@ message StreamControlMessageV1 {
   // keyframe. Zero means the peer did not report one.
   uint64 presented_keyframe_id = 101;
   // Optional v1. Controller Hello/Capabilities advertise local overview
-  // support and current demand. Host confirms the version in its catalog.
+  // support. Host confirms the version in its display catalog.
   uint32 navigation_preview_version = 102;
-  bool navigation_preview_visible = 103;
+  // The preview experiment used field 103 for visibility. This is now local.
+  reserved 103;
+  reserved "navigation_preview_visible";
 }
 
 message WorkspaceControlV1 {

@@ -25,12 +25,11 @@ public:
     NavigationThumbnailWorker& operator=(const NavigationThumbnailWorker&) = delete;
     enum class Demand {
         kLegacy,
-        kHidden,
-        kVisible
+        kSuppressed
     };
 
-    // A new peer must advertise local previews before full-screen JPEGs
-    // can be suppressed. Cancels unpublished work on visibility changes.
+    // Only older Controllers require remote JPEGs. Invalidate pending
+    // work on negotiation, disconnect and reuse by the next Controller.
     void set_demand(Demand demand);
     void set_sender(Sender sender);
     void invalidate();

@@ -4,7 +4,6 @@
 
 #include <QImage>
 #include <QJsonObject>
-#include <QRectF>
 #include <QString>
 #include <QWidget>
 
@@ -16,11 +15,10 @@
 class QButtonGroup;
 class QHBoxLayout;
 class QLabel;
-class QResizeEvent;
 
 namespace redclaw::ui {
 
-class NavigationSelectionWidget;
+class NavigationPreviewWidget;
 
 class DesktopNavigationPanel final : public QWidget {
  public:
@@ -52,9 +50,6 @@ class DesktopNavigationPanel final : public QWidget {
     void publish_local_preview(QImage preview, qint64 now_ms);
     [[nodiscard]] bool negotiated_preview() const { return preview_supported_; }
     [[nodiscard]] bool overview_visible() const;
-#ifndef NDEBUG
-    void request_test_region();
-#endif
   void observe_capture_region_revision(std::uint64_t revision);
   void apply_region_applied(
       const redclaw::protocol::StreamControlMessageV1& message);
@@ -65,13 +60,10 @@ class DesktopNavigationPanel final : public QWidget {
 
   [[nodiscard]] QString selected_display_id() const;
   [[nodiscard]] QString confirmed_display_id() const;
-  [[nodiscard]] QRectF selected_normalized_region() const;
   [[nodiscard]] std::uint64_t pending_region_revision() const;
   [[nodiscard]] QJsonObject diagnostic_snapshot() const;
 
  private:
-  friend class NavigationSelectionWidget;
-
   void select_display(int index, bool submit);
   void commit_current_selection();
   void update_display_text();
@@ -85,7 +77,7 @@ class DesktopNavigationPanel final : public QWidget {
   int selected_display_index_ = -1;
   QLabel* resolution_label_ = nullptr;
   QLabel* status_label_ = nullptr;
-  NavigationSelectionWidget* selection_widget_ = nullptr;
+  NavigationPreviewWidget* preview_widget_ = nullptr;
   std::vector<redclaw::protocol::DesktopDisplayV1> displays_;
   std::uint64_t catalog_revision_ = 0;
   std::uint32_t command_version_ = 0;

@@ -9,6 +9,13 @@ namespace redclaw::protocol {
 
 inline constexpr std::uint32_t kCaptureRegionCommandVersion = 1;
 
+// Monitor selection retains the original correlation and revision fields.
+// Reject partial requests before changing the source or its input geometry.
+[[nodiscard]] inline bool is_full_display(const StreamControlMessageV1& message) {
+    return message.region_left == 0 && message.region_top == 0
+        && message.region_right == 65535 && message.region_bottom == 65535;
+}
+
 // Legacy peers use the requested revision as both correlation and geometry.
 // Negotiated commands keep correlation independent of Host-owned geometry.
 inline std::uint64_t capture_region_request_token(const StreamControlMessageV1& message) {

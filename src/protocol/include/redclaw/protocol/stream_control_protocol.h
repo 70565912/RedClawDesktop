@@ -211,7 +211,6 @@ struct StreamControlMessageV1 {
     std::uint64_t presented_keyframe_id = 0;
     // Missing capability keeps the original navigation JPEG behavior.
     std::uint32_t navigation_preview_version = 0;
-    bool navigation_preview_visible = false;
     std::uint32_t rtt_ms = 0;
     std::uint64_t transport_feedback_id = 0;
     std::vector<MediaTransportArrivalV1> media_transport_arrivals;
