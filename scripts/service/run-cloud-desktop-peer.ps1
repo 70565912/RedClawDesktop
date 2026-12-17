@@ -594,6 +594,13 @@ try {
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }
     if ($env:RTP_STUDY -eq '1' -and $runtime) {
         $receipt.requested_rtp = -not $Baseline
+        # Only lengths and counts. Do not export SDP, addresses, identities or tags.
+        $receipt.initial_records = @(Get-RuntimeLines | Where-Object {
+            $_ -like "*Runtime DHT signal published role=$Role *" -and
+                $_ -notmatch '\bphase=(connect-request|answer-ack)\b'
+        } | Select-Object -First 12 | ForEach-Object {
+            Read-NumericFields $_ @('generation','candidates','encrypted_blob_bytes')
+        })
         $receipt.media_paths = @(Get-RuntimeLines | ForEach-Object {
             if ($_ -match '\bvideo_track_active=([01])\s+media_fragments_sent=(\d+)\s+received=\d+\s+media_fragments_received=(\d+)' -and
                     ([long]$Matches[2] + [long]$Matches[3]) -gt 0) { [int]$Matches[1] }

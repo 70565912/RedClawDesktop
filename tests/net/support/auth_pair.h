@@ -21,6 +21,7 @@ public:
     std::mutex mutex;
     struct Event { bool host; bool description; std::string value, mid; bool offer; };
     std::deque<Event> events;
+    std::function<void(const Event&)> inspect_description;
     AuthPair(bool new_host, bool new_client, std::string password = "password") {
         std::string verifier; EXPECT_TRUE(redclaw::security::make_connection_verifier("password", &verifier));
         if (new_host) EXPECT_TRUE(host.requireConnectionAuthentication({true, verifier}));
@@ -70,6 +71,7 @@ public:
         while (std::chrono::steady_clock::now() < deadline) {
             std::deque<Event> batch; { std::lock_guard lock(mutex); batch.swap(events); }
             for (const auto& event : batch) {
+                if (event.description && inspect_description) inspect_description(event);
                 auto& target = event.host ? host : client;
                 std::string error;
                 if (event.description) EXPECT_TRUE(target.applyRemoteDescription(event.value, event.offer, &error)) << error;

@@ -3,6 +3,9 @@
 #include "redclaw/net/video_rtp.h"
 #include "redclaw/render/render_module.h"
 #include <rcp2p/peer.h>
+#include "redclaw/service/dht_rendezvous.h"
+#include <iostream>
+
 
 namespace {
 
@@ -42,6 +45,48 @@ TEST(VideoRtp, MissingSequenceCannotDecodeAcrossGapAndNewIdrRecovers) {
 }
 
 #if defined(RCP2P_VIDEO_TRACK_V1)
+TEST(VideoRtp, DirectDhtBudgetWithReflexiveCandidate) {
+    using namespace redclaw::service;
+    for (bool video : {false, true}) {
+        AuthPair pair(true, true);
+        unsigned observed = 0;
+        pair.inspect_description = [&](const AuthPair::Event& event) {
+            DhtSignalSnapshot snapshot;
+            snapshot.role = event.offer ? "host" : "controller";
+            snapshot.description_type = event.offer ? "offer" : "answer";
+            snapshot.description_sdp = event.value;
+            snapshot.publisher_instance_id = "be7ec4f789c35826a394dcc7da12c217";
+            snapshot.generation = 2;
+            snapshot.connection_request_tag = "42bd16e5fbce908a";
+            if (!event.offer) snapshot.answered_description_tag = "8a53d3cb0032197b";
+            snapshot.candidates_complete = true;
+            auto base = estimate_dht_encrypted_blob_bytes(snapshot);
+            ASSERT_TRUE(base);
+            const std::string mid = video ? "v" : "0";
+            const std::vector<std::string> candidates{
+                mid + "\tcandidate:2 1 UDP 1694498815 203.0.113.197 52801 typ srflx raddr 10.17.2.7 rport 55000",
+                mid + "\tcandidate:1 1 UDP 2122260223 10.17.2.7 55000 typ host"};
+            const auto plan = plan_dht_initial_snapshot(snapshot, candidates);
+            ASSERT_TRUE(plan);
+            snapshot.candidate_lines = {candidates.front()};
+            auto size = estimate_dht_encrypted_blob_bytes(snapshot);
+            ASSERT_TRUE(size);
+            std::cout << "video=" << video << " " << snapshot.description_type
+                      << " sdp=" << event.value.size() << " record=" << *base
+                      << " with_srflx=" << *size << " candidates=" << plan->candidate_lines.size() << '\n';
+            if (!plan->candidate_lines.empty()) {
+                EXPECT_EQ(plan->candidate_lines.front(), candidates.front());
+            }
+            EXPECT_LE(*size, kDirectDhtEncryptedBlobBudgetBytes);
+            EXPECT_FALSE(plan->candidate_lines.empty());
+            ++observed;
+        };
+        pair.start(video, video);
+        ASSERT_TRUE(pair.wait([&] { return pair.host_open == kinds.size() && pair.client_open == kinds.size(); }));
+        EXPECT_EQ(observed, 2U);
+    }
+}
+
 TEST(VideoRtp, BothMixedCapabilityDirectionsKeepSctp) {
     for (bool host_video : {false, true}) {
         AuthPair pair(true, true);

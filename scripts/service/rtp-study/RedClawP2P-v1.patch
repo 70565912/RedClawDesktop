@@ -37,7 +37,7 @@ index 5ea2544..67a0171 100644
 @@ -179,0 +181 @@ public:
 +    bool videoTrackActive() const;
 diff --git a/src/net/src/net_module.cpp b/src/net/src/net_module.cpp
-index c73e0aa..09b0d1c 100644
+index c73e0aa..fa8a2ff 100644
 --- a/src/net/src/net_module.cpp
 +++ b/src/net/src/net_module.cpp
 @@ -430,0 +431,3 @@ class IceConnectivityWrapper::Impl : public std::enable_shared_from_this<Impl> {
@@ -55,7 +55,7 @@ index c73e0aa..09b0d1c 100644
 +    }
 +
 +    void bind_video(std::shared_ptr<rtc::Track> track, std::uint64_t generation) {
-+        if (!track || track->mid() != "rcvideo") {
++        if (!track || track->mid() != "v") {
 +            return;
 +        }
 +        {
@@ -90,22 +90,39 @@ index c73e0aa..09b0d1c 100644
 +
 @@ -767,0 +813 @@ public:
 +            video_requested_ = config.video_track;
-@@ -850 +896,7 @@ public:
+@@ -850 +896,20 @@ public:
 -                const auto sdp = mapping ? with_mapped_udp_candidates(std::string(description), *mapping) : std::string(description);
 +                auto sdp = mapping ? with_mapped_udp_candidates(std::string(description), *mapping) : std::string(description);
-+                const auto first_media = sdp.find("m=");
-+                if (s.video_requested_ && first_media != std::string::npos
-+                    && (s.initiates_offer_ || s.video_negotiated_)) {
-+                    sdp.insert(first_media, s.initiates_offer_
-+                        ? "a=x-redclaw-track:send-v1\r\n" : "a=x-redclaw-track:receive-v1\r\n");
++                if (s.video_requested_ && (s.initiates_offer_ || s.video_negotiated_)) {
++                    // One video source, no audio sync group and no MediaStream.
++                    // Keep the first server-reflexive candidate in the initial
++                    // encrypted DHT record without changing its wire budget.
++                    for (const auto* attribute : {"\na=group:LS ", "\na=msid-semantic:"}) {
++                        const auto pos = sdp.find(attribute);
++                        if (pos != std::string::npos) {
++                            const auto end = sdp.find('\n', pos + 1);
++                            if (end != std::string::npos) {
++                                sdp.erase(pos + 1, end - pos);
++                            }
++                        }
++                    }
++                    const auto first_media = sdp.find("\nm=");
++                    if (first_media != std::string::npos) {
++                        sdp.insert(first_media + 1, s.initiates_offer_
++                            ? "a=x-rcv:1s\r\n" : "a=x-rcv:1r\r\n");
++                    }
 +                }
-@@ -855,0 +908,15 @@ public:
+@@ -855,0 +921,19 @@ public:
 +            if (config.video_track) {
 +                if (config.initiate_offer) {
-+                    rtc::Description::Video video("rcvideo", rtc::Description::Direction::SendOnly);
++                    rtc::Description::Video video("v", rtc::Description::Direction::SendOnly);
 +                    video.addH264Codec(96, "packetization-mode=1");
 +                    video.addH265Codec(98);
-+                    video.addSSRC(0x52435631, "redclaw-video", "desktop", "rcvideo");
++                    // Recovery/feedback stays on the authenticated control
++                    // channel. Do not advertise unused RTCP feedback modes.
++                    video.rtpMap(96)->rtcpFbs.clear();
++                    video.rtpMap(98)->rtcpFbs.clear();
++                    video.addSSRC(0x52435631, "v");
 +                    bind_video(peer->addTrack(video), generation);
 +                } else {
 +                    peer->onTrack(guarded(generation, {}, 0,
@@ -115,15 +132,15 @@ index c73e0aa..09b0d1c 100644
 +                        }));
 +                }
 +            }
-@@ -953,0 +1021,7 @@ public:
+@@ -953,0 +1038,7 @@ public:
 +                    // A distinct answer token prevents an older endpoint
 +                    // reflecting the offer from selecting a new wire format.
 +                    video_negotiated_ = video_requested_
-+                        && sdp.find(offer ? "a=x-redclaw-track:send-v1" : "a=x-redclaw-track:receive-v1") != std::string::npos
-+                        && sdp.find("a=mid:rcvideo") != std::string::npos
++                        && sdp.find(offer ? "\na=x-rcv:1s\r\n" : "\na=x-rcv:1r\r\n") != std::string::npos
++                        && sdp.find("\na=mid:v\r\n") != std::string::npos
 +                        && sdp.find("a=rtpmap:96 H264/90000") != std::string::npos
 +                        && sdp.find("a=rtpmap:98 H265/90000") != std::string::npos;
-@@ -982,0 +1057,23 @@ public:
+@@ -982,0 +1074,23 @@ public:
 +        if (kind == DataChannelKind::kMedia) {
 +            std::shared_ptr<rtc::Track> track;
 +            {
@@ -147,11 +164,11 @@ index c73e0aa..09b0d1c 100644
 +                return track->send(reinterpret_cast<const rtc::byte*>(bytes.data()), bytes.size());
 +            }
 +        }
-@@ -1105,0 +1203,3 @@ public:
+@@ -1105,0 +1220,3 @@ public:
 +            video_track_.reset();
 +            video_negotiated_ = false;
 +            video_requested_ = false;
-@@ -1186,0 +1287,4 @@ TransportDiagnostics IceConnectivityWrapper::diagnostics() const { return impl_-
+@@ -1186,0 +1304,4 @@ TransportDiagnostics IceConnectivityWrapper::diagnostics() const { return impl_-
 +bool IceConnectivityWrapper::videoTrackActive() const {
 +    return impl_->video_track_active();
 +}
