@@ -100,7 +100,9 @@ jobs:
   candidate:
     name: ${{ matrix.lane }}
     runs-on: windows-2022
-    timeout-minutes: 150
+    # Two complete arms require 77.6 minutes of observation alone. Allow
+    # cold SDK + FFmpeg builds without shortening a single fixture or gate.
+    timeout-minutes: ${{ contains(github.event.head_commit.message, '[rtp-study]') && 300 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -139,13 +141,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           "VCPKG_ROOT=$env:GITHUB_WORKSPACE\vcpkg" >> $env:GITHUB_ENV
           "commit=$baseline" >> $env:GITHUB_OUTPUT
+          $variant = if ($env:RTP_STUDY -eq '1') { "-rtp-sdk-1db0bb9-$env:ImageVersion" } else { '' }
+          "variant=$variant" >> $env:GITHUB_OUTPUT
 
       - name: Restore vcpkg binary cache
         id: vcpkg_cache
         uses: actions/cache/restore@v4
         with:
           path: build/vcpkg-binary-cache
-          key: ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}${{ env.RTP_STUDY == '1' && '-rtp-sdk-1db0bb9' || '' }}
+          key: ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}${{ steps.vcpkg.outputs.variant }}
           restore-keys: |
             ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
 
