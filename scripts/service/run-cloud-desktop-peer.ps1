@@ -19,6 +19,10 @@ $Phase = switch ($ProfileName) {
     default { 'RunNetwork' }
 }
 $caseName = if ($Baseline) { "base-$ProfileName" } else { $ProfileName }
+# Keep both arms recording through the Host's motion phase even if the two
+# independent streaming notices arrive at different times. The gate still
+# requires the original full 40 s before and 60 s after the same link curve.
+$exportAfter = if ($env:RTP_STUDY -eq '1') { 206 } else { 190 }
 if ($env:RTP_STUDY -eq '1') {
     $env:REDCLAW_RTP_VIDEO = if ($Baseline) { '0' } else { '1' }
     $env:REDCLAW_PROTECTED_BACKPRESSURE = '0'
@@ -490,7 +494,7 @@ try {
             if (-not $traceJob -and -not $receipt.Contains('trace_failure_type') -and
                 -not $receipt.Contains('presentation_trace') -and
                 ((-not $receipt.trace_armed -and $now -ge $activeAt.AddSeconds(4)) -or
-                 $now -ge $activeAt.AddSeconds(190))) {
+                 $now -ge $activeAt.AddSeconds($exportAfter))) {
                 $request = if ($receipt.trace_armed) { 'measurement_export' } else { 'measurement_arm' }
                 $controlScript = Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1'
                 $traceJob = Start-ThreadJob -ScriptBlock {

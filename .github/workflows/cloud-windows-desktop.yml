@@ -169,9 +169,14 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cmake -S build/p2p-source -B build/p2p-build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --build build/p2p-build --config Debug --target p2p --parallel 4
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake --install build/p2p-build --config Debug --prefix "$env:GITHUB_WORKSPACE/build/p2p-install"
+          # Visual Studio generates all four desktop configurations. The SDK
+          # maps MinSizeRel and RelWithDebInfo to its Release import library.
+          foreach ($config in 'Debug','Release') {
+            cmake --build build/p2p-build --config $config --target p2p --parallel 4
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            cmake --install build/p2p-build --config $config --prefix "$env:GITHUB_WORKSPACE/build/p2p-install"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
           exit $LASTEXITCODE
 
       - name: Configure the pinned SDK and GUI build
