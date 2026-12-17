@@ -254,12 +254,19 @@ $packetTrace = $null
 try {
     $peerDirectory = Join-Path $root 'peer-key'
     # Each public key is available only after its Runner finishes staging the candidate.
-    $keyDeadline = [DateTimeOffset]::UtcNow.AddMinutes(10)
+    # A cold Runner may still be compiling FFmpeg while its peer is ready.
+    # Synchronize once, before any scenario clock starts. Never start the next
+    # arm on just one peer because the other build took more than ten minutes.
+    $firstPair = $env:RTP_STUDY -eq '1' -and $Baseline -and $ProfileName -eq 'cap'
+    $keyWaitMinutes = if ($firstPair) { 120 } else { 10 }
+    $keyDeadline = [DateTimeOffset]::UtcNow.AddMinutes($keyWaitMinutes)
     $peerKeyName = "desktop-key-$($env:GITHUB_RUN_ATTEMPT)-$peerRole"
     do {
         & gh run download $env:GITHUB_RUN_ID --repo $env:GITHUB_REPOSITORY --name $peerKeyName --dir $peerDirectory *> $null
         $received = $LASTEXITCODE -eq 0
-        if (-not $received) { Start-Sleep -Seconds 5 }
+        if (-not $received) {
+            if ($firstPair) { Start-Sleep -Seconds 20 } else { Start-Sleep -Seconds 5 }
+        }
     } until ($received -or [DateTimeOffset]::UtcNow -ge $keyDeadline)
     if (-not $received) { throw 'The peer public key was unavailable.' }
     Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
@@ -601,10 +608,19 @@ try {
         } | Select-Object -First 12 | ForEach-Object {
             Read-NumericFields $_ @('generation','candidates','encrypted_blob_bytes')
         })
-        $receipt.media_paths = @(Get-RuntimeLines | ForEach-Object {
+        # Counters remain cumulative when the Controller has already exited
+        # and the persistent Host is idle. Keep teardown observations separate.
+        $pathSamples = @(Get-RuntimeLines | ForEach-Object {
             if ($_ -match '\bvideo_track_active=([01])\s+media_fragments_sent=(\d+)\s+received=\d+\s+media_fragments_received=(\d+)' -and
-                    ([long]$Matches[2] + [long]$Matches[3]) -gt 0) { [int]$Matches[1] }
-        } | Sort-Object -Unique)
+                    ([long]$Matches[2] + [long]$Matches[3]) -gt 0) {
+                $mode = [int]$Matches[1]
+                $open = $_ -match '\bchannel_open=true media_channel_open=true control_channel_open=true\b'
+                [pscustomobject]@{ mode = $mode; open = $open }
+            }
+        })
+        $receipt.media_paths = @($pathSamples | Where-Object open | ForEach-Object mode | Sort-Object -Unique)
+        $receipt.open_path_samples = @($pathSamples | Where-Object open).Count
+        $receipt.closed_path_samples = @($pathSamples | Where-Object { -not $_.open }).Count
         $receipt.video_codecs = @(Get-RuntimeLines | ForEach-Object {
             if ($_ -match 'Runtime desktop video encoder started role=host codec=(h264|hevc)\b') { $Matches[1] }
         } | Sort-Object -Unique)
