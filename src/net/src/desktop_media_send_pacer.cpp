@@ -1,4 +1,5 @@
 #include "redclaw/net/video_frame_transport.h"
+#include "redclaw/net/video_rtp.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <utility>
 #include "media_transport_limits.h"
 #include "media_pacer_wait.h"
+#include "media_egress_window.h"
 
 namespace redclaw::net {
 namespace {
@@ -62,12 +64,17 @@ struct DesktopMediaSendPacer::Impl {
     std::uint64_t acknowledged_packets = 0;
     MediaRecoveryProbe recovery_probe;
     MediaPacingBudget budget;
+    const bool protected_mode = protected_backpressure_enabled();
+    transport_detail::MediaEgressWindow egress;
     MediaFrameTraceRecorder* trace_recorder = nullptr; // Outlives the stopped pacer.
     MediaPacerTelemetry telemetry;
     MediaAdmissionTrace admission_trace;
     void refresh_admission_locked(std::size_t in_flight_bytes,
                                   const MediaTransportEstimate* estimate,
                                   std::uint64_t now_us) {
+        if (protected_mode && estimate) {
+            egress.observe(estimate->latest_acknowledged_sequence);
+        }
         telemetry.in_flight_bytes = in_flight_bytes;
         admission_trace.budget_update_us = now_us;
         ++admission_trace.budget_updates;
@@ -140,7 +147,9 @@ struct DesktopMediaSendPacer::Impl {
         const auto service = static_cast<std::uint64_t>(normal_service.quantile(0.95));
         const auto jitter = budget.lateness_us();
         telemetry.queue_target_us = std::max<std::uint64_t>(period, service + jitter);
-        if (telemetry.congested) {
+        // Keep the active frame and at most one encoded successor. Further
+        // captures can still replace each other upstream of the encoder.
+        if (protected_mode || telemetry.congested) {
             telemetry.queue_target_frames = 1;
             telemetry.queue_target_us = period;
         } else {
@@ -213,7 +222,12 @@ struct DesktopMediaSendPacer::Impl {
             result.state = MediaAdmissionState::kWaitCapacity;
         else if (active_recovery_frame) result.state = MediaAdmissionState::kWaitRecovery;
         else if (now_ms < telemetry.next_admission_ms) result.state = MediaAdmissionState::kBudgetInfeasible;
-        else result.state = MediaAdmissionState::kReady;
+        else if (protected_mode && egress.retry_at_us(kProtectedMediaPacketBytes) > now_ms * 1000) {
+            result.state = MediaAdmissionState::kBudgetInfeasible;
+            result.next_check_ms = (egress.retry_at_us(kProtectedMediaPacketBytes) + 999) / 1000;
+        } else {
+            result.state = MediaAdmissionState::kReady;
+        }
         return result;
     }
 
@@ -345,7 +359,12 @@ struct DesktopMediaSendPacer::Impl {
                     offered_bytes * kMediaPacingFloorHeadroomPercent / (125 * 100)));
             }
         }
-        if (!build_encoded_video_fragment_plan(view, packet_bytes, &plan, &error)) {
+        if (protected_mode) {
+            packet_bytes = std::min(packet_bytes, kProtectedMediaPacketBytes);
+        }
+        VideoRtpPlan rtp;
+        if (!(frame.native_rtp ? rtp.build(view, packet_bytes, plan)
+                               : build_encoded_video_fragment_plan(view, packet_bytes, &plan, &error))) {
             trace.outcome = 2;
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -448,7 +467,8 @@ struct DesktopMediaSendPacer::Impl {
              ++fragment_index) {
             const std::size_t payload_offset = static_cast<std::size_t>(fragment_index)
                 * plan.max_fragment_payload_bytes;
-            const std::size_t wire_bytes = kFragmentHeaderBytes + std::min(
+            const std::size_t wire_bytes = frame.native_rtp ? rtp.wire_bytes(fragment_index)
+                : kFragmentHeaderBytes + std::min(
                 frame.payload.size() - payload_offset,
                 plan.max_fragment_payload_bytes);
             std::uint64_t transport_sequence = 0;
@@ -457,9 +477,11 @@ struct DesktopMediaSendPacer::Impl {
             std::uint64_t next_expiry_refresh_us = 0;
             while (true) {
                 std::uint64_t now_us = steady_now_us();
+                std::uint64_t state_revision = 0;
                 {
                     std::unique_lock lock(mutex);
                     if (!running || generation != frame_generation) return;
+                    state_revision = writable_revision;
                     if (cancel_active_optional_quality) {
                         ++telemetry.dependency_pending_drops;
                         next_frame_us = 0;
@@ -490,7 +512,11 @@ struct DesktopMediaSendPacer::Impl {
                         const auto remaining = resolve_media_pacer_frame_budget(
                             plan.wire_bytes - sent_wire_bytes, pacing_bitrate_kbps, rtt_ms,
                             frame.recovery_frame, still_reference);
-                        const auto token_delay = budget.delay_until_available_us(plan.wire_bytes - sent_wire_bytes, now_us);
+                        auto token_delay = budget.delay_until_available_us(plan.wire_bytes - sent_wire_bytes, now_us);
+                        if (protected_mode) {
+                            // Banked tokens cannot waive the inter-packet spacing.
+                            token_delay = std::max<std::uint64_t>(token_delay, remaining.pacing_duration_ms * 1000);
+                        }
                         const auto in_flight_delay = telemetry.in_flight_bytes + wire_bytes > telemetry.in_flight_limit_bytes
                             ? resolve_transport_in_flight_expiry_us(rtt_ms) : 0ULL;
                         const auto remaining_us = token_delay == std::numeric_limits<std::uint64_t>::max()
@@ -581,9 +607,13 @@ struct DesktopMediaSendPacer::Impl {
                 const auto spacing_delay_us = spacing_kbps != 0
                     && probe_generation == paced_probe_generation && next_spaced_packet_us > now_us
                     ? next_spaced_packet_us - now_us : 0;
-                const auto delay_us = std::max(token_delay_us, spacing_delay_us);
-                const bool in_flight_available = telemetry.in_flight_bytes + wire_bytes
-                    <= telemetry.in_flight_limit_bytes;
+                auto delay_us = std::max(token_delay_us, spacing_delay_us);
+                const auto retry_us = protected_mode ? egress.retry_at_us(wire_bytes) : 0;
+                if (protected_mode) {
+                    delay_us = std::max(delay_us, egress.spacing_delay_us(now_us, effective_rate_kbps));
+                }
+                const bool in_flight_available = retry_us <= now_us
+                    && telemetry.in_flight_bytes + wire_bytes <= telemetry.in_flight_limit_bytes;
                 const bool buffered_available = transport_state.open
                     && transport_state.buffered_amount + wire_bytes
                         <= telemetry.buffered_limit_bytes;
@@ -594,7 +624,8 @@ struct DesktopMediaSendPacer::Impl {
                     if (probe_generation != 0) {
                         telemetry.probe_wire_bytes += wire_bytes;
                         const auto next_offset = payload_offset + plan.max_fragment_payload_bytes;
-                        const auto next_wire_bytes = next_offset >= frame.payload.size() ? 0
+                        const auto next_wire_bytes = frame.native_rtp ? rtp.wire_bytes(fragment_index + 1)
+                            : next_offset >= frame.payload.size() ? 0
                             : kFragmentHeaderBytes + std::min(frame.payload.size() - next_offset,
                                 plan.max_fragment_payload_bytes);
                         // Publish the boundary before an ACK can race with it.
@@ -602,6 +633,11 @@ struct DesktopMediaSendPacer::Impl {
                             telemetry.probe_end_sequence = transport_sequence;
                     }
                     break;
+                }
+                // Control may have drained while the SDK was sampled outside
+                // the lock. Do not sleep through the last writable notification.
+                if (protected_mode && !buffered_available && state_revision != writable_revision) {
+                    continue;
                 }
                 if (!transport_state.open) {
                     deadline_reason = "media_channel_unavailable_deadline";
@@ -647,6 +683,9 @@ struct DesktopMediaSendPacer::Impl {
                     : std::min(remaining_us, delay_us);
                 if (!in_flight_available && next_expiry_refresh_us > now_us)
                     wait_us = std::min(wait_us, next_expiry_refresh_us - now_us);
+                if (retry_us > now_us) {
+                    wait_us = std::min(wait_us, retry_us - now_us);
+                }
                 const auto wait_begin_us = steady_now_us();
                 const bool notified = deadline_wait.wait_for(
                     lock,
@@ -685,13 +724,9 @@ struct DesktopMediaSendPacer::Impl {
                 }
             }
 
-            if (!serialize_encoded_video_fragment(
-                    view,
-                    plan,
-                    fragment_index,
-                    transport_sequence,
-                    &packet,
-                    &error)) {
+            if (!(frame.native_rtp ? rtp.serialize(view, fragment_index, transport_sequence, packet)
+                                   : serialize_encoded_video_fragment(
+                                       view, plan, fragment_index, transport_sequence, &packet, &error))) {
                 trace.outcome = 2;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -741,6 +776,11 @@ struct DesktopMediaSendPacer::Impl {
             }
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                // A source reset cannot retract an accepted send. A full
+                // transport reset clears this ledger after the worker exits.
+                if (protected_mode && send_result.accepted) {
+                    egress.submitted(transport_sequence, packet.size(), send_begin_us);
+                }
                 if (!running || generation != frame_generation) {
                     release_in_flight(packet.size());
                     return;
@@ -786,7 +826,8 @@ struct DesktopMediaSendPacer::Impl {
             };
             {
                 std::lock_guard lock(mutex);
-                telemetry.active_bytes = frame.payload.size() > payload_offset + plan.max_fragment_payload_bytes
+                telemetry.active_bytes = frame.native_rtp ? plan.wire_bytes - sent_wire_bytes
+                    : frame.payload.size() > payload_offset + plan.max_fragment_payload_bytes
                     ? frame.payload.size() - payload_offset - plan.max_fragment_payload_bytes : 0;
                 if (probe_generation != 0 && probe_generation == recovery_probe.generation) {
                     ++telemetry.probe_packets_sent;
@@ -1023,6 +1064,7 @@ void DesktopMediaSendPacer::reset(bool reset_transport_sequence) {
     }
     if (reset_transport_sequence) {
         impl_->next_transport_sequence = 0;
+        impl_->egress = {};
         impl_->budget.reset();
         impl_->telemetry.in_flight_bytes = 0;
         impl_->acknowledged_packets = 0;
@@ -1088,11 +1130,20 @@ void DesktopMediaSendPacer::update_budget(
         }
         impl_->telemetry.pacing_bitrate_kbps = pacing_bitrate_kbps;
         impl_->telemetry.smoothed_rtt_ms = smoothed_rtt_ms;
+        const auto previous_debt = impl_->egress.outstanding();
+        const auto previous_limit = impl_->egress.limit();
         impl_->refresh_admission_locked(in_flight_bytes, estimate, now_us);
         impl_->telemetry.in_flight_limit_bytes = impl_->policy.in_flight_limit_bytes != 0
             ? impl_->policy.in_flight_limit_bytes
             : resolve_pacer_window_bytes(pacing_bitrate_kbps, smoothed_rtt_ms);
-        impl_->telemetry.buffered_limit_bytes = impl_->telemetry.in_flight_limit_bytes;
+        if (impl_->protected_mode) {
+            impl_->egress.configure(pacing_bitrate_kbps, smoothed_rtt_ms, impl_->telemetry.in_flight_limit_bytes);
+            impl_->telemetry.in_flight_limit_bytes = impl_->egress.limit();
+            impl_->telemetry.buffered_limit_bytes = kProtectedMediaPacketBytes;
+            admission_changed |= previous_debt > impl_->egress.outstanding() || previous_limit < impl_->egress.limit();
+        } else {
+            impl_->telemetry.buffered_limit_bytes = impl_->telemetry.in_flight_limit_bytes;
+        }
         impl_->budget.set_window_limit(impl_->telemetry.in_flight_limit_bytes);
         impl_->budget.update_rate(pacing_bitrate_kbps, now_us);
         impl_->refresh_queue();
@@ -1309,6 +1360,9 @@ MediaPacerTelemetry DesktopMediaSendPacer::telemetry() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->refresh_queue();
     auto snapshot = impl_->telemetry;
+    if (impl_->protected_mode) {
+        snapshot.in_flight_bytes = std::max(snapshot.in_flight_bytes, impl_->egress.outstanding());
+    }
     snapshot.high_resolution_wait = impl_->deadline_wait.high_resolution();
     if (!impl_->pending.empty()) snapshot.oldest_pending_us = steady_now_us() - impl_->pending.front().enqueued_us;
     return snapshot;

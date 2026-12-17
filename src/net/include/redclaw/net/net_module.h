@@ -44,6 +44,8 @@ enum class DataChannelKind {
 };
 
 struct IceGatheringConfig {
+    // Request the negotiated v1 SRTP video track. Peers without v1 retain SCTP media.
+    bool video_track = false;
 	std::vector<std::string> ice_servers;
 	std::string bind_address;
     std::optional<IceUdpPortMapping> udp_port_mapping;
@@ -177,6 +179,7 @@ public:
 		std::uint16_t port,
 		const std::string& bind_address = {},
 		std::string* error_detail = nullptr);
+    bool videoTrackActive() const;
 	bool startGathering(const IceGatheringConfig& config, std::string* error_detail = nullptr);
 	bool applyRemoteCandidate(const std::string& candidate_sdp, const std::string& mid, std::string* error_detail = nullptr);
     [[nodiscard]] RemoteCandidateApplyOutcome tryApplyRemoteCandidate(

@@ -13,6 +13,9 @@ on:
       - cursor/cloud-agent-1796806557052-06f09
     paths:
       - .github/workflows/cloud-windows-desktop.yml
+      - scripts/service/rtp-study/**
+      - src/net/src/video_rtp.cpp
+      - tests/net/rtp_video_integration_tests.cpp
       - scripts/service/run-cloud-desktop-peer.ps1
       - scripts/service/check_cloud_desktop.py
       - scripts/service/test_check_cloud_desktop.py
@@ -31,6 +34,7 @@ permissions:
   actions: read
 
 env:
+  RTP_STUDY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[rtp-study]') && '1' || '0' }}
   # Each reference and each replay gets a fresh peer session on the same two builds.
   DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'cap ref1100 ref840 ref1000 curve curve2 curve3 varying scenes' || inputs.profile }}
   # Extra pairs are recorded separately from the unchanged acceptance list.
@@ -96,7 +100,7 @@ jobs:
   candidate:
     name: ${{ matrix.lane }}
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -141,7 +145,34 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build/vcpkg-binary-cache
-          key: ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+          key: ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}${{ env.RTP_STUDY == '1' && '-rtp-sdk-1db0bb9' || '' }}
+          restore-keys: |
+            ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
+
+      - name: Check out the pinned video SDK source
+        if: env.RTP_STUDY == '1'
+        uses: actions/checkout@v4
+        with:
+          repository: 70565912/RedClawP2P
+          ref: 1db0bb9e85a5d863edbbe05c57ecb2613ce53cd9
+          path: build/p2p-source
+          persist-credentials: false
+
+      - name: Build the same native media SDK for both transports
+        if: env.RTP_STUDY == '1'
+        shell: pwsh
+        run: |
+          $patch = Join-Path $env:RUNNER_TEMP 'video.patch'
+          $source = Get-Content scripts/service/rtp-study/RedClawP2P-v1.patch -Raw
+          [IO.File]::WriteAllText($patch, ($source -replace "\r\n", "`n"))
+          git -C build/p2p-source apply --index --unidiff-zero $patch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake -S build/p2p-source -B build/p2p-build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build build/p2p-build --config Debug --target p2p --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --install build/p2p-build --config Debug --prefix "$env:GITHUB_WORKSPACE/build/p2p-install"
+          exit $LASTEXITCODE
 
       - name: Configure the pinned SDK and GUI build
         shell: pwsh
@@ -153,7 +184,11 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $env:QT_ROOT_DIR 'bin/windeployqt.exe'))) {
             throw 'The Qt deployment tool was not installed.'
           }
-          cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" -DREDCLAW_P2P_DOWNLOAD=ON -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
+          $sdk = @('-DREDCLAW_P2P_DOWNLOAD=ON')
+          if ($env:RTP_STUDY -eq '1') {
+            $sdk = @('-DREDCLAW_P2P_DOWNLOAD=OFF', "-DRedClawP2P_DIR=$env:GITHUB_WORKSPACE/build/p2p-install/lib/cmake/RedClawP2P")
+          }
+          cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" @sdk -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
           exit $LASTEXITCODE
 
       - name: Save configured dependencies
@@ -167,6 +202,15 @@ jobs:
         shell: pwsh
         run: |
           .\build.ps1 -SkipConfigure -Configuration Debug -Target redclaw_desktop -DebugBuildPreset debug -Parallel 4
+          exit $LASTEXITCODE
+
+      - name: Require H264 and HEVC over authenticated SRTP before pairing
+        if: env.RTP_STUDY == '1'
+        shell: pwsh
+        run: |
+          cmake --build --preset debug --target redclaw_rtp_video_integration_tests --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build/vs2022-x64 -C Debug --output-on-failure -R '^redclaw_rtp_video_integration_tests$' --no-tests=error
           exit $LASTEXITCODE
 
       - name: Run real capture, presentation, and media recovery
@@ -248,6 +292,9 @@ jobs:
           $cases = ($env:DESKTOP_PROFILES + ' ' + $env:NAVIGATION_PROFILES).Trim()
           foreach ($profileName in $cases.Split(' ')) {
             ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName -Prepare
+            if ($env:RTP_STUDY -eq '1') {
+              ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName -Prepare -Baseline
+            }
           }
 
       - name: Share only the ephemeral public key
@@ -269,7 +316,15 @@ jobs:
         env:
           DESKTOP_ROLE: ${{ matrix.lane }}
           GH_TOKEN: ${{ github.token }}
-        run: pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName cap
+        run: |
+          $failed = 0
+          if ($env:RTP_STUDY -eq '1') {
+            pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName cap -Baseline
+            if ($LASTEXITCODE) { $failed = 1 }
+          }
+          pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName cap
+          if ($LASTEXITCODE) { $failed = 1 }
+          exit $failed
 
       - name: Upload early cap observation
         if: steps.cap.outcome == 'success' || steps.cap.outcome == 'failure'
@@ -277,10 +332,10 @@ jobs:
         with:
           name: cap-observation-${{ matrix.lane }}
           path: |
-            ${{ runner.temp }}/redclaw-peer-evidence/cap/${{ matrix.lane }}.json
-            ${{ runner.temp }}/redclaw-peer-evidence/cap/link-${{ matrix.lane }}.json
-            ${{ runner.temp }}/redclaw-peer-evidence/cap/timeline-${{ matrix.lane }}.bin
-            ${{ runner.temp }}/redclaw-peer-evidence/cap/packet-stages.csv
+            ${{ runner.temp }}/redclaw-peer-evidence/*cap/${{ matrix.lane }}.json
+            ${{ runner.temp }}/redclaw-peer-evidence/*cap/link-${{ matrix.lane }}.json
+            ${{ runner.temp }}/redclaw-peer-evidence/*cap/timeline-${{ matrix.lane }}.bin
+            ${{ runner.temp }}/redclaw-peer-evidence/*cap/packet-stages.csv
           if-no-files-found: warn
           retention-days: 2
 
@@ -296,6 +351,10 @@ jobs:
             if ($profileName -eq 'cap') {
               if ('${{ steps.cap.outcome }}' -ne 'success') { $failed += $profileName }
               continue
+            }
+            if ($env:RTP_STUDY -eq '1') {
+              pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName -Baseline
+              if ($LASTEXITCODE) { $failed += "base-$profileName" }
             }
             Write-Host "Running $profileName on $env:DESKTOP_ROLE"
             pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName
@@ -353,11 +412,28 @@ jobs:
         run: |
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs" \
             --jq '[.jobs[] | select(.name=="host" or .name=="controller") | {name,runner_id,head_sha}]' > evidence/jobs.json
-          python3 scripts/service/check_cloud_desktop.py evidence "$GITHUB_SHA" $DESKTOP_PROFILES
+          failed=0
+          if [ "$RTP_STUDY" = 1 ]; then
+            mkdir -p baseline
+            cp evidence/jobs.json baseline/
+            for role in host controller; do
+              dir=windows-independent-$role
+              mkdir -p "baseline/$dir"
+              for profile in $DESKTOP_PROFILES; do
+                cp -r "evidence/$dir/base-$profile" "baseline/$dir/$profile" || failed=1
+              done
+            done
+            python3 scripts/service/check_cloud_desktop.py baseline "$GITHUB_SHA" $DESKTOP_PROFILES || failed=1
+            python3 scripts/service/rtp-study/check_paths.py $DESKTOP_PROFILES || failed=1
+          fi
+          python3 scripts/service/check_cloud_desktop.py evidence "$GITHUB_SHA" $DESKTOP_PROFILES || failed=1
+          test "$failed" = 0
           test "$BUILD_RESULT" = success
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: desktop-acceptance
-          path: evidence/acceptance.json
+          path: |
+            evidence/acceptance.json
+            baseline/acceptance.json
           if-no-files-found: error

@@ -88,6 +88,8 @@
 #include "runtime/desktop_preview_output.h"
 #include "runtime/desktop_stream_counters.h"
 #include "runtime/stream_adaptive_control_state.h"
+#include "runtime/desktop_egress.h"
+#include "redclaw/net/video_rtp.h"
 #include "runtime/local_control_output.h"
 #include "runtime/input_qa_receipts.h"
 #include "runtime/runtime_loop_wake.h"
@@ -2893,9 +2895,16 @@ int run_runtime_mode(
     redclaw::diag::HostFrameTraceFile stream_frame_trace_file(stream_frame_trace,
         process_logger ? process_logger->log_path() : std::filesystem::path{});
     redclaw::net::DesktopMediaSendPacer stream_media_pacer;
+    const bool protected_backpressure = desktop_video && options.role == RuntimeRole::kHost
+        && redclaw::net::protected_backpressure_enabled();
+    redclaw::runtime::DesktopControlPriority control_priority(
+        protected_backpressure ? &stream_media_pacer : nullptr);
     redclaw::net::MediaTransportEstimate stream_transport_estimate_snapshot;
     redclaw::net::MediaCongestionDecision stream_congestion_decision_snapshot;
     std::uint64_t stream_transport_feedback_sent_total = 0;
+    std::atomic<std::uint64_t> feedback_payload_bytes{0};
+    std::atomic<std::uint64_t> feedback_arrivals{0};
+    std::atomic<std::uint64_t> receiver_stats_payload_bytes{0};
     std::uint64_t stream_transport_feedback_received_total = 0;
     std::uint64_t stream_transport_feedback_ignored_total = 0;
     std::uint64_t stream_transport_feedback_invalid_total = 0;
@@ -3166,6 +3175,7 @@ int run_runtime_mode(
     std::uint32_t stream_decoder_width = 0;
     std::uint32_t stream_decoder_height = 0;
     redclaw::net::EncodedVideoFrameReassembler stream_video_reassembly;
+    redclaw::net::VideoRtpReader stream_rtp_reader;
     redclaw::runtime::DesktopPreviewOutput preview_output;
     std::atomic<std::uint64_t> gui_preview_generation{0};
 #ifdef _WIN32
@@ -3385,6 +3395,7 @@ int run_runtime_mode(
 
     auto send_control_message = [&](redclaw::protocol::StreamControlMessageV1 message,
                                     std::string* error_detail, bool* consumed_stale = nullptr) {
+        redclaw::runtime::DesktopControlPriority::Pending priority(control_priority);
         input_qa_receipts.command(redclaw::runtime::InputQaStage::kSendBegin, message);
         std::lock_guard<std::mutex> envelope_lock(stream_control_envelope_mutex);
         input_qa_receipts.command(redclaw::runtime::InputQaStage::kSendLocked, message);
@@ -3434,10 +3445,22 @@ int run_runtime_mode(
             if (consumed_stale != nullptr) *consumed_stale = true;
             return true;
         }
+        redclaw::net::DataChannelSendOutcome control_outcome;
         const bool sent = ice_wrapper.sendDataChannelBinaryMessage(
             redclaw::net::DataChannelKind::kControl,
             {reinterpret_cast<const std::uint8_t*>(serialized.data()), serialized.size()},
-            error_detail);
+            error_detail,
+            &control_outcome);
+        if (sent) {
+            priority.submitted(control_outcome.buffered_amount);
+            using ControlType = redclaw::protocol::StreamControlMessageTypeV1;
+            if (message.type == ControlType::kMediaTransportFeedback) {
+                feedback_payload_bytes += serialized.size();
+                feedback_arrivals += message.media_transport_arrivals.size();
+            } else if (message.type == ControlType::kReceiverNetworkStats) {
+                receiver_stats_payload_bytes += serialized.size();
+            }
+        }
         if (options.role == RuntimeRole::kHost) {
             record_peer_event(PeerEvent::kHostControlSent, message.message_id, 0, serialized.size(), sent,
                 message.type == redclaw::protocol::StreamControlMessageTypeV1::kPing ? message.log_cursor : 0);
@@ -3750,8 +3773,14 @@ int run_runtime_mode(
                 std::lock_guard<std::mutex> lock(callback_mutex);
                 stream_data_channel_transport_stats_snapshot = transport_stats;
             }
+            const bool writable = control_priority.media_writable([&ice_wrapper]() {
+                redclaw::net::DataChannelTransportStats control;
+                return ice_wrapper.getDataChannelTransportStats(
+                    redclaw::net::DataChannelKind::kControl, &control, nullptr)
+                    && control.open && control.buffered_amount == 0;
+            });
             return redclaw::net::MediaPacerTransportState{
-                .open = available && transport_stats.open,
+                .open = available && transport_stats.open && writable,
                 .buffered_amount = transport_stats.buffered_amount,
             };
         },
@@ -3873,7 +3902,8 @@ int run_runtime_mode(
         0,
         0);
     ice_wrapper.onDataChannelWritable([&](redclaw::net::DataChannelKind kind) {
-        if (kind == redclaw::net::DataChannelKind::kMedia) {
+        if (kind == redclaw::net::DataChannelKind::kMedia
+            || (protected_backpressure && kind == redclaw::net::DataChannelKind::kControl)) {
             stream_media_pacer.notify_writable();
             stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kStateChanged);
         }
@@ -4449,13 +4479,16 @@ int run_runtime_mode(
             std::string threshold_error;
             (void)ice_wrapper.setDataChannelBufferedAmountLowThreshold(
                 redclaw::net::DataChannelKind::kMedia,
-                std::max<std::size_t>(
+                protected_backpressure ? 0 : std::max<std::size_t>(
                     kDesktopStreamVideoFragmentPacketBytes,
                     pacer_telemetry.buffered_limit_bytes / 2),
                 &threshold_error);
             stream_media_pacer.notify_writable();
         }
         if (kind == redclaw::net::DataChannelKind::kControl) {
+            if (protected_backpressure) {
+                (void)ice_wrapper.setDataChannelBufferedAmountLowThreshold(kind, 0, nullptr);
+            }
             auto hello = make_control_message(redclaw::protocol::StreamControlMessageTypeV1::kHello);
             hello.capture_status_version = 1;
             hello.terminal_version = redclaw::workspace::kTerminalCapabilityVersion;
@@ -5524,7 +5557,16 @@ int run_runtime_mode(
 
         redclaw::net::EncodedVideoFragmentView fragment;
         std::string fragment_error;
-        if (!redclaw::net::parse_encoded_video_fragment(message, &fragment, &fragment_error)) {
+        redclaw::net::VideoRtpScratch scratch;
+        bool parsed = false;
+        if (ice_wrapper.videoTrackActive()) {
+            std::lock_guard<std::mutex> receive_lock(stream_receive_mutex);
+            parsed = stream_rtp_reader.parse(message, scratch, fragment);
+            if (!parsed) fragment_error = "rtp_gap_or_invalid_payload";
+        } else {
+            parsed = redclaw::net::parse_encoded_video_fragment(message, &fragment, &fragment_error);
+        }
+        if (!parsed) {
             redclaw::net::EncodedVideoDropSummary drop_summary;
             {
                 std::lock_guard<std::mutex> receive_lock(stream_receive_mutex);
@@ -5977,6 +6019,8 @@ int run_runtime_mode(
 
     redclaw::net::IceGatheringConfig gathering_config;
     gathering_config.initiate_offer = options.role == RuntimeRole::kHost;
+    const auto* video_mode = std::getenv("REDCLAW_RTP_VIDEO");
+    gathering_config.video_track = desktop_video && video_mode && std::string_view(video_mode) == "1";
     gathering_config.enable_ice_tcp = options.enable_ice_tcp;
     // DHT delivery may outlast the native initial ICE burst. Keep candidates
     // immediate, with bounded initial probes; established consent remains native.
@@ -7549,6 +7593,7 @@ int run_runtime_mode(
         encoded_frame.frame_id = frame_id;
         redclaw::net::PacedEncodedVideoFrame paced_frame;
         paced_frame.trace = frame_trace;
+        paced_frame.native_rtp = ice_wrapper.videoTrackActive();
         paced_frame.frame_id = frame_id;
         paced_frame.rate_revision = output.rate_revision;
         paced_frame.capture_region_revision = output.source_region.revision;
@@ -9140,6 +9185,7 @@ int run_runtime_mode(
                     stream_decoder_width = 0;
                     stream_decoder_height = 0;
                     stream_video_reassembly.reset();
+                    stream_rtp_reader = {};
                 }
                 stream_media_pacer.reset(true);
                 stream_transport_estimator.reset();
@@ -9802,9 +9848,10 @@ int run_runtime_mode(
                 congestion_sample.local_backpressure = severe_receiver_damage
                     || transmit_failures_delta > 0;
                 congestion_sample.native_send_queue_blocked = media_transport_stats.send_blocked
-                    || media_transport_stats.buffered_amount
-                        >= std::max<std::size_t>(kDesktopStreamVideoFragmentPacketBytes,
-                            admission_telemetry.buffered_limit_bytes);
+                    || media_transport_stats.buffered_amount >= std::max(
+                        protected_backpressure ? redclaw::net::kProtectedMediaPacketBytes
+                                               : kDesktopStreamVideoFragmentPacketBytes,
+                        admission_telemetry.buffered_limit_bytes);
                 const bool send_pressure = congestion_sample.local_backpressure || congestion_sample.native_send_queue_blocked;
                 congestion_sample.transport = transport_estimate;
                 congestion_sample.demand = admission_telemetry.demand();
@@ -9885,8 +9932,9 @@ int run_runtime_mode(
                 const bool displayable_caught_up = receiver_stats.latest_displayable_frame_id != 0
                     && (receiver_stats.latest_complete_frame_id <= receiver_stats.latest_displayable_frame_id
                         || receiver_stats.latest_complete_frame_id - receiver_stats.latest_displayable_frame_id == 1);
-                const auto receiver_decode_capacity =
-                    stream_receiver_decode_capacity_controller.update({
+                const auto receiver_decode_capacity = protected_backpressure
+                    ? redclaw::net::ReceiverDecodeCapacityDecision{}
+                    : stream_receiver_decode_capacity_controller.update({
                         .playback_sample_valid = redclaw::protocol::decode_capacity_feedback_is_valid(
                             receiver_stats, last_stream_receiver_stats_snapshot),
                         .reassembled_frames = receiver_reassembled_delta,
@@ -9938,7 +9986,7 @@ int run_runtime_mode(
                 std::string low_threshold_error;
                 (void)ice_wrapper.setDataChannelBufferedAmountLowThreshold(
                     redclaw::net::DataChannelKind::kMedia,
-                    std::max<std::size_t>(
+                    protected_backpressure ? 0 : std::max<std::size_t>(
                         kDesktopStreamVideoFragmentPacketBytes,
                         pacer_telemetry.buffered_limit_bytes / 2),
                     &low_threshold_error);
@@ -10000,7 +10048,7 @@ int run_runtime_mode(
                             >= kDesktopStreamAdaptiveReliefWindowThreshold
                         || (congestion_decision.media_budget_kbps == 0
                             && receiver_decode_capacity.stable));
-                const auto adaptive_targets = redclaw::net::resolve_adaptive_stream_targets({
+                const auto adaptive_targets = redclaw::runtime::desktop_stream_targets({
                     .current_fps = clamp_stream_target_fps(adaptive_control.target_fps),
                     .current_bitrate_kbps = adaptive_control.target_bitrate_kbps,
                     .profile_ceiling_bitrate_kbps = profile_ceiling_bitrate_kbps,
@@ -10010,9 +10058,9 @@ int run_runtime_mode(
                     .relief_window = bitrate_relief_ready,
                     .network = congestion_decision,
                     .capacity = receiver_decode_capacity,
-                });
+                }, protected_backpressure);
                 std::uint32_t desired_fps = clamp_stream_target_fps(adaptive_targets.target_fps);
-                if (recent_playback_starvation
+                if (!protected_backpressure && recent_playback_starvation
                     && adaptive_control.applied_fps != 0) {
                     desired_fps = std::min(desired_fps, clamp_stream_target_fps(adaptive_control.applied_fps));
                 }
@@ -12579,6 +12627,7 @@ int run_runtime_mode(
                           << " transmit_failures=" << stream_snapshot.transmit_failures
                           << " transmit_backpressure_drops=" << stream_snapshot.transmit_backpressure_drops
                           << " transmit_local_pacing_drops=" << stream_snapshot.transmit_local_pacing_drops
+                          << " video_track_active=" << static_cast<int>(ice_wrapper.videoTrackActive())
                           << " media_fragments_sent=" << media_fragments_sent
                            << " received=" << stream_snapshot.received_frames
                            << " media_fragments_received=" << media_fragments_received
@@ -12644,6 +12693,9 @@ int run_runtime_mode(
                           << " feedback_received_total=" << transport_feedback_received
                           << " feedback_ignored_total=" << transport_feedback_ignored
                           << " feedback_invalid_total=" << transport_feedback_invalid
+                          << " feedback_payload_bytes=" << feedback_payload_bytes.load()
+                          << " feedback_arrivals=" << feedback_arrivals.load()
+                          << " receiver_stats_payload_bytes=" << receiver_stats_payload_bytes.load()
                           << " feedback_fresh="
                           << (transport_estimate.feedback_fresh ? "true" : "false")
                           << " feedback_age_ms=" << transport_estimate.feedback_age_ms
@@ -12677,6 +12729,9 @@ int run_runtime_mode(
                           << " in_flight_bytes=" << transport_estimate.in_flight_bytes
                           << " in_flight_limit_bytes="
                           << pacer_telemetry.in_flight_limit_bytes
+                          << " protected_backpressure=" << protected_backpressure
+                          << " pacer_outstanding_bytes=" << pacer_telemetry.in_flight_bytes
+                          << " control_deferrals=" << control_priority.deferrals()
                           << " pacer_active_depth=" << pacer_telemetry.active_depth
                           << " pacer_pending_depth=" << pacer_telemetry.pending_depth
                           << " pacer_deadline_drops=" << pacer_telemetry.deadline_drops

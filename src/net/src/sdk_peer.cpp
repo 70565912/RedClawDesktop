@@ -42,7 +42,22 @@ bool IceConnectivityWrapper::requireConnectionAuthentication(security::Connectio
 security::ConnectionAuthState IceConnectivityWrapper::authenticationState(std::string *detail) {
     return security::ConnectionAuthState(call(detail, [&](auto e){ return rcp2p_peer_auth_state(impl_->peer, e); }));
 }
+bool IceConnectivityWrapper::videoTrackActive() const {
+#if defined(RCP2P_VIDEO_TRACK_V1)
+    return rcp2p_peer_video_active_v1(impl_->peer) != 0;
+#else
+    return false;
+#endif
+}
 bool IceConnectivityWrapper::startGathering(const IceGatheringConfig& c, std::string *detail) {
+#if defined(RCP2P_VIDEO_TRACK_V1)
+    rcp2p_peer_enable_video_v1(impl_->peer, c.video_track);
+#else
+    if (c.video_track) {
+        if (detail) *detail = "video_track_sdk_unavailable";
+        return false;
+    }
+#endif
     std::vector<const char*> servers;
     for (const auto& server : c.ice_servers) servers.push_back(server.c_str());
     std::vector<int32_t> channels;

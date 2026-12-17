@@ -799,6 +799,7 @@ struct AdaptiveStreamTargetDecision {
 
 struct PacedEncodedVideoFrame {
     MediaFrameTrace trace;
+    bool native_rtp = false;
     std::uint64_t frame_id = 0;
     std::uint64_t rate_revision = 0;
     std::uint64_t capture_region_revision = 1;

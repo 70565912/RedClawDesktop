@@ -22,6 +22,17 @@ include(cmake/integration-tests.cmake)
 include(cmake/diag-tests.cmake)
 include(cmake/ui-tests.cmake)
 
+add_executable(redclaw_protected_backpressure_tests net/protected_backpressure_tests.cpp)
+target_link_libraries(redclaw_protected_backpressure_tests PRIVATE redclaw_net redclaw_protocol GTest::gtest_main)
+redclaw_apply_warnings(redclaw_protected_backpressure_tests)
+add_test(NAME redclaw_protected_backpressure_tests COMMAND redclaw_protected_backpressure_tests)
+set_tests_properties(redclaw_protected_backpressure_tests PROPERTIES
+    ENVIRONMENT "REDCLAW_PROTECTED_BACKPRESSURE=1" TIMEOUT 30)
+add_test(NAME redclaw_shared_exit_baseline_tests
+    COMMAND redclaw_protected_backpressure_tests --gtest_filter=SharedExit.*)
+set_tests_properties(redclaw_shared_exit_baseline_tests PROPERTIES
+    ENVIRONMENT "REDCLAW_PROTECTED_BACKPRESSURE=0" TIMEOUT 30)
+
 add_executable(redclaw_media_pacer_wait_tests net/media_pacer_wait_tests.cpp)
 target_link_libraries(redclaw_media_pacer_wait_tests PRIVATE redclaw_net GTest::gtest_main)
 redclaw_apply_warnings(redclaw_media_pacer_wait_tests)

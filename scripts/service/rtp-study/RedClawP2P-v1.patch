@@ -1,0 +1,158 @@
+diff --git a/include/rcp2p/peer.h b/include/rcp2p/peer.h
+index cb413e9..43c9210 100644
+--- a/include/rcp2p/peer.h
++++ b/include/rcp2p/peer.h
+@@ -154,0 +155,8 @@ RCP2P_API void rcp2p_peer_destroy(rcp2p_peer *peer);
++
++#define RCP2P_VIDEO_TRACK_V1 1
++/* Before peer_start, opt into native H264/H265 RTP for MEDIA only. Both
++ * peers must opt in. The existing binary callback borrows one plaintext
++ * RTP packet until it returns. Control messages remain on the data channel.
++ * Query after authentication before choosing the media packet format. */
++RCP2P_API void rcp2p_peer_enable_video_v1(rcp2p_peer *peer, int32_t enabled);
++RCP2P_API int32_t rcp2p_peer_video_active_v1(rcp2p_peer *peer);
+diff --git a/src/api/peer.cpp b/src/api/peer.cpp
+index 56900f4..0430664 100644
+--- a/src/api/peer.cpp
++++ b/src/api/peer.cpp
+@@ -8,0 +9 @@ struct rcp2p_peer {
++    bool video_track = false;
+@@ -21,0 +23,8 @@ void rcp2p_peer_destroy(rcp2p_peer *p) { delete p; }
++void rcp2p_peer_enable_video_v1(rcp2p_peer *peer, int32_t enabled) {
++    if (peer) {
++        peer->video_track = enabled == 1;
++    }
++}
++int32_t rcp2p_peer_video_active_v1(rcp2p_peer *peer) {
++    return peer && peer->native.videoTrackActive();
++}
+@@ -51,0 +61 @@ int32_t rcp2p_peer_start(rcp2p_peer *p, const rcp2p_peer_config *c, rcp2p_error
++        cfg.video_track = p->video_track;
+diff --git a/src/net/include/redclaw/net/net_module.h b/src/net/include/redclaw/net/net_module.h
+index 5ea2544..67a0171 100644
+--- a/src/net/include/redclaw/net/net_module.h
++++ b/src/net/include/redclaw/net/net_module.h
+@@ -56,0 +57 @@ struct IceGatheringConfig {
++    bool video_track = false;
+@@ -179,0 +181 @@ public:
++    bool videoTrackActive() const;
+diff --git a/src/net/src/net_module.cpp b/src/net/src/net_module.cpp
+index c73e0aa..09b0d1c 100644
+--- a/src/net/src/net_module.cpp
++++ b/src/net/src/net_module.cpp
+@@ -430,0 +431,3 @@ class IceConnectivityWrapper::Impl : public std::enable_shared_from_this<Impl> {
++    std::shared_ptr<rtc::Track> video_track_;
++    bool video_requested_ = false;
++    bool video_negotiated_ = false;
+@@ -734,0 +738,3 @@ class IceConnectivityWrapper::Impl : public std::enable_shared_from_this<Impl> {
++            if (s.video_negotiated_ && *kind == DataChannelKind::kMedia) {
++                return;
++            }
+@@ -746,0 +753,39 @@ public:
++    bool video_track_active() const {
++        std::lock_guard lock(mutex_);
++        return video_negotiated_ && application_ready_locked();
++    }
++
++    void bind_video(std::shared_ptr<rtc::Track> track, std::uint64_t generation) {
++        if (!track || track->mid() != "rcvideo") {
++            return;
++        }
++        {
++            std::lock_guard lock(mutex_);
++            if (!current_locked(generation, {}, 0) || !video_requested_ || video_track_) {
++                return;
++            }
++            video_track_ = track;
++            if (initiates_offer_) {
++                return;
++            }
++        }
++        track->onMessage(guarded(generation, {}, 0,
++            [](Impl& self, auto& lock, rtc::message_variant message) {
++                const auto* data = std::get_if<rtc::binary>(&message);
++                if (!data || data->size() < 12 || data->size() > 1200
++                    || !self.video_negotiated_ || !self.application_ready_locked()) {
++                    return;
++                }
++                const auto* bytes = reinterpret_cast<const std::uint8_t*>(data->data());
++                const auto pt = bytes[1] & 0x7f;
++                if ((pt != 96 && pt != 98) || (bytes[0] >> 6) != 2) {
++                    return;
++                }
++                auto callback = self.data_channel_binary_message_callback_;
++                lock.unlock();
++                if (callback) {
++                    callback(DataChannelKind::kMedia, {bytes, data->size()});
++                }
++            }));
++    }
++
+@@ -767,0 +813 @@ public:
++            video_requested_ = config.video_track;
+@@ -850 +896,7 @@ public:
+-                const auto sdp = mapping ? with_mapped_udp_candidates(std::string(description), *mapping) : std::string(description);
++                auto sdp = mapping ? with_mapped_udp_candidates(std::string(description), *mapping) : std::string(description);
++                const auto first_media = sdp.find("m=");
++                if (s.video_requested_ && first_media != std::string::npos
++                    && (s.initiates_offer_ || s.video_negotiated_)) {
++                    sdp.insert(first_media, s.initiates_offer_
++                        ? "a=x-redclaw-track:send-v1\r\n" : "a=x-redclaw-track:receive-v1\r\n");
++                }
+@@ -855,0 +908,15 @@ public:
++            if (config.video_track) {
++                if (config.initiate_offer) {
++                    rtc::Description::Video video("rcvideo", rtc::Description::Direction::SendOnly);
++                    video.addH264Codec(96, "packetization-mode=1");
++                    video.addH265Codec(98);
++                    video.addSSRC(0x52435631, "redclaw-video", "desktop", "rcvideo");
++                    bind_video(peer->addTrack(video), generation);
++                } else {
++                    peer->onTrack(guarded(generation, {}, 0,
++                        [generation](Impl& self, auto& lock, std::shared_ptr<rtc::Track> track) {
++                            lock.unlock();
++                            self.bind_video(std::move(track), generation);
++                        }));
++                }
++            }
+@@ -953,0 +1021,7 @@ public:
++                    // A distinct answer token prevents an older endpoint
++                    // reflecting the offer from selecting a new wire format.
++                    video_negotiated_ = video_requested_
++                        && sdp.find(offer ? "a=x-redclaw-track:send-v1" : "a=x-redclaw-track:receive-v1") != std::string::npos
++                        && sdp.find("a=mid:rcvideo") != std::string::npos
++                        && sdp.find("a=rtpmap:96 H264/90000") != std::string::npos
++                        && sdp.find("a=rtpmap:98 H265/90000") != std::string::npos;
+@@ -982,0 +1057,23 @@ public:
++        if (kind == DataChannelKind::kMedia) {
++            std::shared_ptr<rtc::Track> track;
++            {
++                std::lock_guard lock(mutex_);
++                if (video_negotiated_) {
++                    if (!application_ready_locked() || !initiates_offer_ || !video_track_) {
++                        return false;
++                    }
++                    track = video_track_;
++                }
++            }
++            if (track) {
++                if (bytes.size() < 12 || bytes.size() > 1200 || (bytes[0] >> 6) != 2
++                    || !track->isOpen()) {
++                    assign_error("video_track_unavailable", error);
++                    return false;
++                }
++                if (outcome) {
++                    *outcome = {};
++                }
++                return track->send(reinterpret_cast<const rtc::byte*>(bytes.data()), bytes.size());
++            }
++        }
+@@ -1105,0 +1203,3 @@ public:
++            video_track_.reset();
++            video_negotiated_ = false;
++            video_requested_ = false;
+@@ -1186,0 +1287,4 @@ TransportDiagnostics IceConnectivityWrapper::diagnostics() const { return impl_-
++bool IceConnectivityWrapper::videoTrackActive() const {
++    return impl_->video_track_active();
++}
++

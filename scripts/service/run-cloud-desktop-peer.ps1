@@ -7,6 +7,7 @@ param(
     [ValidateSet('cap','ref1100','ref840','ref1000','curve','curve2','curve3','varying','network','loss','scenes',
         'overview')]
     [string]$ProfileName,
+    [switch]$Baseline,
     [switch]$Prepare
 )
 
@@ -17,12 +18,17 @@ $Phase = switch ($ProfileName) {
     'scenes' { 'RunScenes' }
     default { 'RunNetwork' }
 }
-$root = Join-Path $env:RUNNER_TEMP "redclaw-cloud-peer/$ProfileName"
+$caseName = if ($Baseline) { "base-$ProfileName" } else { $ProfileName }
+if ($env:RTP_STUDY -eq '1') {
+    $env:REDCLAW_RTP_VIDEO = if ($Baseline) { '0' } else { '1' }
+    $env:REDCLAW_PROTECTED_BACKPRESSURE = '0'
+}
+$root = Join-Path $env:RUNNER_TEMP "redclaw-cloud-peer/$caseName"
 $privatePath = Join-Path $root 'handshake-private.dpapi'
 $keyPath = Join-Path $root 'handshake-public.bin'
 $runtimeLogs = Join-Path $root 'runtime'
-$evidence = Join-Path $env:RUNNER_TEMP "redclaw-peer-evidence/$ProfileName"
-$context = "$($env:GITHUB_REPOSITORY)/$($env:GITHUB_RUN_ID)/$($env:GITHUB_RUN_ATTEMPT)/$ProfileName"
+$evidence = Join-Path $env:RUNNER_TEMP "redclaw-peer-evidence/$caseName"
+$context = "$($env:GITHUB_REPOSITORY)/$($env:GITHUB_RUN_ID)/$($env:GITHUB_RUN_ATTEMPT)/$caseName"
 New-Item -ItemType Directory -Force -Path $root, $evidence | Out-Null
 
 if ($Prepare) {
@@ -266,7 +272,7 @@ try {
             [Security.Cryptography.DataProtectionScope]::CurrentUser)
         $localKey = [Security.Cryptography.CngKey]::Import(
             $rawPrivate, [Security.Cryptography.CngKeyBlobFormat]::EccPrivateBlob)
-        $peerPublicPath = Join-Path $peerDirectory "$ProfileName/handshake-public.bin"
+        $peerPublicPath = Join-Path $peerDirectory "$caseName/handshake-public.bin"
         if (-not (Test-Path -LiteralPath $peerPublicPath)) {
             # Single-file artifacts may omit the root directory.
             $peerPublicPath = Join-Path $peerDirectory 'handshake-public.bin'
@@ -540,6 +546,8 @@ try {
                 $reason = [regex]::Match($_, '\btrial_rollback=(none|playback_interrupted|transport_pressure|rtt_pressure|media_queue_growth|confirmation_timeout|insufficient_evidence|sender_underfilled)\b')
                 [ordered]@{ utc = $utc; fields = Read-NumericFields $_ @(
                     'captured','transmitted','received','encoded_frames_reassembled','media_fragments_received',
+                    'video_track_active','media_fragments_sent','fragment_parse_failures','reassembly_failures',
+                    'feedback_payload_bytes','receiver_stats_payload_bytes','transmit_failures',
                     'thumbnail_submitted','thumbnail_sent','thumbnail_failed','thumbnail_discarded',
                     'decision_ms','rtt_sample','sequence','frame_id','delivery_valid','measured_delivery_kbps','matched_packet_kbps',
                     'trial_active','trial_initial_queue_ms','media_queue_ms','queue_excess_ms','queue_allowance_us',
@@ -580,6 +588,16 @@ try {
 } finally {
     if ($traceJob) { Remove-Job -Job $traceJob -Force }
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }
+    if ($env:RTP_STUDY -eq '1' -and $runtime) {
+        $receipt.requested_rtp = -not $Baseline
+        $receipt.media_paths = @(Get-RuntimeLines | ForEach-Object {
+            if ($_ -match '\bvideo_track_active=([01])\s+media_fragments_sent=(\d+)\s+received=\d+\s+media_fragments_received=(\d+)' -and
+                    ([long]$Matches[2] + [long]$Matches[3]) -gt 0) { [int]$Matches[1] }
+        } | Sort-Object -Unique)
+        $receipt.video_codecs = @(Get-RuntimeLines | ForEach-Object {
+            if ($_ -match 'Runtime desktop video encoder started role=host codec=(h264|hevc)\b') { $Matches[1] }
+        } | Sort-Object -Unique)
+    }
     if ($runtime -and -not $runtime.HasExited) {
         $runtime.Kill($true)
         $runtime.WaitForExit()
