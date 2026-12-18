@@ -104,7 +104,7 @@ TEST(PacerWakeLifecycle, ResetAndStopCancelLongAdmissionWait) {
     }
 }
 
-TEST(PacerWakeLifecycle, CadenceSurvivesNotificationsAndResetAllowsNewGeneration) {
+TEST(PacerWakeLifecycle, OneFpsMetadataDoesNotDelayAnIdleSenderOrReset) {
     std::mutex mutex;
     std::condition_variable changed;
     std::atomic<unsigned> sent{0};
@@ -124,20 +124,26 @@ TEST(PacerWakeLifecycle, CadenceSurvivesNotificationsAndResetAllowsNewGeneration
         pacer.notify_writable();
         std::this_thread::sleep_for(5ms);
     }
-    EXPECT_EQ(sent, 1U); // Wakes alone must not bypass the one-second frame clock.
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(changed.wait_for(lock, 500ms, [&] { return sent == 2 && pacer.can_accept_frame(); }));
+    }
     pacer.reset(false);
     ASSERT_TRUE(pacer.submit(small_frame(3)));
     { std::unique_lock lock(mutex);
-      EXPECT_TRUE(changed.wait_for(lock, 500ms, [&] { return sent == 2 && pacer.can_accept_frame(); })); }
+      EXPECT_TRUE(changed.wait_for(lock, 500ms, [&] { return sent == 3 && pacer.can_accept_frame(); })); }
     ASSERT_TRUE(pacer.submit(small_frame(4)));
-    std::this_thread::sleep_for(20ms);
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(changed.wait_for(lock, 500ms, [&] { return sent == 4; }));
+    }
     auto stop = std::async(std::launch::async, [&] { pacer.stop(); });
     EXPECT_EQ(stop.wait_for(500ms), std::future_status::ready);
     stop.get();
-    EXPECT_EQ(sent, 2U);
+    EXPECT_EQ(sent, 4U);
 }
 
-TEST(OptionalQualityYield, DiscardBeforeAdmissionFreesTheQueue) {
+TEST(PacerWakeLifecycle, BusySenderBlocksReservationAndCannotQueueAnySuccessor) {
     std::mutex mutex;
     std::condition_variable changed;
     std::atomic<int> sends_entered{0};
@@ -188,8 +194,6 @@ TEST(OptionalQualityYield, DiscardBeforeAdmissionFreesTheQueue) {
     }
     auto in_flight = small_frame(2);
     in_flight.target_fps = 60;
-    in_flight.optional_quality_refresh = true;
-    in_flight.keyframe_refresh_generation = 4;
     ASSERT_TRUE(pacer.submit(in_flight));
     {
         std::unique_lock lock(mutex);
@@ -200,16 +204,22 @@ TEST(OptionalQualityYield, DiscardBeforeAdmissionFreesTheQueue) {
     queued.optional_quality_refresh = true;
     queued.quality_still_refresh = false;
     queued.keyframe_refresh_generation = 4;
-    ASSERT_TRUE(pacer.submit(queued));
+    EXPECT_FALSE(pacer.submit(queued));
     EXPECT_FALSE(pacer.can_accept_frame());
+    EXPECT_FALSE(pacer.reserve_encode());
     const auto admission = pacer.admit_encode(true);
+    EXPECT_FALSE(admission.ready());
+    EXPECT_EQ(pacer.telemetry().active_depth, 1U);
+    EXPECT_EQ(pacer.telemetry().pending_depth, 0U);
+    release_send.store(true);
+    changed.notify_all();
     {
         std::unique_lock lock(mutex);
-        ASSERT_TRUE(changed.wait_for(lock, 1s, [&] { return !dropped_ids.empty(); }));
+        ASSERT_TRUE(changed.wait_for(lock, 1s, [&] { return pacer.can_accept_frame(); }));
+        EXPECT_TRUE(dropped_ids.empty());
     }
-    EXPECT_EQ(dropped_ids.front(), 3U);
-    EXPECT_GE(pacer.telemetry().dependency_pending_drops, 1U);
-    EXPECT_TRUE(admission.ready());
+    EXPECT_EQ(sends_entered.load(), 2);
+    EXPECT_EQ(pacer.telemetry().dependency_pending_drops, 0U);
     EXPECT_TRUE(pacer.can_accept_frame());
 }
 
@@ -256,7 +266,12 @@ TEST(OptionalQualityYield, AdmittedRecoveryStopsActiveOptionalAfterOneFragment) 
         std::unique_lock lock(mutex);
         ASSERT_TRUE(changed.wait_for(lock, 1s, [&] { return transport_blocked.load(); }));
     }
-    ASSERT_TRUE(pacer.admit_encode(true).ready());
+    ASSERT_FALSE(pacer.admit_encode(true).ready());
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(changed.wait_for(lock, 1s, [&] { return pacer.can_accept_frame(); }));
+        ASSERT_TRUE(pacer.telemetry().keyframe_required);
+    }
 
     auto recovery = small_frame(3);
     recovery.recovery_frame = true;

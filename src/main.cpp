@@ -2899,9 +2899,8 @@ int run_runtime_mode(
     redclaw::net::DesktopMediaSendPacer stream_media_pacer;
     const bool protected_backpressure = desktop_video && options.role == RuntimeRole::kHost
         && redclaw::net::protected_backpressure_enabled();
-    const bool protect_srtp = desktop_video && options.role == RuntimeRole::kHost
-        && redclaw::net::srtp_control_priority_enabled();
-    const bool prioritize_control = protected_backpressure || protect_srtp;
+    const bool prioritize_control = desktop_video && options.role == RuntimeRole::kHost;
+    const bool protect_srtp = prioritize_control && redclaw::net::desktop_flag_enabled("REDCLAW_RTP_VIDEO");
     redclaw::runtime::DesktopControlPriority control_priority(
         prioritize_control ? &stream_media_pacer : nullptr);
     redclaw::net::MediaTransportEstimate stream_transport_estimate_snapshot;
@@ -3129,8 +3128,6 @@ int run_runtime_mode(
     redclaw::session::HostStreamWorkCoordinator stream_work_coordinator;
     redclaw::session::ControllerDecoderRecoveryCoordinator
         stream_decoder_recovery_coordinator;
-    redclaw::net::ReceiverDecodeCapacityController
-        stream_receiver_decode_capacity_controller;
     std::uint64_t stream_latest_displayable_frame_id = 0;
     std::uint64_t stream_latest_displayable_keyframe_id = 0;
     std::uint64_t stream_latest_presented_frame_id = 0;
@@ -4625,7 +4622,6 @@ int run_runtime_mode(
         stream_transport_estimator.reset();
         stream_congestion_controller.reset();
         stream_decoder_recovery_coordinator.reset();
-        stream_receiver_decode_capacity_controller.reset();
         {
             std::lock_guard<std::mutex> feedback_lock(stream_transport_feedback_mutex);
             stream_transport_feedback_recorder.reset();
@@ -6795,13 +6791,8 @@ int run_runtime_mode(
             }
         }
 
-        // Encoding is admitted only when the adaptive FIFO has capacity.
-        // The capture side already owns the two-slot
-        // latest-frame policy, so network pressure skips old capture
-        // opportunities without damaging the encoder prediction chain.
-        if (recovery_needs_capacity) {
-            stream_media_pacer.discard_optional_quality_pending();
-        }
+        // Only the sender's idle slot authorizes an encode. Take the latest
+        // capture after admission, before doing any work on this frame.
         if (!stream_media_pacer.can_accept_frame()) {
             return;
         }
@@ -6931,8 +6922,7 @@ int run_runtime_mode(
             stream_encoder_session.stop();
             stream_encoder_started = false;
         }
-        const std::uint32_t adaptive_target_fps = clamp_stream_target_fps(
-            adaptive_control.target_fps == 0 ? kDesktopStreamTargetFps : adaptive_control.target_fps);
+        constexpr auto adaptive_target_fps = kDesktopStreamTargetFps;
         const std::uint64_t encode_interval_ms = stream_frame_interval_ms(adaptive_target_fps);
 
         const auto next_stream_encode_ms = stream_encode_cadence.due_ms(adaptive_target_fps);
@@ -7797,8 +7787,7 @@ int run_runtime_mode(
                 std::uint64_t geometry_revision = 0;
                 {
                     std::lock_guard lock(callback_mutex);
-                    readiness.due_ms = stream_encode_cadence.due_ms(
-                        resolve_stream_target_fps(stream_adaptive_control_snapshot));
+                    readiness.due_ms = stream_encode_cadence.due_ms(kDesktopStreamTargetFps);
                     if (!stream_encoder_started) {
                         readiness.due_ms = std::max(readiness.due_ms, stream_encoder_start_retry_after_ms);
                     }
@@ -9197,7 +9186,6 @@ int run_runtime_mode(
                 stream_transport_estimator.reset();
                 stream_congestion_controller.reset();
                 stream_decoder_recovery_coordinator.reset();
-                stream_receiver_decode_capacity_controller.reset();
                 {
                     std::lock_guard<std::mutex> feedback_lock(
                         stream_transport_feedback_mutex);
@@ -9861,24 +9849,11 @@ int run_runtime_mode(
                 const bool send_pressure = congestion_sample.local_backpressure || congestion_sample.native_send_queue_blocked;
                 congestion_sample.transport = transport_estimate;
                 congestion_sample.demand = admission_telemetry.demand();
-                congestion_sample.demand.target_fps = clamp_stream_target_fps(adaptive_control.target_fps);
-                // Receiver decode capacity already changes the encoder target
-                // through select_stream_target_fps(). Feeding the observed
-                // decode period back into the sender cadence creates a closed
-                // loop where a temporary slowdown becomes its own rate limit.
-                congestion_sample.demand.receiver_frame_period_us = 0;
+                congestion_sample.demand.target_fps = kDesktopStreamTargetFps;
                 congestion_sample.recovery_budget_blocked = admission_telemetry.keyframe_required
                     && admission_telemetry.rejected_wire_bytes != 0;
                 congestion_sample.media_channel_open = media_transport_stats.open;
                 congestion_sample.buffered_amount = media_transport_stats.buffered_amount;
-                const bool transport_healthy = transport_estimate.feedback_fresh
-                    && transmit_failures_delta == 0
-                    && transmit_backpressure_delta == 0
-                    && encoder_backpressure_delta == 0
-                    && encode_budget_pressure
-                        == redclaw::net::AvailableEncodeBudgetPressure::kStable;
-                const bool media_path_healthy = transport_healthy && !recent_playback_starvation;
-                const bool recovery_path_healthy = media_path_healthy && low_rtt_sample;
                 const bool playback_identity_changed = receiver_stats.playback_feedback_version == 1
                     && last_stream_receiver_stats_snapshot.playback_feedback_version == 1
                     && (receiver_stats.playback_session != last_stream_receiver_stats_snapshot.playback_session
@@ -9890,8 +9865,6 @@ int run_runtime_mode(
                 congestion_sample.width = encoded_width;
                 congestion_sample.height = encoded_height;
                 congestion_sample.codec = static_cast<std::uint32_t>(encoded_codec);
-                congestion_sample.maximum_fps = kDesktopStreamTargetFps;
-                congestion_sample.presentation_advanced = presented_delta != 0;
                 if (transmitted_frames.value_or(0) != 0 && receiver_stats.playback_feedback_version == 1
                     && transport_estimate.matched_feedback_id != 0 && !playback_identity_changed) {
                     const auto bytes = stream_total_delta(stream_snapshot.transmitted_wire_bytes_at_rate_revision,
@@ -9899,91 +9872,7 @@ int run_runtime_mode(
                     congestion_sample.mean_frame_wire_bytes = static_cast<std::uint32_t>(
                         std::min<std::uint64_t>(bytes / *transmitted_frames, UINT32_MAX));
                 }
-                // The controller owns the RTT gate. A healthy train can finish
-                // during an isolated RTT observation without granting a trial.
-                const bool healthy_playback_path = transport_healthy && rtt_sample_fresh && !send_pressure
-                    && !receiver_stats.playback_paused
-                    && !playback_identity_changed && receiver_stats.playback_feedback_version == 1
-                    && redclaw::protocol::decode_capacity_feedback_is_valid(receiver_stats, last_stream_receiver_stats_snapshot)
-                    && receiver_dropped_delta == 0
-                    && adaptation_source_snapshot.state == redclaw::session::DesktopSourceActivityState::kActive;
-                congestion_sample.cadence_probe_allowed = healthy_playback_path && receiver_stats_match_current_revision
-                    && (!recent_playback_starvation || (receiver_reassembly_timeout_delta == 0
-                        && redclaw::runtime::can_probe_during_playback_hold(
-                            congestion_sample,
-                            adaptive_control.last_playback_starvation_ms,
-                            transmitted_frames.value_or(0),
-                            receiver_decoded_delta,
-                            presented_delta)));
                 const auto congestion_decision = stream_congestion_controller.update(congestion_sample);
-                // During an isolated RTT watch, healthy media can still
-                // contribute delivery evidence. Probes and confirmation
-                // continue to require their separate clear RTT gates.
-                const bool receiver_decode_network_stable = media_path_healthy
-                    && (low_rtt_sample || (rtt_sample_fresh
-                        && congestion_decision.rtt_recovery.state == redclaw::net::RttRecoveryState::kWatching
-                        && transport_estimate.loss_per_mille == 0 && !send_pressure))
-                    && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable;
-                const bool queue_trial_allowed = recovery_path_healthy && !receiver_decode_network_stable
-                    && (congestion_decision.draining_probe_budget
-                        || transport_estimate.bounded_queue_excess_ms * 1000ULL > congestion_decision.queue_allowance_us)
-                    && receiver_stats.playback_feedback_version == 1
-                    && congestion_sample.media_channel_open && !send_pressure
-                    && !congestion_sample.demand.token_limited && !congestion_sample.demand.resource_limited
-                    && !congestion_sample.recovery_budget_blocked && !congestion_decision.backoff
-                    && !congestion_decision.reduce_fps && transport_estimate.loss_per_mille == 0
-                    && receiver_dropped_delta == 0 && receiver_reassembly_timeout_delta == 0
-                    && congestion_decision.recovery_probe.phase != redclaw::net::MediaRecoveryProbePhase::kProbing
-                    && rtt_signal.queue_delay_ms * 1000ULL <= congestion_decision.queue_allowance_us;
-                const bool displayable_caught_up = receiver_stats.latest_displayable_frame_id != 0
-                    && (receiver_stats.latest_complete_frame_id <= receiver_stats.latest_displayable_frame_id
-                        || receiver_stats.latest_complete_frame_id - receiver_stats.latest_displayable_frame_id == 1);
-                const auto receiver_decode_capacity = protected_backpressure
-                    ? redclaw::net::ReceiverDecodeCapacityDecision{}
-                    : stream_receiver_decode_capacity_controller.update({
-                        .playback_sample_valid = redclaw::protocol::decode_capacity_feedback_is_valid(
-                            receiver_stats, last_stream_receiver_stats_snapshot),
-                        .reassembled_frames = receiver_reassembled_delta,
-                        .decoded_frames = receiver_decoded_delta,
-                        .window_ms = adaptation_window_ms,
-                        .current_target_fps = clamp_stream_target_fps(adaptive_control.target_fps),
-                        .maximum_target_fps = kDesktopStreamTargetFps,
-                        .revision_consistent = receiver_stats_match_current_revision,
-                        .source_active = adaptation_source_snapshot.state
-                            == redclaw::session::DesktopSourceActivityState::kActive,
-                        .network_stable = receiver_decode_network_stable,
-                        .hard_pressure = congestion_decision.backoff || ping_timeout_delta > 0
-                            || encoder_backpressure_delta > 0,
-                        .rate_revision = adaptive_control.rate_revision,
-                        .source_revision = adaptation_source_snapshot.revision,
-                        .displayable_caught_up = displayable_caught_up,
-                        .queue_trial_allowed = queue_trial_allowed,
-                        .presentation_feedback_available = receiver_stats.playback_feedback_version == 1,
-                        .matched_feedback_id = transport_estimate.feedback_fresh ? transport_estimate.matched_feedback_id : 0,
-                        .trial_blocked = send_pressure || congestion_decision.reduce_fps
-                            || (transport_estimate.feedback_fresh && transport_estimate.loss_per_mille != 0)
-                            || recent_playback_starvation,
-                        .rtt_recovery_state = congestion_decision.rtt_recovery.state,
-                        .playback_interrupted = receiver_stats.playback_paused || playback_identity_changed,
-                        .native_send_queue_empty = media_transport_stats.buffered_amount == 0,
-                        .presented_frames = stream_total_delta(receiver_stats.rendered_frames,
-                            last_stream_receiver_stats_snapshot.rendered_frames),
-                        .media_queue_ms = transport_estimate.queue_delay_ms + transport_estimate.bounded_queue_excess_ms,
-                        .transmitted_frames = transmitted_frames,
-                        .wire_bytes_per_frame = congestion_decision.wire_bytes_per_frame,
-                        .probed_target_fps = congestion_decision.budget_probed ? congestion_decision.budget_target_fps : 0,
-                        .clear_probe_generation = congestion_decision.clear_probe_budget
-                            ? congestion_decision.recovery_probe.generation : 0,
-                        .healthy_media_rtt_queue_ms = healthy_playback_path && !recent_playback_starvation
-                                && rtt_signal.valid && !rtt_signal.severe_pressure
-                                && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable
-                                && transport_estimate.loss_per_mille == 0
-                                && receiver_stats.dropped_frames == last_stream_receiver_stats_snapshot.dropped_frames
-                                && receiver_stats.reassembly_timeouts == last_stream_receiver_stats_snapshot.reassembly_timeouts
-                            ? std::optional{rtt_signal.queue_delay_ms} : std::nullopt,
-                        .reused_rtt_ack = !fresh_rtt_sample,
-                        .probed_budget_kbps = congestion_decision.budget_probed ? congestion_decision.media_budget_kbps : 0,
-                    });
                 stream_media_pacer.update_policy(
                     congestion_decision,
                     rtt_telemetry.smoothed_rtt_ms,
@@ -10001,15 +9890,6 @@ int run_runtime_mode(
                 const std::uint32_t frame_present_fps_hint = stream_fps_hint_from_frame_present_delta(
                     capture_telemetry.frame_present_delta_ms);
 
-                std::uint32_t source_fps_hint = 0;
-                if (capture_fps_hint > 0) {
-                    source_fps_hint = capture_fps_hint;
-                } else if (frame_present_fps_hint > 0) {
-                    source_fps_hint = frame_present_fps_hint;
-                }
-                if (source_fps_hint == 0) {
-                    source_fps_hint = clamp_stream_target_fps(adaptive_control.target_fps);
-                }
 
                 std::uint32_t profile_ceiling_bitrate_kbps = adaptive_control.target_bitrate_kbps;
                 const std::uint32_t bitrate_width = encoded_width > 0 ? encoded_width : source_width;
@@ -10045,17 +9925,10 @@ int run_runtime_mode(
                     && encoder_backpressure_delta == 0
                     && low_rtt_sample
                     && congestion_decision.pressure == redclaw::net::MediaNetworkPressure::kStable
-                    && !receiver_decode_capacity.trial_active
                     && congestion_decision.recovery_probe.phase
                         != redclaw::net::MediaRecoveryProbePhase::kProbing
-                    && (adaptive_control.target_fps >= kDesktopStreamTargetFps
-                        || (receiver_decode_capacity.valid && receiver_decode_capacity.stable))
-                    && (adaptive_control.relief_window_count
-                            >= kDesktopStreamAdaptiveReliefWindowThreshold
-                        || (congestion_decision.media_budget_kbps == 0
-                            && receiver_decode_capacity.stable));
-                const auto adaptive_targets = redclaw::runtime::desktop_stream_targets({
-                    .current_fps = clamp_stream_target_fps(adaptive_control.target_fps),
+                    && adaptive_control.relief_window_count >= kDesktopStreamAdaptiveReliefWindowThreshold;
+                const auto adaptive_targets = redclaw::net::resolve_adaptive_stream_targets({
                     .current_bitrate_kbps = adaptive_control.target_bitrate_kbps,
                     .profile_ceiling_bitrate_kbps = profile_ceiling_bitrate_kbps,
                     .bitrate_floor_kbps = kDesktopStreamAdaptiveBitrateFloorKbps,
@@ -10063,31 +9936,18 @@ int run_runtime_mode(
                     .encoder_pressure = encoder_backpressure_delta > 0,
                     .relief_window = bitrate_relief_ready,
                     .network = congestion_decision,
-                    .capacity = receiver_decode_capacity,
-                }, protected_backpressure);
-                std::uint32_t desired_fps = clamp_stream_target_fps(adaptive_targets.target_fps);
-                if (!protected_backpressure && recent_playback_starvation
-                    && adaptive_control.applied_fps != 0) {
-                    desired_fps = std::min(desired_fps, clamp_stream_target_fps(adaptive_control.applied_fps));
-                }
-                // The separate recovery fixture constrains the actual encoder
-                // target. On release the ordinary controller owns every step.
-                const bool qa_one_fps = options.role == RuntimeRole::kHost && qa_latch.active();
-                if (qa_one_fps) {
-                    desired_fps = 1;
-                }
+                });
+                constexpr auto desired_fps = kDesktopStreamTargetFps;
                 const std::uint32_t desired_bitrate_kbps = adaptive_targets.target_bitrate_kbps;
                 const std::uint32_t desired_max_bitrate_kbps = adaptive_targets.target_max_bitrate_kbps;
 
-                const bool target_changed = desired_fps != adaptive_control.target_fps
-                    || (desired_bitrate_kbps != 0 && desired_bitrate_kbps != adaptive_control.target_bitrate_kbps)
+                const bool target_changed =
+                    (desired_bitrate_kbps != 0 && desired_bitrate_kbps != adaptive_control.target_bitrate_kbps)
                     || (desired_max_bitrate_kbps != 0 && desired_max_bitrate_kbps != adaptive_control.target_max_bitrate_kbps);
-                if (target_changed || congestion_decision.backoff || congestion_decision.budget_cut
+                if (target_changed || congestion_decision.backoff || congestion_decision.cut_bitrate
                     || congestion_decision.probe
                     || congestion_decision.rtt_recovery.state_changed
-                    || checks_video_frames(options.video_mode)
-                    || receiver_decode_capacity.trial_confirmed
-                    || receiver_decode_capacity.trial_rollback != redclaw::net::FrameRateTrialRollback::kNone) {
+                    || checks_video_frames(options.video_mode)) {
                     const auto& rtt_recovery = congestion_decision.rtt_recovery;
                     std::cout << "Runtime stream adaptation decision"
                               << " decision_ms=" << adaptation_sample_ms
@@ -10097,15 +9957,10 @@ int run_runtime_mode(
                               << " measured_delivery_kbps=" << transport_estimate.delivery_bitrate_kbps
                               << " rate_revision=" << adaptive_control.rate_revision
                               << " source_revision=" << adaptation_source_snapshot.revision
-                              << " media_budget_kbps=" << congestion_decision.media_budget_kbps
                               << " wire_bytes_per_frame=" << congestion_decision.wire_bytes_per_frame
-                              << " budget_fps=" << congestion_decision.budget_target_fps
-                              << " budget_cut=" << congestion_decision.budget_cut
                               << " probe_generation=" << congestion_decision.recovery_probe.generation
                               << " probe_phase=" << static_cast<int>(congestion_decision.recovery_probe.phase)
                               << " probe_stop=" << static_cast<int>(congestion_decision.recovery_probe.stop)
-                              << " retry_remaining_ms=" << receiver_decode_capacity.retry_remaining_ms
-                              << " intermediate_retry=" << receiver_decode_capacity.intermediate_retry
                               << " rtt_state=" << static_cast<int>(congestion_decision.rtt_recovery.state)
                               << " probe_packets_sent=" << pacer_telemetry.probe_packets_sent
                               << " probe_end_sequence=" << pacer_telemetry.probe_end_sequence
@@ -10114,16 +9969,13 @@ int run_runtime_mode(
                               << " probe_delivery_kbps=" << transport_estimate.probe_delivery_bitrate_kbps
                               << " probe_rate_valid=" << transport_estimate.probe_rate_valid
                               << " latest_ack_sequence=" << transport_estimate.latest_acknowledged_sequence
-                              << " budget_probed=" << congestion_decision.budget_probed
-                              << " clear_probe_budget=" << congestion_decision.clear_probe_budget
-                              << " cadence_probe_kbps=" << congestion_decision.recovery_probe.cadence_probe_kbps
-                              << " draining_probe_budget=" << congestion_decision.draining_probe_budget
-                              << " qa_one_fps=" << qa_one_fps
+                              << " natural_backpressure=1"
+                              << " encoded_waiting=" << pacer_telemetry.pending_depth
+                              << " active_frames=" << pacer_telemetry.active_depth
                               << " fps_before=" << adaptive_control.target_fps << " fps_after=" << desired_fps
                               << " bitrate_before=" << adaptive_control.target_bitrate_kbps
                               << " bitrate_after=" << desired_bitrate_kbps
                               << " hot_rc=" << hot_rc_supported
-                              << " bitrate_first=" << adaptive_targets.bitrate_first_active
                               << " rtt_sample=" << rtt_telemetry.ping_ack_count
                               << " rtt_fresh=" << rtt_sample_fresh << " rtt_new=" << fresh_rtt_sample
                               << " rtt_queue_ms=" << rtt_signal.queue_delay_ms
@@ -10132,11 +9984,6 @@ int run_runtime_mode(
                               << " rtt_trend_ms_per_s="
                               << (rtt_recovery.trend_ms_per_second.has_value()
                                     ? std::to_string(*rtt_recovery.trend_ms_per_second) : "unavailable")
-                              << " trial_rollback=" << redclaw::net::frame_rate_trial_rollback_name(
-                                    receiver_decode_capacity.trial_rollback)
-                              << " trial_confirmed=" << receiver_decode_capacity.trial_confirmed
-                              << " trial_active=" << receiver_decode_capacity.trial_active
-                              << " trial_initial_queue_ms=" << receiver_decode_capacity.trial_initial_queue_ms
                               << " feedback_revision=" << transport_estimate.rate_revision
                               << " matched_feedback=" << transport_estimate.matched_feedback_id
                               << " feedback_fresh=" << transport_estimate.feedback_fresh
@@ -10146,17 +9993,11 @@ int run_runtime_mode(
                               << " decoded_delta=" << receiver_decoded_delta
                               << " presented_delta=" << presented_delta
                               << " backoff=" << congestion_decision.backoff
-                              << " reduce_fps=" << congestion_decision.reduce_fps
+                              << " cut_bitrate=" << congestion_decision.cut_bitrate
                               << " starvation=" << recent_playback_starvation
                               << " ping_timeouts=" << ping_timeout_delta
                               << " queue_excess_ms=" << transport_estimate.bounded_queue_excess_ms
                               << " queue_allowance_us=" << congestion_decision.queue_allowance_us
-                              << " trial_landed=" << receiver_decode_capacity.trial_landed
-                              << " congestion_ceiling_fps=" << receiver_decode_capacity.congestion_ceiling_fps
-                              << " trial_observed_ms=" << receiver_decode_capacity.trial_observed_ms
-                              << " trial_sent_frames=" << receiver_decode_capacity.trial_sent_frames
-                              << " trial_delivered_frames=" << receiver_decode_capacity.trial_delivered_frames
-                              << " trial_baseline_millifps=" << receiver_decode_capacity.trial_baseline_millifps
                               << " media_sample=" << transport_estimate.feedback_sample_id
                               << " media_age_ms=" << transport_estimate.feedback_age_ms
                               << " media_queue_ms=" << transport_estimate.queue_delay_ms
@@ -10166,12 +10007,6 @@ int run_runtime_mode(
                               << " blocked=" << send_pressure
                               << " encoder_pressure=" << encoder_backpressure_delta
                               << " network_pressure=" << static_cast<int>(congestion_decision.pressure)
-                              << " capacity_mature=" << receiver_decode_capacity.valid
-                              << " capacity_pressure=" << receiver_decode_capacity.pressure
-                              << " capacity_decode_fps=" << receiver_decode_capacity.observed_decode_fps
-                              << " displayable_caught_up=" << displayable_caught_up
-                              << " recovery_healthy=" << receiver_decode_network_stable
-                              << " queue_trial_feedback=" << (queue_trial_allowed ? transport_estimate.matched_feedback_id : 0)
                               << " pacing_kbps=" << congestion_decision.pacing_bitrate_kbps
                               << " pacing_floor_kbps=" << congestion_decision.pacing_floor_kbps
                               << " pacing_cap_reason=" << congestion_decision.cap_reason << '\n';
@@ -10256,12 +10091,10 @@ int run_runtime_mode(
                     || encoder_backpressure_delta >= kDesktopStreamAdaptiveBackpressureReconfigureThreshold;
                 const bool hot_bitrate_cut_needed = hot_rc_supported
                     && desired_bitrate_kbps < applied_bitrate_kbps
-                    && (congestion_decision.budget_cut || congestion_decision.backoff
-                        || congestion_decision.reduce_fps || pressure_window);
+                    && (congestion_decision.cut_bitrate || congestion_decision.backoff || pressure_window);
                 const bool hot_bitrate_recovery_needed = hot_rc_supported
                     && desired_bitrate_kbps > applied_bitrate_kbps
-                    && (relief_window || congestion_decision.budget_probed
-                        || receiver_decode_capacity.trial_confirmed);
+                    && (relief_window || congestion_decision.cap_reason == "media_probe_confirmed");
                 const bool stuck_low_bitrate_recovery_needed = !hot_rc_supported
                     && desired_bitrate_kbps > applied_bitrate_kbps
                     && relief_window;
@@ -10286,15 +10119,7 @@ int run_runtime_mode(
                     stream_adaptive_control_snapshot.last_receiver_assembly_pressure =
                         receiver_assembly_quality.pressure;
                     stream_adaptive_control_snapshot.last_receiver_decode_fps =
-                        receiver_decode_capacity.observed_decode_fps;
-                    stream_adaptive_control_snapshot.receiver_decode_pressure_windows =
-                        receiver_decode_capacity.pressure_windows;
-                    stream_adaptive_control_snapshot.receiver_decode_stable_windows =
-                        receiver_decode_capacity.stable_windows;
-                    stream_adaptive_control_snapshot.receiver_decode_fps_decrease_total =
-                        receiver_decode_capacity.decrease_total;
-                    stream_adaptive_control_snapshot.receiver_decode_fps_increase_total =
-                        receiver_decode_capacity.increase_total;
+                        stream_fps_hint_from_rate(stream_rate_per_second(receiver_decoded_delta, adaptation_window_ms));
                     stream_adaptive_control_snapshot.last_rtt_ms = rtt_telemetry.last_rtt_ms;
                     stream_adaptive_control_snapshot.last_rtt_baseline_ms =
                         rtt_signal.baseline_rtt_ms;
@@ -10308,7 +10133,6 @@ int run_runtime_mode(
                     if (relief_window_count >= kDesktopStreamAdaptiveReliefWindowThreshold) {
                         stream_adaptive_control_snapshot.playback_starvation_pacing_active = false;
                     }
-                    stream_adaptive_control_snapshot.target_fps = desired_fps;
                     if (desired_bitrate_kbps != 0) {
                         stream_adaptive_control_snapshot.target_bitrate_kbps = desired_bitrate_kbps;
                     }

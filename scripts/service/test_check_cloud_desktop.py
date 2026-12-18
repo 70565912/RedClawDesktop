@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import unittest
 
 from check_cloud_desktop import (
-    CURVES, REFERENCES, SEC, compare_curves, continuity, motion, segment_metrics, trial_opening, verify_recovery,
+    CURVES, REFERENCES, SEC, compare_curves, continuity, motion, natural_motion, segment_metrics, trial_opening, verify_recovery,
 )
 
 
@@ -34,6 +34,15 @@ class MotionGate(unittest.TestCase):
         for samples, offset in ((self.first[1:] + [10 * SEC], 0), (self.first, 100000)):
             with self.assertRaises(ValueError):
                 motion(samples + self.second, 0, -offset, offset, [confirmation()], {})
+
+    def test_natural_recovery_needs_no_trial_and_cannot_use_late_or_missing_frames(self):
+        result = {}
+        natural_motion(self.first + self.second, 0, 0, 0, result)
+        self.assertEqual(result["confirmed"]["after_seconds"], 30)
+        self.assertEqual(result["confirmed"]["evidence"], "controller_gui")
+        for late in (self.second[1:], [t + 100000 for t in self.second], []):
+            with self.assertRaises(ValueError):
+                natural_motion(self.first + late, 0, 0, 0, {})
 
     def test_late_or_uncorroborated_confirmation(self):
         for event, frames in ((confirmation(30.001), self.second),

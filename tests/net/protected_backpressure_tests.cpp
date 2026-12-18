@@ -32,25 +32,19 @@ PacedEncodedVideoFrame make_frame(std::size_t payload_bytes) {
 
 TEST(ProtectedBackpressure, PreservesBitrateCutWithoutCadenceSteps) {
     AdaptiveStreamTargetInput input;
-    input.current_fps = 30;
     input.current_bitrate_kbps = 1600;
     input.profile_ceiling_bitrate_kbps = 2000;
     input.bitrate_floor_kbps = 400;
     input.hot_rate_control_supported = true;
     input.network.pressure = MediaNetworkPressure::kSevere;
     input.network.pacing_bitrate_kbps = 128;
-    input.network.budget_cut = true;
-    input.network.budget_target_fps = 1;
-    input.network.reduce_fps = true;
-    const auto old = redclaw::runtime::desktop_stream_targets(input, false);
-    const auto candidate = redclaw::runtime::desktop_stream_targets(input, true);
-    EXPECT_LT(old.target_fps, 30U);
-    EXPECT_EQ(candidate.target_fps, 30U);
+    input.network.cut_bitrate = true;
+    const auto candidate = resolve_adaptive_stream_targets(input);
     EXPECT_EQ(candidate.target_bitrate_kbps, 400U);
-    EXPECT_EQ(old.target_bitrate_kbps, candidate.target_bitrate_kbps);
-    input.current_fps = 1;
+    input.current_bitrate_kbps = candidate.target_bitrate_kbps;
     input.network = {};
-    EXPECT_EQ(redclaw::runtime::desktop_stream_targets(input, true).target_fps, 30U);
+    input.relief_window = true;
+    EXPECT_GT(resolve_adaptive_stream_targets(input).target_bitrate_kbps, 400U);
 }
 
 TEST(ProtectedBackpressure, RateDropRepricesLastFragmentAndExpiryDoesNotClearDebt) {
@@ -216,6 +210,7 @@ TEST(ProtectedBackpressure, ExpiredEstimatorCannotRefillAndSourceResetKeepsDebt)
     pacer.reset(false);
     EXPECT_FALSE(pacer.can_accept_frame());
     estimate.latest_acknowledged_sequence = 1;
+    estimate.serviced_sequence = 1;
     pacer.update_budget(128, 10, 0, nullptr, nullptr, &estimate);
     EXPECT_TRUE(pacer.can_accept_frame());
     EXPECT_EQ(pacer.telemetry().in_flight_bytes, 1024U);
@@ -295,12 +290,8 @@ void measure_shared_exit(bool native_rtp) {
         ASSERT_FALSE(protected_backpressure_enabled());
         EXPECT_GT(packets, 10U);
         EXPECT_GT(bytes, payload_bytes);
-        if (srtp_control_priority_enabled()) {
-            EXPECT_LE(peak_wait_us, 2 * 37000U);
-            EXPECT_GE(estimator.snapshot(tail_us, 10).acknowledged_packets, 8U);
-        } else {
-            EXPECT_GT(peak_wait_us, 200000U);
-        }
+        EXPECT_LE(peak_wait_us, 2 * 37000U);
+        EXPECT_GE(estimator.snapshot(tail_us, 10).acknowledged_packets, 8U);
     } else if (protected_backpressure_enabled()) {
         EXPECT_EQ(bytes, payload_bytes + packets * 80);
         EXPECT_EQ(packets, 15U);
@@ -312,7 +303,7 @@ void measure_shared_exit(bool native_rtp) {
         EXPECT_GE(peak_wait_us, 430000U);
     }
     std::cout << "protected=" << protected_backpressure_enabled()
-              << " srtp=" << native_rtp << " priority=" << srtp_control_priority_enabled()
+              << " srtp=" << native_rtp << " priority=" << (native_rtp || protected_backpressure_enabled())
               << " packets=" << packets << " forward_bytes=" << bytes
               << " model_peak_wait_us=" << peak_wait_us << '\n';
 }

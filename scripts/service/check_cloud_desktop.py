@@ -113,7 +113,8 @@ def count(frames, left, right):
     return bisect_left(frames, right) - bisect_left(frames, left)
 
 
-def motion(frames, release, low, high, events, result):
+def presentation_windows(frames, release, low, high, result):
+    require(low <= high and high - low < 5 * SEC, "ambiguous presentation clock")
     # Use only five-second windows fully inside the first ten seconds for EVERY
     # feasible clock offset. Include both edges of the search interval.
     begin = release + high
@@ -124,6 +125,26 @@ def motion(frames, release, low, high, events, result):
     result["window_start_us"] = when - release
     result["first_ten_nominal"] = count(frames, release, release + 10 * SEC)
     require(best >= 60, "fewer than 60 new presentations in every complete five-second window")
+
+
+def natural_motion(frames, release, low, high, result):
+    """R33 uses independent GUI presentations, even when the Host never selected 1 FPS."""
+    presentation_windows(frames, release, low, high, result)
+    begin, last = release + high, release + low + 25 * SEC
+    starts = [begin, *frames[bisect_left(frames, begin):bisect_left(frames, last)], last]
+    for start in starts:
+        delivered = count(frames, start, start + 5 * SEC)
+        if delivered >= 120:
+            result["confirmed"] = dict(after_seconds=(start + 5 * SEC - low - release) / SEC,
+                                       delivered=delivered, fps=delivered / 5, window_ms=5000,
+                                       evidence="controller_gui")
+            return
+    raise ValueError("no complete five-second GUI window at 24 FPS within 30 seconds")
+
+
+def motion(frames, release, low, high, events, result):
+    """Historical R32 trial corroboration for archived reports only."""
+    presentation_windows(frames, release, low, high, result)
     for event in between(events, release, release + 30 * SEC + 1):
         f = event["fields"]
         if not f.get("trial_confirmed") or f.get("trial_landed"):
@@ -213,7 +234,8 @@ def compare_curves(profiles, comparison):
     for name in (*CURVES, "varying"):
         for segment in profiles[name]["curve"]:
             require(segment["queue_rises"] < 3, name + " repeated above-allowance queue growth")
-            require(not segment["repeated_rollback"], name + " repeated failed rate without more budget")
+            if comparison.get("historical_trials", True):
+                require(not segment["repeated_rollback"], name + " repeated failed rate without more budget")
     comparison["passed"] = True
 
 
@@ -310,6 +332,8 @@ def link_case(profile, host, client, hd, cd, result):
     opening = None
     for event in decisions.values():
         f = event["fields"]
+        if "trial_active" not in f:
+            continue
         opening = trial_opening(opening, f)
         if not first <= utc(event) < release + 60 * SEC:
             continue
@@ -339,8 +363,7 @@ def link_case(profile, host, client, hd, cd, result):
         require(all(post[-3:]), "playback stalled after varying caps")
         result["curve_review_required"] = True
     else:
-        require(1 in result["curve"][-1]["applied"], "Host never applied 1 FPS")
-        motion(frames, release, low, high, events, result)
+        natural_motion(frames, release, low, high, result)
     still(host, client, cd, end, result)
     return end
 
@@ -409,7 +432,8 @@ def evaluate(root, commit, profiles, report):
     require(set(ids) == {"host", "controller"} and all(ids.values()) and len(set(ids.values())) == 2,
             "expected two distinct Windows jobs at the candidate SHA")
     report["runner_ids"] = ids
-    hashes = {}
+    hashes = report["hashes"] = {}
+    report["criteria"] = "r33-visible-delivery"
     for profile in profiles:
         result = report["profiles"][profile] = {"passed": False}
         try:
@@ -438,7 +462,7 @@ def evaluate(root, commit, profiles, report):
             result["error"] = type(error).__name__ + " " + str(error)
     report["passed"] = bool(profiles) and all(p["passed"] for p in report["profiles"].values())
     if set(profiles).intersection((*REFERENCES, "curve2", "curve3")):
-        comparison = report["tracking"] = {"passed": False}
+        comparison = report["tracking"] = {"passed": False, "historical_trials": False}
         try:
             compare_curves(report["profiles"], comparison)
         except (KeyError, ValueError, TypeError, IndexError) as error:

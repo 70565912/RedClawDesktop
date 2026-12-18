@@ -149,7 +149,7 @@ TEST(AdaptiveSenderDecodeIntegration, ReservedFifoReusesBuffersAndDecodesSharedR
         const auto telemetry = pacer.telemetry();
         max_pending = std::max(max_pending, telemetry.pending_depth);
         EXPECT_LE(telemetry.retained_bytes + telemetry.reserved_bytes, 24U * 1024U * 1024U);
-        EXPECT_LE(telemetry.pending_depth, 32U);
+        EXPECT_EQ(telemetry.pending_depth, 0U);
     }
     { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, 3s, [&] { return completed == 24; })); }
     pacer.stop();

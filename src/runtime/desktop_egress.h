@@ -2,7 +2,6 @@
 
 #include "redclaw/net/desktop_egress.h"
 #include "redclaw/net/video_frame_transport.h"
-#include "stream_adaptive_control_state.h"
 
 #include <atomic>
 
@@ -64,18 +63,5 @@ private:
     std::atomic<bool> queued_{false};
     std::atomic<std::uint64_t> deferrals_{0};
 };
-
-// The ceiling only schedules capture and encode opportunities. Preserve the
-// bitrate decision, including congestion cuts and codec-specific limits.
-inline net::AdaptiveStreamTargetDecision desktop_stream_targets(
-    const net::AdaptiveStreamTargetInput& input,
-    bool protected_mode) {
-    auto decision = net::resolve_adaptive_stream_targets(input);
-    if (protected_mode) {
-        decision.target_fps = kDesktopStreamTargetFps;
-        decision.bitrate_first_active = false;
-    }
-    return decision;
-}
 
 }  // namespace redclaw::runtime

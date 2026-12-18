@@ -35,7 +35,7 @@ permissions:
 
 env:
   RTP_STUDY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[rtp-study]') && '1' || '0' }}
-  SRTP_PRIORITY_STUDY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[srtp-control]') && '1' || '0' }}
+  R32_COMMIT: f5ab9f6550abdd6dfb4e14e5dcc565f34f6ef6a6
   # Each reference and each replay gets a fresh peer session on the same two builds.
   DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'cap ref1100 ref840 ref1000 curve curve2 curve3 varying scenes' || inputs.profile }}
   # Extra pairs are recorded separately from the unchanged acceptance list.
@@ -208,6 +208,26 @@ jobs:
           path: build/vcpkg-binary-cache
           key: ${{ steps.vcpkg_cache.outputs.cache-primary-key }}
 
+      - name: Check out the frozen R32 sender and its regression suite
+        if: env.RTP_STUDY == '1'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.R32_COMMIT }}
+          path: r32
+          persist-credentials: false
+
+      - name: Build protected R32 against the same SDK and Qt
+        if: env.RTP_STUDY == '1'
+        shell: pwsh
+        working-directory: r32
+        run: |
+          if ((git rev-parse HEAD) -ne $env:R32_COMMIT) { throw 'Unexpected reference source' }
+          $qtDir = Join-Path $env:QT_ROOT_DIR 'lib/cmake/Qt6'
+          cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" -DREDCLAW_P2P_DOWNLOAD=OFF "-DRedClawP2P_DIR=$env:GITHUB_WORKSPACE/build/p2p-install/lib/cmake/RedClawP2P" -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\build.ps1 -SkipConfigure -Configuration Debug -Target redclaw_desktop -DebugBuildPreset debug -Parallel 4
+          exit $LASTEXITCODE
+
       - name: Build and stage the Debug candidate
         shell: pwsh
         run: |
@@ -224,12 +244,23 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Check previous-revision service accounting before pairing
-        if: env.SRTP_PRIORITY_STUDY == '1'
+        if: env.RTP_STUDY == '1'
         shell: pwsh
         run: |
           cmake --build --preset debug --target redclaw_protected_backpressure_tests --parallel 4
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./build/vs2022-x64/tests/Debug/redclaw_protected_backpressure_tests.exe --gtest_filter=NativeExit.OldRateReceiptRetiresOnlyMatchedDebt
+          exit $LASTEXITCODE
+
+      - name: Record the retired controller tests against R32 only
+        if: env.RTP_STUDY == '1'
+        shell: pwsh
+        working-directory: r32
+        continue-on-error: true
+        run: |
+          cmake --build --preset debug --parallel 4 --target redclaw_stream_adaptation_regression_tests redclaw_adaptive_media_sender_tests redclaw_media_pacer_wait_tests redclaw_net_video_frame_transport_tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ctest --test-dir build/vs2022-x64 -C Debug --output-on-failure -R '^redclaw_(stream_adaptation_regression|adaptive_media_sender|media_pacer_wait|net_video_frame_transport)_tests$' --no-tests=error
           exit $LASTEXITCODE
 
       - name: Run real capture, presentation, and media recovery
@@ -309,10 +340,9 @@ jobs:
           DESKTOP_ROLE: ${{ matrix.lane }}
         run: |
           $cases = ($env:DESKTOP_PROFILES + ' ' + $env:NAVIGATION_PROFILES).Trim()
-          if ($env:SRTP_PRIORITY_STUDY -eq '1') { $cases += ' onefps' }
           foreach ($profileName in $cases.Split(' ')) {
             ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName -Prepare
-            if ($env:RTP_STUDY -eq '1' -and $profileName -ne 'onefps') {
+            if ($env:RTP_STUDY -eq '1') {
               ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName -Prepare -Baseline
             }
           }
@@ -358,17 +388,6 @@ jobs:
             ${{ runner.temp }}/redclaw-peer-evidence/*cap/packet-stages.csv
           if-no-files-found: warn
           retention-days: 2
-
-      - name: Exercise recovery from an applied 1 FPS separately
-        if: always() && !cancelled() && matrix.lane != 'loopback' && env.SRTP_PRIORITY_STUDY == '1' && steps.cap.outcome == 'success'
-        shell: pwsh
-        env:
-          DESKTOP_ROLE: ${{ matrix.lane }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName onefps
-          if ($LASTEXITCODE) { Write-Warning 'Diagnostic incomplete. Retain the ordinary profiles.' }
-          exit 0
 
       - name: Verify public DHT and ICE and run the desktop scenarios
         if: matrix.lane != 'loopback'
@@ -456,11 +475,10 @@ jobs:
                 cp -r "evidence/$dir/base-$profile" "baseline/$dir/$profile" || failed=1
               done
             done
-            python3 scripts/service/check_cloud_desktop.py baseline "$GITHUB_SHA" $DESKTOP_PROFILES || failed=1
+            # A measured baseline failure is a comparison result, not a veto
+            # on the candidate. Missing cases, artifacts or wrong paths still fail.
+            python3 scripts/service/check_cloud_desktop.py baseline "$GITHUB_SHA" $DESKTOP_PROFILES || echo "R32 did not meet R33 criteria"
             python3 scripts/service/rtp-study/check_paths.py $DESKTOP_PROFILES || failed=1
-            if [ "$SRTP_PRIORITY_STUDY" = 1 ]; then
-              python3 scripts/service/rtp-study/check_recovery.py evidence "$GITHUB_SHA" || failed=1
-            fi
           fi
           python3 scripts/service/check_cloud_desktop.py evidence "$GITHUB_SHA" $DESKTOP_PROFILES || failed=1
           test "$failed" = 0
@@ -471,6 +489,6 @@ jobs:
           name: desktop-acceptance
           path: |
             evidence/acceptance.json
-            evidence/onefps-diagnostic.json
+            evidence/backpressure.json
             baseline/acceptance.json
           if-no-files-found: error

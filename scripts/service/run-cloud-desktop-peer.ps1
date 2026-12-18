@@ -24,9 +24,8 @@ $caseName = if ($Baseline) { "base-$ProfileName" } else { $ProfileName }
 # requires the original full 40 s before and 60 s after the same link curve.
 $exportAfter = if ($env:RTP_STUDY -eq '1') { 206 } else { 190 }
 if ($env:RTP_STUDY -eq '1') {
-    $sharedStudy = $env:SRTP_PRIORITY_STUDY -eq '1'
-    $env:REDCLAW_RTP_VIDEO = if ($Baseline -and -not $sharedStudy) { '0' } else { '1' }
-    $env:REDCLAW_SRTP_CONTROL_PRIORITY = if ($sharedStudy -and -not $Baseline) { '1' } else { '0' }
+    $env:REDCLAW_RTP_VIDEO = '1'
+    $env:REDCLAW_SRTP_CONTROL_PRIORITY = '1'
     $env:REDCLAW_PROTECTED_BACKPRESSURE = '0'
 }
 $root = Join-Path $env:RUNNER_TEMP "redclaw-cloud-peer/$caseName"
@@ -323,7 +322,10 @@ try {
     }
 
     $receipt.stage = 'startup'
-    $executable = (Resolve-Path -LiteralPath 'release/Debug/redclaw_desktop.exe').Path
+    $reference = $Baseline -and $env:RTP_STUDY -eq '1'
+    $buildRoot = if ($reference) { 'r32/release' } else { 'release' }
+    $executable = (Resolve-Path -LiteralPath "$buildRoot/Debug/redclaw_desktop.exe").Path
+    $receipt.source_commit = if ($reference) { $env:R32_COMMIT } else { $env:GITHUB_SHA }
     $receipt.runtime_sha256 = (Get-FileHash -LiteralPath $executable).Hash
     New-Item -ItemType Directory -Force -Path $runtimeLogs | Out-Null
     $options = @('--gui-auto-start','--gui-role',$Role,'--connection-credential-file',$credentialPath,
@@ -523,7 +525,7 @@ try {
             }
             if (-not $traceJob -and -not $receipt.Contains('trace_failure_type') -and
                 -not $receipt.Contains('presentation_trace') -and
-                ((-not $receipt.trace_armed -and $now -ge $activeAt.AddSeconds(4)) -or
+                ((-not $receipt.trace_armed -and $now -ge $activeAt.AddSeconds(2)) -or
                  $now -ge $activeAt.AddSeconds($exportAfter))) {
                 $request = if ($receipt.trace_armed) { 'measurement_export' } else { 'measurement_arm' }
                 $controlScript = Join-Path $PSScriptRoot 'invoke-cross-lan-debug-control.ps1'
@@ -534,7 +536,7 @@ try {
             }
         }
         $elapsedMs = ([DateTimeOffset]::UtcNow - $now).TotalMilliseconds
-        Start-Sleep -Milliseconds ([Math]::Clamp([int](2000 - $elapsedMs), 100, 2000))
+        Start-Sleep -Milliseconds ([Math]::Clamp([int](1500 - $elapsedMs), 100, 1500))
     }
     $receipt.session_samples = $samples.ToArray()
     $receipt.loss = Get-LossCounters
@@ -583,7 +585,7 @@ try {
                     'video_track_active','media_fragments_sent','fragment_parse_failures','reassembly_failures',
                     'feedback_payload_bytes','receiver_stats_payload_bytes','transmit_failures',
                     'srtp_control_priority','protected_backpressure','control_deferrals','qa_one_fps','pacer_outstanding_bytes',
-                    'serviced_sequence',
+                    'serviced_sequence','natural_backpressure','encoded_waiting','active_frames','pacer_pending_depth','cut_bitrate',
                     'thumbnail_submitted','thumbnail_sent','thumbnail_failed','thumbnail_discarded',
                     'decision_ms','rtt_sample','sequence','frame_id','delivery_valid','measured_delivery_kbps','matched_packet_kbps',
                     'trial_active','trial_initial_queue_ms','media_queue_ms','queue_excess_ms','queue_allowance_us',
