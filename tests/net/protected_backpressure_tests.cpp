@@ -227,7 +227,7 @@ TEST(ProtectedBackpressure, ExpiredEstimatorCannotRefillAndSourceResetKeepsDebt)
 // Exercise the production sender and ACK batcher against a single modelled
 // FIFO. Its rate is known here to isolate serialization, not inferred by a
 // simulated controller. A hypothetical control packet arrives after each send.
-TEST(SharedExit, MeasuresQueuedVideoAt32KiBPerSecond) {
+void measure_shared_exit(bool native_rtp) {
     struct Arrival {
         std::uint64_t sequence;
         std::uint64_t due_us;
@@ -261,7 +261,16 @@ TEST(SharedExit, MeasuresQueuedVideoAt32KiBPerSecond) {
             done = event.type == MediaPacerFrameEventType::kSent;
         }));
     pacer.update_budget(262, 10, 0);
-    ASSERT_TRUE(pacer.submit(make_frame(payload_bytes)));
+    auto frame = make_frame(payload_bytes);
+    if (native_rtp) {
+        frame.native_rtp = true;
+        frame.capture_region_revision = 1;
+        frame.payload[0] = 0;
+        frame.payload[1] = 0;
+        frame.payload[2] = 1;
+        frame.payload[3] = 0x65;
+    }
+    ASSERT_TRUE(pacer.submit(std::move(frame)));
     const auto deadline = std::chrono::steady_clock::now() + 3s;
     while (!done && std::chrono::steady_clock::now() < deadline) {
         const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -282,18 +291,41 @@ TEST(SharedExit, MeasuresQueuedVideoAt32KiBPerSecond) {
     }
     pacer.stop();
     ASSERT_TRUE(done);
-    EXPECT_EQ(bytes, payload_bytes + packets * 80);
-    if (protected_backpressure_enabled()) {
+    if (native_rtp) {
+        ASSERT_FALSE(protected_backpressure_enabled());
+        EXPECT_GT(packets, 10U);
+        EXPECT_GT(bytes, payload_bytes);
+        if (srtp_control_priority_enabled()) {
+            EXPECT_LE(peak_wait_us, 2 * 37000U);
+            EXPECT_GE(estimator.snapshot(tail_us, 10).acknowledged_packets, 8U);
+        } else {
+            EXPECT_GT(peak_wait_us, 200000U);
+        }
+    } else if (protected_backpressure_enabled()) {
+        EXPECT_EQ(bytes, payload_bytes + packets * 80);
         EXPECT_EQ(packets, 15U);
         EXPECT_GE(estimator.snapshot(tail_us, 10).acknowledged_packets, 10U);
         EXPECT_LE(peak_wait_us, 2 * 31250U);
     } else {
+        EXPECT_EQ(bytes, payload_bytes + packets * 80);
         EXPECT_EQ(packets, 1U);
         EXPECT_GE(peak_wait_us, 430000U);
     }
     std::cout << "protected=" << protected_backpressure_enabled()
+              << " srtp=" << native_rtp << " priority=" << srtp_control_priority_enabled()
               << " packets=" << packets << " forward_bytes=" << bytes
               << " model_peak_wait_us=" << peak_wait_us << '\n';
+}
+
+TEST(SharedExit, MeasuresQueuedVideoAt32KiBPerSecond) {
+    measure_shared_exit(false);
+}
+
+TEST(NativeExit, UsesTrackWithUnmodifiedCadence) {
+    if (protected_backpressure_enabled()) {
+        GTEST_SKIP() << "The R30 cadence experiment has its own queue test";
+    }
+    measure_shared_exit(true);
 }
 
 TEST(ProtectedBackpressure, ReportsBatchedFeedbackPayloadAt32KiBPerSecond) {

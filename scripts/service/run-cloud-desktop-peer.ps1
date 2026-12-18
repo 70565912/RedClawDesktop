@@ -5,7 +5,7 @@ param(
     [string]$Role,
     [Parameter(Mandatory)]
     [ValidateSet('cap','ref1100','ref840','ref1000','curve','curve2','curve3','varying','network','loss','scenes',
-        'overview')]
+        'overview','onefps')]
     [string]$ProfileName,
     [switch]$Baseline,
     [switch]$Prepare
@@ -24,7 +24,9 @@ $caseName = if ($Baseline) { "base-$ProfileName" } else { $ProfileName }
 # requires the original full 40 s before and 60 s after the same link curve.
 $exportAfter = if ($env:RTP_STUDY -eq '1') { 206 } else { 190 }
 if ($env:RTP_STUDY -eq '1') {
-    $env:REDCLAW_RTP_VIDEO = if ($Baseline) { '0' } else { '1' }
+    $sharedStudy = $env:SRTP_PRIORITY_STUDY -eq '1'
+    $env:REDCLAW_RTP_VIDEO = if ($Baseline -and -not $sharedStudy) { '0' } else { '1' }
+    $env:REDCLAW_SRTP_CONTROL_PRIORITY = if ($sharedStudy -and -not $Baseline) { '1' } else { '0' }
     $env:REDCLAW_PROTECTED_BACKPRESSURE = '0'
 }
 $root = Join-Path $env:RUNNER_TEMP "redclaw-cloud-peer/$caseName"
@@ -366,6 +368,13 @@ try {
     $launch.UseShellExecute = $false
     $launch.RedirectStandardOutput = $true
     $launch.RedirectStandardError = $true
+    $null = $launch.Environment.Remove('REDCLAW_QA_DESKTOP_LATCH')
+    if (($Phase -eq 'RunScenes' -and $Role -eq 'controller') -or
+        ($ProfileName -eq 'onefps' -and $Role -eq 'host')) {
+        $latchName = 'Local\RedClaw.CloudFixture.' + [guid]::NewGuid().ToString('N')
+        $latch = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $latchName)
+        $launch.Environment['REDCLAW_QA_DESKTOP_LATCH'] = $latchName
+    }
     if ($Phase -eq 'RunNetwork') {
         $timeline = New-PeerTimeline
         $launch.Environment['REDCLAW_QA_TIMELINE_V1'] = $timeline.Name
@@ -439,6 +448,10 @@ try {
                     $linkLaunch.UseShellExecute = $false
                     $linkLaunch.RedirectStandardOutput = $true
                     $linkLaunch.RedirectStandardError = $true
+                    $null = $linkLaunch.Environment.Remove('REDCLAW_QA_DESKTOP_LATCH')
+                    if ($ProfileName -eq 'onefps' -and $Role -eq 'host') {
+                        $linkLaunch.Environment['REDCLAW_QA_DESKTOP_LATCH'] = $latchName
+                    }
                     $linkArguments = @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
                         (Join-Path $PSScriptRoot 'test-cloud-desktop-link.ps1'),$Role,$executable,$status.runtime_pid,
                         (Join-Path $evidence "link-$Role.json"),'55000')
@@ -462,6 +475,16 @@ try {
                     }
                 }
             }
+        }
+        # Wait for pre-loss status and several Host telemetry intervals. Never
+        # synthesize the initial zero or move the scorer's observation window.
+        if ($Phase -eq 'RunScenes' -and $Role -eq 'controller' -and $activeAt -and
+            -not $receipt.loss_armed_utc -and $now -ge $activeAt.AddSeconds(14) -and
+            $status.connected -and $status.channel_open -and $status.stream.gui_presented -gt 0) {
+            $receipt.loss_armed_utc = [DateTimeOffset]::UtcNow.ToString('o')
+            $receipt.pre_loss_draws = $status.stream.gui_presented
+            $receipt.pre_loss_acks = $status.stream.decoder_recovery_displayable_acks_total
+            if (-not $latch.Set()) { throw 'Unable to arm the single-fragment injection.' }
         }
         if ($Phase -eq 'RunNetwork' -and $Role -eq 'controller' -and $activeAt) {
             # The first pipe request can take several seconds on a cold Runner.
@@ -559,6 +582,7 @@ try {
                     'captured','transmitted','received','encoded_frames_reassembled','media_fragments_received',
                     'video_track_active','media_fragments_sent','fragment_parse_failures','reassembly_failures',
                     'feedback_payload_bytes','receiver_stats_payload_bytes','transmit_failures',
+                    'srtp_control_priority','protected_backpressure','control_deferrals','qa_one_fps','pacer_outstanding_bytes',
                     'thumbnail_submitted','thumbnail_sent','thumbnail_failed','thumbnail_discarded',
                     'decision_ms','rtt_sample','sequence','frame_id','delivery_valid','measured_delivery_kbps','matched_packet_kbps',
                     'trial_active','trial_initial_queue_ms','media_queue_ms','queue_excess_ms','queue_allowance_us',
@@ -600,7 +624,14 @@ try {
     if ($traceJob) { Remove-Job -Job $traceJob -Force }
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }
     if ($env:RTP_STUDY -eq '1' -and $runtime) {
-        $receipt.requested_rtp = -not $Baseline
+        $receipt.requested_rtp = $env:REDCLAW_RTP_VIDEO -eq '1'
+        if ($Role -eq 'host') {
+            $receipt.priority_modes = @(Get-RuntimeLines | ForEach-Object {
+                if ($_ -match '\bprotected_backpressure=0 srtp_control_priority=([01])\b') {
+                    [int]$Matches[1]
+                }
+            } | Sort-Object -Unique)
+        }
         # Only lengths and counts. Do not export SDP, addresses, identities or tags.
         $receipt.initial_records = @(Get-RuntimeLines | Where-Object {
             $_ -like "*Runtime DHT signal published role=$Role *" -and
@@ -629,6 +660,7 @@ try {
         $runtime.Kill($true)
         $runtime.WaitForExit()
     }
+    if ($latch) { $latch.Dispose() }
     if ($scene -and -not $scene.HasExited) {
         $scene.Kill()
         $scene.WaitForExit()

@@ -35,6 +35,7 @@ permissions:
 
 env:
   RTP_STUDY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[rtp-study]') && '1' || '0' }}
+  SRTP_PRIORITY_STUDY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[srtp-control]') && '1' || '0' }}
   # Each reference and each replay gets a fresh peer session on the same two builds.
   DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'cap ref1100 ref840 ref1000 curve curve2 curve3 varying scenes' || inputs.profile }}
   # Extra pairs are recorded separately from the unchanged acceptance list.
@@ -299,9 +300,10 @@ jobs:
           DESKTOP_ROLE: ${{ matrix.lane }}
         run: |
           $cases = ($env:DESKTOP_PROFILES + ' ' + $env:NAVIGATION_PROFILES).Trim()
+          if ($env:SRTP_PRIORITY_STUDY -eq '1') { $cases += ' onefps' }
           foreach ($profileName in $cases.Split(' ')) {
             ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName -Prepare
-            if ($env:RTP_STUDY -eq '1') {
+            if ($env:RTP_STUDY -eq '1' -and $profileName -ne 'onefps') {
               ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName $profileName -Prepare -Baseline
             }
           }
@@ -347,6 +349,17 @@ jobs:
             ${{ runner.temp }}/redclaw-peer-evidence/*cap/packet-stages.csv
           if-no-files-found: warn
           retention-days: 2
+
+      - name: Exercise recovery from an applied 1 FPS separately
+        if: always() && !cancelled() && matrix.lane != 'loopback' && env.SRTP_PRIORITY_STUDY == '1' && steps.cap.outcome == 'success'
+        shell: pwsh
+        env:
+          DESKTOP_ROLE: ${{ matrix.lane }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pwsh -NoProfile -File ./scripts/service/run-cloud-desktop-peer.ps1 -Role $env:DESKTOP_ROLE -ProfileName onefps
+          if ($LASTEXITCODE) { Write-Warning 'Diagnostic incomplete. Retain the ordinary profiles.' }
+          exit 0
 
       - name: Verify public DHT and ICE and run the desktop scenarios
         if: matrix.lane != 'loopback'
@@ -397,6 +410,8 @@ jobs:
             ${{ runner.temp }}/redclaw-peer-evidence/*/packet-stages.csv
             ${{ runner.temp }}/redclaw-peer-evidence/*/board-static.png
             ${{ runner.temp }}/redclaw-peer-evidence/*/board-resumed.png
+            ${{ runner.temp }}/redclaw-peer-evidence/*/board-F23.png
+            ${{ runner.temp }}/redclaw-peer-evidence/*/board-F24.png
           if-no-files-found: error
 
   acceptance:
@@ -434,6 +449,9 @@ jobs:
             done
             python3 scripts/service/check_cloud_desktop.py baseline "$GITHUB_SHA" $DESKTOP_PROFILES || failed=1
             python3 scripts/service/rtp-study/check_paths.py $DESKTOP_PROFILES || failed=1
+            if [ "$SRTP_PRIORITY_STUDY" = 1 ]; then
+              python3 scripts/service/rtp-study/check_recovery.py evidence "$GITHUB_SHA" || failed=1
+            fi
           fi
           python3 scripts/service/check_cloud_desktop.py evidence "$GITHUB_SHA" $DESKTOP_PROFILES || failed=1
           test "$failed" = 0
@@ -444,5 +462,6 @@ jobs:
           name: desktop-acceptance
           path: |
             evidence/acceptance.json
+            evidence/onefps-diagnostic.json
             baseline/acceptance.json
           if-no-files-found: error

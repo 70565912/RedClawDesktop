@@ -65,6 +65,7 @@ struct DesktopMediaSendPacer::Impl {
     MediaRecoveryProbe recovery_probe;
     MediaPacingBudget budget;
     const bool protected_mode = protected_backpressure_enabled();
+    const bool protect_srtp = srtp_control_priority_enabled();
     transport_detail::MediaEgressWindow egress;
     MediaFrameTraceRecorder* trace_recorder = nullptr; // Outlives the stopped pacer.
     MediaPacerTelemetry telemetry;
@@ -72,7 +73,7 @@ struct DesktopMediaSendPacer::Impl {
     void refresh_admission_locked(std::size_t in_flight_bytes,
                                   const MediaTransportEstimate* estimate,
                                   std::uint64_t now_us) {
-        if (protected_mode && estimate) {
+        if ((protected_mode || protect_srtp) && estimate) {
             egress.observe(estimate->latest_acknowledged_sequence);
         }
         telemetry.in_flight_bytes = in_flight_bytes;
@@ -362,6 +363,7 @@ struct DesktopMediaSendPacer::Impl {
         if (protected_mode) {
             packet_bytes = std::min(packet_bytes, kProtectedMediaPacketBytes);
         }
+        const bool guard_egress = protected_mode || (protect_srtp && frame.native_rtp);
         VideoRtpPlan rtp;
         if (!(frame.native_rtp ? rtp.build(view, packet_bytes, plan)
                                : build_encoded_video_fragment_plan(view, packet_bytes, &plan, &error))) {
@@ -513,7 +515,7 @@ struct DesktopMediaSendPacer::Impl {
                             plan.wire_bytes - sent_wire_bytes, pacing_bitrate_kbps, rtt_ms,
                             frame.recovery_frame, still_reference);
                         auto token_delay = budget.delay_until_available_us(plan.wire_bytes - sent_wire_bytes, now_us);
-                        if (protected_mode) {
+                        if (guard_egress) {
                             // Banked tokens cannot waive the inter-packet spacing.
                             token_delay = std::max<std::uint64_t>(token_delay, remaining.pacing_duration_ms * 1000);
                         }
@@ -608,8 +610,8 @@ struct DesktopMediaSendPacer::Impl {
                     && probe_generation == paced_probe_generation && next_spaced_packet_us > now_us
                     ? next_spaced_packet_us - now_us : 0;
                 auto delay_us = std::max(token_delay_us, spacing_delay_us);
-                const auto retry_us = protected_mode ? egress.retry_at_us(wire_bytes) : 0;
-                if (protected_mode) {
+                const auto retry_us = guard_egress ? egress.retry_at_us(wire_bytes) : 0;
+                if (guard_egress) {
                     delay_us = std::max(delay_us, egress.spacing_delay_us(now_us, effective_rate_kbps));
                 }
                 const bool in_flight_available = retry_us <= now_us
@@ -636,7 +638,7 @@ struct DesktopMediaSendPacer::Impl {
                 }
                 // Control may have drained while the SDK was sampled outside
                 // the lock. Do not sleep through the last writable notification.
-                if (protected_mode && !buffered_available && state_revision != writable_revision) {
+                if ((protected_mode || protect_srtp) && !buffered_available && state_revision != writable_revision) {
                     continue;
                 }
                 if (!transport_state.open) {
@@ -778,7 +780,7 @@ struct DesktopMediaSendPacer::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 // A source reset cannot retract an accepted send. A full
                 // transport reset clears this ledger after the worker exits.
-                if (protected_mode && send_result.accepted) {
+                if (guard_egress && send_result.accepted) {
                     egress.submitted(transport_sequence, packet.size(), send_begin_us);
                 }
                 if (!running || generation != frame_generation) {
@@ -1136,8 +1138,12 @@ void DesktopMediaSendPacer::update_budget(
         impl_->telemetry.in_flight_limit_bytes = impl_->policy.in_flight_limit_bytes != 0
             ? impl_->policy.in_flight_limit_bytes
             : resolve_pacer_window_bytes(pacing_bitrate_kbps, smoothed_rtt_ms);
-        if (impl_->protected_mode) {
+        // SRTP has no SCTP media buffer. Bound its unconfirmed submissions
+        // independently of the native budget used by the cadence controller.
+        if (impl_->protected_mode || impl_->protect_srtp) {
             impl_->egress.configure(pacing_bitrate_kbps, smoothed_rtt_ms, impl_->telemetry.in_flight_limit_bytes);
+        }
+        if (impl_->protected_mode) {
             impl_->telemetry.in_flight_limit_bytes = impl_->egress.limit();
             impl_->telemetry.buffered_limit_bytes = kProtectedMediaPacketBytes;
             admission_changed |= previous_debt > impl_->egress.outstanding() || previous_limit < impl_->egress.limit();

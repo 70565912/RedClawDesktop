@@ -21,6 +21,28 @@ function Invoke-TestWindow([string]$Action, [string]$OutputPath = '') {
     $answer -eq 'True'
 }
 
+function Wait-BoardKey([string]$Key) {
+    Add-Type -AssemblyName System.Drawing
+    $path = Join-Path $EvidenceDirectory "board-$Key.png"
+    $deadline = [DateTimeOffset]::UtcNow.AddSeconds(8)
+    do {
+        Start-Sleep -Milliseconds 350
+        if (Invoke-TestWindow Capture $path) {
+            $bitmap = [Drawing.Bitmap]::new($path)
+            try {
+                # The tile is centered horizontally, 16 of 290 board pixels
+                # below the top registration markers. Check the expected color.
+                $p = $bitmap.GetPixel([int]($bitmap.Width / 2), [int]($bitmap.Height * 16 / 290))
+                if ($p.G -lt 100 -and (($Key -eq 'F23' -and $p.B -gt 160 -and $p.R -lt 100) -or
+                    ($Key -eq 'F24' -and $p.R -gt 160 -and $p.B -lt 100))) {
+                    return [DateTimeOffset]::UtcNow.ToString('o')
+                }
+            } finally { $bitmap.Dispose() }
+        }
+    } until ([DateTimeOffset]::UtcNow -ge $deadline)
+    throw "Missing visible response to $Key on the remote board."
+}
+
 function Get-Debug([string]$Action, [hashtable]$Extra = @{}) {
     & $debug -Action $Action -Role controller -ControlName $debugPipe -TimeoutMs 2500 -Json @Extra |
         ConvertFrom-Json
@@ -142,7 +164,9 @@ try {
         $firstAt = [DateTimeOffset]::UtcNow
         $first = Get-Debug 'remote_input_key_press' @{ ScanCode = 110; VirtualKey = 134 }
         if (-not $first.ok) { throw 'Controller did not submit the first test key.' }
-        Start-Sleep -Milliseconds 900
+        $receipt.input_lease.checkpoint = 'visible_baseline_key'
+        $blue = Wait-BoardKey 'F23'
+        $receipt.input_lease.visible_F23_utc = $blue
         $pauseStart = @(Get-LogMatches 'Remote input status state=paused reason=lease_expired ').Count
         $recoveredStart = @(Get-LogMatches 'Remote input recovered without a new user request').Count
         $receipt.input_lease.checkpoint = 'hold_renewals'
@@ -161,7 +185,9 @@ try {
         $second = if ($state.result.remote_input.active) {
             Get-Debug 'remote_input_key_press' @{ ScanCode = 118; VirtualKey = 135 }
         }
-        Start-Sleep -Milliseconds 850
+        $receipt.input_lease.checkpoint = 'visible_recovered_key'
+        if (-not $second.ok) { throw 'Recovery input was not submitted.' }
+        $red = Wait-BoardKey 'F24'
         $same = (Test-SamePlayback $initial $before) -and (Test-SamePlayback $initial (Get-ClientStatus))
         $receipt.input_lease = [ordered]@{
             passed_on_controller = $expired -and $automatic -and $second.ok -and $same
@@ -174,6 +200,8 @@ try {
             release_utc = $releaseAt.ToString('o')
             recovery_F24_utc = $secondAt.ToString('o')
             recovery_key_submitted = [bool]$second.ok
+            visible_F23_utc = $blue
+            visible_F24_utc = $red
         }
     } catch {
         $receipt.input_lease.error = $_.Exception.GetType().Name

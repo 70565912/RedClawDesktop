@@ -17,6 +17,10 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 $identity = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
 $receipt = [ordered]@{ role = $Role; local_udp_port = $LocalPort; complete = $false; removed = $false; events = @() }
 $policy = 'RedClawLink-' + [guid]::NewGuid().ToString('N')
+$oneFps = $null
+if ($Role -eq 'host' -and $env:REDCLAW_QA_DESKTOP_LATCH) {
+    $oneFps = [Threading.EventWaitHandle]::OpenExisting($env:REDCLAW_QA_DESKTOP_LATCH)
+}
 function Add-LinkChange([string]$Stage, [long]$BitsPerSecond = 0) {
     $receipt.events += [ordered]@{
         steady_us = [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000000.0 / [Diagnostics.Stopwatch]::Frequency)
@@ -66,10 +70,23 @@ try {
             $current = Get-NetQosPolicy -Name $policy -PolicyStore ActiveStore
             if ([long]$current.ThrottleRate -ne $rate) { throw 'QoS readback differs from the requested cap.' }
             Add-LinkChange 'cap_active' $rate
-            Start-Sleep -Seconds $durationSeconds[$index]
+            if ($oneFps -and $rate -eq 262144) {
+                # Diagnostic only. Keep the whole original 46 s segment and
+                # establish the low encoder target for its last 20 s.
+                Start-Sleep -Seconds ($durationSeconds[$index] - 20)
+                if (-not $oneFps.Set()) { throw 'Unable to arm recovery fixture.' }
+                $receipt.one_fps_set = [DateTimeOffset]::UtcNow.ToString('o')
+                Start-Sleep -Seconds 20
+            } else {
+                Start-Sleep -Seconds $durationSeconds[$index]
+            }
         }
         Remove-NetQosPolicy -Name $policy -PolicyStore ActiveStore -Confirm:$false
         Add-LinkChange 'cap_released'
+        if ($oneFps) {
+            if (-not $oneFps.Reset()) { throw 'Unable to release recovery fixture.' }
+            $receipt.one_fps_reset = [DateTimeOffset]::UtcNow.ToString('o')
+        }
     } elseif ($InjectExternalLoss) {
         $dropExe = Join-Path $env:RUNNER_TEMP 'redclaw-fixture-link-drop.exe'
         $dropObj = Join-Path $env:RUNNER_TEMP 'redclaw-fixture-link-drop.obj'
@@ -95,6 +112,10 @@ try {
     $receipt.failure_id = ($_.FullyQualifiedErrorId -split ',')[0]
     throw
 } finally {
+    if ($oneFps) {
+        $null = $oneFps.Reset()
+        $oneFps.Dispose()
+    }
     if ($Role -eq 'host') {
         $remaining = Get-NetQosPolicy -Name $policy -PolicyStore ActiveStore -ErrorAction SilentlyContinue
         if ($remaining) { Remove-NetQosPolicy -Name $policy -PolicyStore ActiveStore -Confirm:$false }

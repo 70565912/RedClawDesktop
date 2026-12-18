@@ -19,6 +19,7 @@ public sealed class RedClawCloudBoard : Form {
     private readonly Font tiny = new Font("Consolas", 10, FontStyle.Regular, GraphicsUnit.Pixel);
     private string mode = "motion";
     private int frame;
+    private Keys lastReleased;
     public int StaticPaints { get; private set; }
 
     public RedClawCloudBoard(Screen screen, int display, string events) {
@@ -43,10 +44,16 @@ public sealed class RedClawCloudBoard : Form {
         KeyUp += (sender, args) => {
             if (args.KeyCode == Keys.F23 || args.KeyCode == Keys.F24) {
                 Record(args.KeyCode.ToString() + "_up", Point.Empty);
+                lastReleased = args.KeyCode;
+                Invalidate();
                 args.Handled = true;
             }
         };
-        MouseDown += (sender, args) => Record("click", args.Location);
+        MouseDown += (sender, args) => {
+            Activate();
+            Focus();
+            Record("click", args.Location);
+        };
     }
 
     private void Record(string kind, Point point) {
@@ -56,6 +63,13 @@ public sealed class RedClawCloudBoard : Form {
 
     public void Tick(string nextMode) {
         if (nextMode == "motion" || nextMode != mode) {
+            if (nextMode == "static" && mode != nextMode && display == 1) {
+                // The Host GUI starts after the board. Restore its z-order
+                // before the remote focus click, without generating input.
+                TopMost = false;
+                TopMost = true;
+                Activate();
+            }
             mode = nextMode;
             frame++;
             Invalidate();
@@ -85,6 +99,12 @@ public sealed class RedClawCloudBoard : Form {
         for (var x = left + 52; x < right - 52; x += 3)
             g.DrawLine(Pens.Black, x, top + 206, x, top + 246);
 
+        // This tile changes only on actual delivery of the remote key-up to
+        // the form. The controller checks the decoded pixels, never the ACK.
+        if (lastReleased == Keys.F23 || lastReleased == Keys.F24) {
+            g.FillRectangle(lastReleased == Keys.F23 ? Brushes.Blue : Brushes.Red,
+                (left + right) / 2 - 20, top + 15, 68, 30);
+        }
         if (mode != "motion") {
             StaticPaints++;
             return;

@@ -89,6 +89,7 @@
 #include "runtime/desktop_stream_counters.h"
 #include "runtime/stream_adaptive_control_state.h"
 #include "runtime/desktop_egress.h"
+#include "runtime/desktop_qa_latch.h"
 #include "redclaw/net/video_rtp.h"
 #include "runtime/local_control_output.h"
 #include "runtime/input_qa_receipts.h"
@@ -2450,6 +2451,7 @@ int run_runtime_mode(
         std::cerr << "Runtime connection_auth rejected reason=connection_credentials_unavailable\n";
         return 78;
     }
+    const redclaw::runtime::DesktopQaLatch qa_latch;
     redclaw::net::IceConnectivityWrapper ice_wrapper;
     if (!ice_wrapper.requireConnectionAuthentication(std::move(connection_credential))) return 78;
 
@@ -2897,8 +2899,11 @@ int run_runtime_mode(
     redclaw::net::DesktopMediaSendPacer stream_media_pacer;
     const bool protected_backpressure = desktop_video && options.role == RuntimeRole::kHost
         && redclaw::net::protected_backpressure_enabled();
+    const bool protect_srtp = desktop_video && options.role == RuntimeRole::kHost
+        && redclaw::net::srtp_control_priority_enabled();
+    const bool prioritize_control = protected_backpressure || protect_srtp;
     redclaw::runtime::DesktopControlPriority control_priority(
-        protected_backpressure ? &stream_media_pacer : nullptr);
+        prioritize_control ? &stream_media_pacer : nullptr);
     redclaw::net::MediaTransportEstimate stream_transport_estimate_snapshot;
     redclaw::net::MediaCongestionDecision stream_congestion_decision_snapshot;
     std::uint64_t stream_transport_feedback_sent_total = 0;
@@ -3903,7 +3908,7 @@ int run_runtime_mode(
         0);
     ice_wrapper.onDataChannelWritable([&](redclaw::net::DataChannelKind kind) {
         if (kind == redclaw::net::DataChannelKind::kMedia
-            || (protected_backpressure && kind == redclaw::net::DataChannelKind::kControl)) {
+            || (prioritize_control && kind == redclaw::net::DataChannelKind::kControl)) {
             stream_media_pacer.notify_writable();
             stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kStateChanged);
         }
@@ -4486,7 +4491,7 @@ int run_runtime_mode(
             stream_media_pacer.notify_writable();
         }
         if (kind == redclaw::net::DataChannelKind::kControl) {
-            if (protected_backpressure) {
+            if (prioritize_control) {
                 (void)ice_wrapper.setDataChannelBufferedAmountLowThreshold(kind, 0, nullptr);
             }
             auto hello = make_control_message(redclaw::protocol::StreamControlMessageTypeV1::kHello);
@@ -5609,7 +5614,8 @@ int run_runtime_mode(
             && fragment.fragment_index == 1) {
             std::lock_guard<std::mutex> lock(callback_mutex);
             if (stream_qa_media_fragment_drop_total == 0
-                && stream_encoded_frames_reassembled >= 30) {
+                && stream_encoded_frames_reassembled >= 30
+                && (!qa_latch.configured() || qa_latch.active())) {
                 ++stream_qa_media_fragment_drop_total;
                 stream_qa_media_loss_frame_id = fragment.frame_id;
                 qa_drop_fragment = true;
@@ -10064,6 +10070,12 @@ int run_runtime_mode(
                     && adaptive_control.applied_fps != 0) {
                     desired_fps = std::min(desired_fps, clamp_stream_target_fps(adaptive_control.applied_fps));
                 }
+                // The separate recovery fixture constrains the actual encoder
+                // target. On release the ordinary controller owns every step.
+                const bool qa_one_fps = options.role == RuntimeRole::kHost && qa_latch.active();
+                if (qa_one_fps) {
+                    desired_fps = 1;
+                }
                 const std::uint32_t desired_bitrate_kbps = adaptive_targets.target_bitrate_kbps;
                 const std::uint32_t desired_max_bitrate_kbps = adaptive_targets.target_max_bitrate_kbps;
 
@@ -10106,6 +10118,7 @@ int run_runtime_mode(
                               << " clear_probe_budget=" << congestion_decision.clear_probe_budget
                               << " cadence_probe_kbps=" << congestion_decision.recovery_probe.cadence_probe_kbps
                               << " draining_probe_budget=" << congestion_decision.draining_probe_budget
+                              << " qa_one_fps=" << qa_one_fps
                               << " fps_before=" << adaptive_control.target_fps << " fps_after=" << desired_fps
                               << " bitrate_before=" << adaptive_control.target_bitrate_kbps
                               << " bitrate_after=" << desired_bitrate_kbps
@@ -12730,6 +12743,7 @@ int run_runtime_mode(
                           << " in_flight_limit_bytes="
                           << pacer_telemetry.in_flight_limit_bytes
                           << " protected_backpressure=" << protected_backpressure
+                          << " srtp_control_priority=" << protect_srtp
                           << " pacer_outstanding_bytes=" << pacer_telemetry.in_flight_bytes
                           << " control_deferrals=" << control_priority.deferrals()
                           << " pacer_active_depth=" << pacer_telemetry.active_depth

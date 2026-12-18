@@ -32,6 +32,13 @@ add_test(NAME redclaw_shared_exit_baseline_tests
     COMMAND redclaw_protected_backpressure_tests --gtest_filter=SharedExit.*)
 set_tests_properties(redclaw_shared_exit_baseline_tests PROPERTIES
     ENVIRONMENT "REDCLAW_PROTECTED_BACKPRESSURE=0" TIMEOUT 30)
+foreach(priority IN ITEMS 0 1)
+    add_test(NAME redclaw_srtp_priority_${priority}_tests
+        COMMAND redclaw_protected_backpressure_tests --gtest_filter=NativeExit.*)
+    set_tests_properties(redclaw_srtp_priority_${priority}_tests PROPERTIES
+        ENVIRONMENT "REDCLAW_PROTECTED_BACKPRESSURE=0;REDCLAW_RTP_VIDEO=1;REDCLAW_SRTP_CONTROL_PRIORITY=${priority}"
+        TIMEOUT 30)
+endforeach()
 
 add_executable(redclaw_media_pacer_wait_tests net/media_pacer_wait_tests.cpp)
 target_link_libraries(redclaw_media_pacer_wait_tests PRIVATE redclaw_net GTest::gtest_main)
