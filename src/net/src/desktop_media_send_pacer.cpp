@@ -74,7 +74,9 @@ struct DesktopMediaSendPacer::Impl {
                                   const MediaTransportEstimate* estimate,
                                   std::uint64_t now_us) {
         if ((protected_mode || protect_srtp) && estimate) {
-            egress.observe(estimate->latest_acknowledged_sequence);
+            egress.observe(protect_srtp
+                ? estimate->serviced_sequence
+                : estimate->latest_acknowledged_sequence);
         }
         telemetry.in_flight_bytes = in_flight_bytes;
         admission_trace.budget_update_us = now_us;

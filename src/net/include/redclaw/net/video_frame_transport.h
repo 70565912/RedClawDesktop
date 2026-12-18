@@ -473,6 +473,9 @@ struct MediaTransportEstimate {
     // Last exact packet's wire bits divided by Host handoff-to-ACK time.
     // Zero means unavailable. This can qualify a probe, never a rate increase.
     std::uint32_t matched_packet_kbps = 0;
+    // Latest exact arrival matched to a live send in this connection, even
+    // after a rate change. Only retires sender debt, never qualifies a probe.
+    std::uint64_t serviced_sequence = 0;
 };
 
 // Diagnostic only: one latest applied packet, not a packet history or a

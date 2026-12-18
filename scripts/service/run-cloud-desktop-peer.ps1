@@ -583,6 +583,7 @@ try {
                     'video_track_active','media_fragments_sent','fragment_parse_failures','reassembly_failures',
                     'feedback_payload_bytes','receiver_stats_payload_bytes','transmit_failures',
                     'srtp_control_priority','protected_backpressure','control_deferrals','qa_one_fps','pacer_outstanding_bytes',
+                    'serviced_sequence',
                     'thumbnail_submitted','thumbnail_sent','thumbnail_failed','thumbnail_discarded',
                     'decision_ms','rtt_sample','sequence','frame_id','delivery_valid','measured_delivery_kbps','matched_packet_kbps',
                     'trial_active','trial_initial_queue_ms','media_queue_ms','queue_excess_ms','queue_allowance_us',

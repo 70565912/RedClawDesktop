@@ -485,6 +485,9 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
                 continue;
             }
             ++impl_->acknowledged_packets;
+            // A rate change cannot undo actual service of an earlier packet.
+            // Unknown, expired and missing packets never reach this point.
+            impl_->delivery.serviced_sequence = sent.transport_sequence;
             if (!revision_matches) {
                 continue;
             }

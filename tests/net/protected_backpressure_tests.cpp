@@ -321,6 +321,36 @@ TEST(SharedExit, MeasuresQueuedVideoAt32KiBPerSecond) {
     measure_shared_exit(false);
 }
 
+TEST(NativeExit, OldRateReceiptRetiresOnlyMatchedDebt) {
+    MediaTransportEstimator estimator;
+    transport_detail::MediaEgressWindow window;
+    window.configure(1818, 29, 32768);
+    for (std::uint64_t sequence = 10594; sequence <= 10597; ++sequence) {
+        const auto sent_us = 1000000 + (sequence - 10594) * 14000;
+        ASSERT_TRUE(estimator.record_sent({sequence, 1817, sent_us, 7, 1200}));
+        window.submitted(sequence, 1200, sent_us);
+    }
+    window.configure(128, 360, 32768);
+    ASSERT_NE(window.retry_at_us(1200), 0U);
+    ASSERT_FALSE(estimator.apply_feedback({799, 7, {{10595, 2000000}, {10596, 2048000},
+        {10597, 2080000}}}, 1100000, 8));
+    auto estimate = estimator.snapshot(1100000, 360);
+    EXPECT_EQ(estimate.serviced_sequence, 10597U);
+    EXPECT_EQ(estimate.lost_packets, 1U);
+    EXPECT_EQ(estimate.latest_acknowledged_sequence, 0U);
+    EXPECT_EQ(estimate.feedback_sample_id, 0U);
+    EXPECT_FALSE(estimate.delivery_rate_valid);
+    EXPECT_FALSE(estimate.probe_rate_valid);
+    window.observe(estimate.serviced_sequence);
+    EXPECT_EQ(window.retry_at_us(1200), 0U);
+    ASSERT_TRUE(estimator.record_sent({10598, 1817, 1110000, 8, 1200}));
+    EXPECT_FALSE(estimator.apply_feedback({800, 7, {{10598, 2100000}}}, 1150000, 8));
+    EXPECT_EQ(estimator.snapshot(1150000, 29).serviced_sequence, 10597U);
+    EXPECT_EQ(estimator.snapshot(3000000, 29).serviced_sequence, 10597U);
+    estimator.reset();
+    EXPECT_EQ(estimator.snapshot(3100000, 29).serviced_sequence, 0U);
+}
+
 TEST(NativeExit, UsesTrackWithUnmodifiedCadence) {
     if (protected_backpressure_enabled()) {
         GTEST_SKIP() << "The R30 cadence experiment has its own queue test";

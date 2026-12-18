@@ -223,6 +223,15 @@ jobs:
           ctest --test-dir build/vs2022-x64 -C Debug --output-on-failure -R '^redclaw_rtp_video_integration_tests$' --no-tests=error
           exit $LASTEXITCODE
 
+      - name: Check previous-revision service accounting before pairing
+        if: env.SRTP_PRIORITY_STUDY == '1'
+        shell: pwsh
+        run: |
+          cmake --build --preset debug --target redclaw_protected_backpressure_tests --parallel 4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./build/vs2022-x64/tests/Debug/redclaw_protected_backpressure_tests.exe --gtest_filter=NativeExit.OldRateReceiptRetiresOnlyMatchedDebt
+          exit $LASTEXITCODE
+
       - name: Run real capture, presentation, and media recovery
         if: matrix.lane == 'loopback'
         shell: pwsh

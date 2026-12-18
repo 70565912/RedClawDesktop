@@ -12744,6 +12744,7 @@ int run_runtime_mode(
                           << pacer_telemetry.in_flight_limit_bytes
                           << " protected_backpressure=" << protected_backpressure
                           << " srtp_control_priority=" << protect_srtp
+                          << " serviced_sequence=" << transport_estimate.serviced_sequence
                           << " pacer_outstanding_bytes=" << pacer_telemetry.in_flight_bytes
                           << " control_deferrals=" << control_priority.deferrals()
                           << " pacer_active_depth=" << pacer_telemetry.active_depth
