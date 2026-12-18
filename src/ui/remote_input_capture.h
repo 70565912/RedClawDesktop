@@ -75,7 +75,8 @@ public:
     void reject_capture_region_change(std::uint64_t revision);
     void present_capture_region(std::uint64_t revision);
     bool acknowledge_input_sequence(std::uint64_t sequence, std::uint64_t consumed_us, std::uint64_t runtime_received_us);
-    [[nodiscard]] bool activate(QString* error = nullptr);
+    // Recovery can install capture without taking focus from the local UI.
+    [[nodiscard]] bool activate(QString* error = nullptr, bool focus_canvas = true);
     void pause(bool notify_peer, const QString& reason, const char* source = "local");
     void shutdown();
     bool nativeEventFilter(const QByteArray& event_type, void* message, qintptr* result) override;

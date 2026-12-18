@@ -7,6 +7,36 @@
 
 namespace {
 
+TEST(CaptureRegionCommandTests, PreviewCapabilityIsOptionalAndSurvivesWire) {
+    using namespace redclaw::protocol;
+    StreamControlMessageV1 hello;
+    hello.type = StreamControlMessageTypeV1::kHello;
+    hello.session_epoch = "preview";
+    hello.message_id = 1;
+    hello.sent_at_ms = 1;
+    auto parsed = parse_stream_control_message_v1(serialize_stream_control_message_v1(hello));
+    ASSERT_TRUE(parsed.ok) << parsed.error;
+    EXPECT_EQ(parsed.value.navigation_preview_version, 0U);
+    hello.type = StreamControlMessageTypeV1::kCapabilities;
+    hello.navigation_preview_version = 1;
+    parsed = parse_stream_control_message_v1(serialize_stream_control_message_v1(hello));
+    ASSERT_TRUE(parsed.ok) << parsed.error;
+    EXPECT_EQ(parsed.value.navigation_preview_version, 1U);
+}
+
+TEST(CaptureRegionCommandTests, MonitorSelectionRequiresTheEntireDisplay) {
+    using namespace redclaw::protocol;
+    StreamControlMessageV1 request;
+    request.region_right = 65535;
+    request.region_bottom = 65535;
+    EXPECT_TRUE(is_full_display(request));
+    request.region_left = 1;
+    EXPECT_FALSE(is_full_display(request));
+    request.region_left = 0;
+    request.region_bottom = 65534;
+    EXPECT_FALSE(is_full_display(request));
+}
+
 TEST(CaptureRegionCommandTests, RestartedControllerUsesHostRevisionAndCorrelatedWireReply) {
     using namespace redclaw::protocol;
     StreamControlMessageV1 request;

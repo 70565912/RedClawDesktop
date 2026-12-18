@@ -43,7 +43,7 @@ private:
     struct Status { std::uint64_t version; QString path; StatusFactory make; };
     struct Barrier { std::uint64_t log_sequence, status_version; Work work; Completion completion; };
     void run();
-    void failure_locked(const QString& error);
+    void failure_locked(const QString& error, const QString& stage);
     LogSink log_sink_;
     StatusSink status_sink_;
     mutable std::mutex mutex_;
@@ -58,6 +58,7 @@ private:
     std::uint64_t submitted_version_ = 0, completed_version_ = 0, persisted_version_ = 0, writing_version_ = 0;
     std::uint64_t coalesced_status_ = 0, failures_ = 0;
     QString last_error_;
+    QString first_failure_stage_;
 };
 
 }  // namespace redclaw::ui

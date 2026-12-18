@@ -11,7 +11,7 @@ namespace redclaw::ui {
 class PlaybackFrameProgress {
 public:
     std::uint64_t generation = 1;
-    std::uint64_t displayable = 0, keyframe = 0, presented = 0, reported = 0;
+    std::uint64_t displayable = 0, keyframe = 0, presented = 0, presented_keyframe = 0, reported = 0;
     bool observe_source(std::string_view epoch) {
         if (epoch.empty() || epoch == source_epoch_) return false;
         const bool changed = !source_epoch_.empty();
@@ -20,7 +20,7 @@ public:
     }
     void reset_frames(std::uint64_t next_generation) {
         generation = next_generation;
-        displayable = keyframe = presented = reported = 0;
+        displayable = keyframe = presented = presented_keyframe = reported = 0;
     }
     bool accept(std::uint64_t frame_generation, std::uint64_t frame_id, bool is_keyframe) {
         if (frame_generation != generation) return false;
@@ -29,9 +29,11 @@ public:
         return true;
     }
     enum class Draw { kRetired, kRedraw, kNewFrame };
-    Draw record_draw(std::uint64_t frame_generation, std::uint64_t frame_id) {
+    Draw record_draw(std::uint64_t frame_generation, std::uint64_t frame_id, bool is_keyframe = false) {
         if (frame_generation != generation) return Draw::kRetired;
-        return mark_presented(frame_id) ? Draw::kNewFrame : Draw::kRedraw;
+        const bool newer = mark_presented(frame_id);
+        if (newer && is_keyframe) presented_keyframe = frame_id;
+        return newer ? Draw::kNewFrame : Draw::kRedraw;
     }
     bool mark_presented(std::uint64_t frame_id) {
         if (frame_id <= presented) return false;
@@ -44,6 +46,7 @@ public:
         stats.latest_displayable_frame_id = source_revision ? displayable : 0;
         stats.latest_displayable_keyframe_id = source_revision ? keyframe : 0;
         stats.latest_presented_frame_id = source_revision ? presented : 0;
+        stats.presented_keyframe_id = source_revision ? presented_keyframe : 0;
         stats.received_frames = stats.reassembled_frames = stats.decoded_frames = decoded;
         stats.rendered_frames = presented ? (std::min)(draws, decoded) : 0;
     }

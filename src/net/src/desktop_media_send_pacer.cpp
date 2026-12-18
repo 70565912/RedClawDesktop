@@ -1,4 +1,5 @@
 #include "redclaw/net/video_frame_transport.h"
+#include "redclaw/net/video_rtp.h"
 
 #include <algorithm>
 #include <array>
@@ -12,6 +13,7 @@
 #include <utility>
 #include "media_transport_limits.h"
 #include "media_pacer_wait.h"
+#include "media_egress_window.h"
 
 namespace redclaw::net {
 namespace {
@@ -35,18 +37,15 @@ struct DesktopMediaSendPacer::Impl {
     std::uint64_t generation = 1;
     std::uint64_t writable_revision = 0;
     std::uint64_t next_transport_sequence = 0;
-    std::deque<PacedEncodedVideoFrame> pending;
-    std::vector<std::vector<std::uint8_t>> free_payloads;
+    // Ownership transfers directly from the encode reservation to this
+    // active frame. The sender is the only reader outside the lock. A reset
+    // invalidates its generation and waits for the worker to release it.
+    std::optional<PacedEncodedVideoFrame> active;
+    std::vector<std::uint8_t> free_payload;
     std::size_t active_capacity = 0;
     bool encode_reserved = false;
     std::uint64_t reservation_generation = 0;
     std::uint64_t reservation_recovery_generation = 0;
-    std::uint64_t next_frame_us = 0;
-    std::uint64_t frame_cadence_remainder = 0;
-    std::uint32_t frame_cadence_fps = 0;
-    bool application_limited = true;
-    MediaSampleWindow normal_service;
-    MediaSampleWindow key_service;
     MediaCongestionDecision policy;
     MediaPacerSendCallback send_callback;
     MediaPacerTransportStateCallback transport_state_callback;
@@ -56,15 +55,22 @@ struct DesktopMediaSendPacer::Impl {
     MediaPacerInFlightRefreshCallback in_flight_refresh_callback;
     bool recovery_notified = false;
     bool active_recovery_frame = false;
+    bool active_optional_quality_frame = false;
+    bool cancel_active_optional_quality = false;
     std::uint64_t acknowledged_packets = 0;
     MediaRecoveryProbe recovery_probe;
     MediaPacingBudget budget;
+    const bool protected_mode = protected_backpressure_enabled();
+    transport_detail::MediaEgressWindow egress;
     MediaFrameTraceRecorder* trace_recorder = nullptr; // Outlives the stopped pacer.
     MediaPacerTelemetry telemetry;
     MediaAdmissionTrace admission_trace;
     void refresh_admission_locked(std::size_t in_flight_bytes,
                                   const MediaTransportEstimate* estimate,
                                   std::uint64_t now_us) {
+        if (estimate) {
+            egress.observe(estimate->serviced_sequence);
+        }
         telemetry.in_flight_bytes = in_flight_bytes;
         admission_trace.budget_update_us = now_us;
         ++admission_trace.budget_updates;
@@ -103,78 +109,52 @@ struct DesktopMediaSendPacer::Impl {
             }
         }
     };
-    std::size_t retained_bytes() const {
-        std::size_t bytes = active_capacity;
-        for (const auto& frame : pending) bytes += frame.payload.capacity();
-        for (const auto& buffer : free_payloads) bytes += buffer.capacity();
-        return bytes;
-    }
-    std::size_t reservation_growth() const {
-        return encode_reserved ? 0 : transport_detail::kMaximumEncodedFrameBytes
-            - (free_payloads.empty() ? 0 : free_payloads.back().capacity());
-    }
-    void trim_free() {
-        while (!free_payloads.empty() && (free_payloads.size() > telemetry.queue_target_frames
-            || retained_bytes() + telemetry.reserved_bytes + reservation_growth()
-                > transport_detail::kPacerPayloadMemoryLimitBytes))
-            free_payloads.pop_back();
-    }
     void recycle(std::vector<std::uint8_t> buffer) {
-        buffer.clear();
-        if (buffer.capacity() != 0 && buffer.capacity() <= transport_detail::kMaximumEncodedFrameBytes)
-            free_payloads.push_back(std::move(buffer));
-        trim_free();
-    }
-    void refresh_queue() {
-        telemetry.pending_depth = pending.size();
-        telemetry.pending_bytes = 0;
-        for (const auto& frame : pending) telemetry.pending_bytes += frame.payload.size();
-        telemetry.retained_bytes = retained_bytes();
-        const auto period = telemetry.target_fps == 0 ? 0ULL : 1000000ULL / telemetry.target_fps;
-        // Keyframes are rare dependency anchors. Learning their complete send
-        // duration as the normal FIFO depth turns an occasional keyframe wait
-        // into persistent display latency for every following P-frame.
-        const auto service = static_cast<std::uint64_t>(normal_service.quantile(0.95));
-        const auto jitter = budget.lateness_us();
-        telemetry.queue_target_us = std::max<std::uint64_t>(period, service + jitter);
-        if (telemetry.congested) {
-            telemetry.queue_target_frames = 1;
-            telemetry.queue_target_us = period;
-        } else {
-            telemetry.queue_target_frames = period == 0 ? 1 : std::clamp<std::size_t>(
-                static_cast<std::size_t>((telemetry.queue_target_us + period - 1) / period),
-                1, transport_detail::kPacerMaximumQueueFrames);
+        if (buffer.capacity() <= transport_detail::kMaximumEncodedFrameBytes) {
+            buffer.clear();
+            free_payload = std::move(buffer);
         }
-        telemetry.queue_target_bytes = std::clamp<std::size_t>(static_cast<std::size_t>(
-            static_cast<double>(telemetry.pacing_bitrate_kbps) * telemetry.queue_target_us / 8000.0),
-            transport_detail::kMinimumPacerWindowBytes, transport_detail::kMaximumEncodedFrameBytes);
-        trim_free();
-        telemetry.retained_bytes = retained_bytes();
+    }
+
+    void refresh_storage() {
+        telemetry.retained_bytes = active_capacity + free_payload.capacity();
         telemetry.resource_limited = telemetry.retained_bytes + telemetry.reserved_bytes
-            + reservation_growth()
-                > transport_detail::kPacerPayloadMemoryLimitBytes;
-        telemetry.buffer_target_reason = telemetry.resource_limited ? MediaBufferTargetReason::kResourceLimit
-            : telemetry.congested ? MediaBufferTargetReason::kCongestion
-            : service != 0 ? MediaBufferTargetReason::kMeasuredService : MediaBufferTargetReason::kBootstrap;
+            > transport_detail::kPacerPayloadMemoryLimitBytes;
+        telemetry.buffer_target_reason = telemetry.resource_limited
+            ? MediaBufferTargetReason::kResourceLimit
+            : telemetry.congested ? MediaBufferTargetReason::kCongestion : MediaBufferTargetReason::kBootstrap;
     }
-    void clear_pending() {
-        for (auto& frame : pending) recycle(std::move(frame.payload));
-        pending.clear();
-        refresh_queue();
+
+    void release_active() {
+        if (active) {
+            recycle(std::move(active->payload));
+            active.reset();
+        }
+        active_capacity = 0;
+        telemetry.active_depth = 0;
+        telemetry.active_bytes = 0;
+        active_recovery_frame = false;
+        active_optional_quality_frame = false;
+        cancel_active_optional_quality = false;
+        refresh_storage();
     }
+
+
     MediaAdmissionResult admission_locked(std::uint64_t now_ms) const {
         MediaAdmissionResult result;
         result.budget_revision = telemetry.budget_revision;
         result.next_check_ms = telemetry.next_admission_ms;
         if (!running) result.state = MediaAdmissionState::kStopped;
-        else if (encode_reserved || telemetry.resource_limited
-            || pending.size() >= telemetry.queue_target_frames
-            || telemetry.pending_bytes >= telemetry.queue_target_bytes
-            || (!pending.empty() && now_ms * 1000 >= pending.front().enqueued_us + telemetry.queue_target_us))
-            result.state = MediaAdmissionState::kWaitCapacity;
         else if (active_recovery_frame) result.state = MediaAdmissionState::kWaitRecovery;
+        else if (encode_reserved || telemetry.resource_limited || telemetry.active_depth != 0)
+            result.state = MediaAdmissionState::kWaitCapacity;
         else if (now_ms < telemetry.next_admission_ms) result.state = MediaAdmissionState::kBudgetInfeasible;
-        else result.state = MediaAdmissionState::kReady;
+        else if (egress.retry_at_us(kProtectedMediaPacketBytes) > now_ms * 1000) {
+            result.state = MediaAdmissionState::kBudgetInfeasible;
+            result.next_check_ms = (egress.retry_at_us(kProtectedMediaPacketBytes) + 999) / 1000;
+        } else {
+            result.state = MediaAdmissionState::kReady;
+        }
         return result;
     }
 
@@ -218,15 +198,6 @@ struct DesktopMediaSendPacer::Impl {
                 ++telemetry.recovery_generation;
             }
             telemetry.keyframe_required = true;
-            // Preserve only a queued independent suffix. Dropping a reference
-            // invalidates every following predictive frame until the next IDR.
-            while (!pending.empty() && !pending.front().keyframe) {
-                recycle(std::move(pending.front().payload));
-                pending.pop_front();
-                ++telemetry.dependency_pending_drops;
-            }
-            for (auto& queued : pending) queued.recovery_generation = telemetry.recovery_generation;
-            refresh_queue();
             notify_recovery = !recovery_notified && notify_encoder;
             recovery_notified |= notify_recovery;
             if (!notify_recovery) {
@@ -280,7 +251,14 @@ struct DesktopMediaSendPacer::Impl {
 
         EncodedVideoFragmentPlan plan;
         std::string error;
-        if (!build_encoded_video_fragment_plan(view, 16 * 1024, &plan, &error)) {
+        std::size_t packet_bytes = 16 * 1024;
+        if (protected_mode && !frame.native_rtp) {
+            packet_bytes = kProtectedMediaPacketBytes;
+        }
+        const bool guard_egress = protected_mode || frame.native_rtp;
+        VideoRtpPlan rtp;
+        if (!(frame.native_rtp ? rtp.build(view, packet_bytes, plan)
+                               : build_encoded_video_fragment_plan(view, packet_bytes, &plan, &error))) {
             trace.outcome = 2;
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -316,10 +294,13 @@ struct DesktopMediaSendPacer::Impl {
                 probe_generation = recovery_probe.generation;
             }
         }
+        const bool still_reference = frame.quality_still_refresh;
         const auto frame_budget = resolve_media_pacer_frame_budget(
             plan.wire_bytes,
             pacing_bitrate_kbps,
-            rtt_ms, frame.recovery_frame);
+            rtt_ms,
+            frame.recovery_frame,
+            still_reference);
         if (tracing) {
             trace.wire_bytes = plan.wire_bytes;
             trace.fragment_count = plan.fragment_count;
@@ -353,8 +334,11 @@ struct DesktopMediaSendPacer::Impl {
             require_keyframe(frame, "pacer_frame_budget_infeasible", frame_generation, false);
             return;
         }
-        const auto maximum_ms = frame.recovery_frame
-            ? kMediaPacerRecoveryFrameDeadlineMs : kMediaPacerMaximumFrameDeadlineMs;
+        const auto maximum_ms = still_reference
+            ? kMediaPacerStillFrameDeadlineMs
+            : (frame.recovery_frame
+                ? kMediaPacerRecoveryFrameDeadlineMs
+                : kMediaPacerMaximumFrameDeadlineMs);
         const auto hard_deadline_us = started_us + maximum_ms * 1000ULL;
         std::uint64_t deadline_ms = std::min<std::uint64_t>(maximum_ms, frame_budget.deadline_ms
             + (initial_in_flight_bytes > 0 ? resolve_transport_in_flight_expiry_us(rtt_ms) / 1000ULL : 0));
@@ -375,7 +359,8 @@ struct DesktopMediaSendPacer::Impl {
              ++fragment_index) {
             const std::size_t payload_offset = static_cast<std::size_t>(fragment_index)
                 * plan.max_fragment_payload_bytes;
-            const std::size_t wire_bytes = kFragmentHeaderBytes + std::min(
+            const std::size_t wire_bytes = frame.native_rtp ? rtp.wire_bytes(fragment_index)
+                : kFragmentHeaderBytes + std::min(
                 frame.payload.size() - payload_offset,
                 plan.max_fragment_payload_bytes);
             std::uint64_t transport_sequence = 0;
@@ -383,9 +368,31 @@ struct DesktopMediaSendPacer::Impl {
             std::uint64_t next_expiry_refresh_us = 0;
             while (true) {
                 std::uint64_t now_us = steady_now_us();
+                std::uint64_t state_revision = 0;
                 {
-                    std::lock_guard lock(mutex);
+                    std::unique_lock lock(mutex);
                     if (!running || generation != frame_generation) return;
+                    state_revision = writable_revision;
+                    if (cancel_active_optional_quality) {
+                        ++telemetry.dependency_pending_drops;
+                        lock.unlock();
+                        trace.outcome = 2;
+                        publish_event({
+                            .type = MediaPacerFrameEventType::kDropped,
+                            .frame_id = frame.frame_id,
+                            .rate_revision = frame.rate_revision,
+                            .target_fps = frame.target_fps,
+                            .target_bitrate_kbps = frame.target_bitrate_kbps,
+                            .keyframe_refresh_generation = frame.keyframe_refresh_generation,
+                            .keyframe = frame.keyframe,
+                            .sent_fragments = sent_fragments,
+                            .fragment_count = plan.fragment_count,
+                            .wire_bytes = plan.wire_bytes,
+                            .elapsed_us = now_us - started_us,
+                            .reason = "optional_quality_yielded_to_recovery",
+                        });
+                        return;
+                    }
                     if (budget_revision != telemetry.budget_revision) {
                         budget_revision = telemetry.budget_revision;
                         pacing_bitrate_kbps = telemetry.pacing_bitrate_kbps;
@@ -393,8 +400,12 @@ struct DesktopMediaSendPacer::Impl {
                         rtt_ms = telemetry.smoothed_rtt_ms;
                         const auto remaining = resolve_media_pacer_frame_budget(
                             plan.wire_bytes - sent_wire_bytes, pacing_bitrate_kbps, rtt_ms,
-                            frame.recovery_frame);
-                        const auto token_delay = budget.delay_until_available_us(plan.wire_bytes - sent_wire_bytes, now_us);
+                            frame.recovery_frame, still_reference);
+                        auto token_delay = budget.delay_until_available_us(plan.wire_bytes - sent_wire_bytes, now_us);
+                        if (guard_egress) {
+                            // Banked tokens cannot waive the inter-packet spacing.
+                            token_delay = std::max<std::uint64_t>(token_delay, remaining.pacing_duration_ms * 1000);
+                        }
                         const auto in_flight_delay = telemetry.in_flight_bytes + wire_bytes > telemetry.in_flight_limit_bytes
                             ? resolve_transport_in_flight_expiry_us(rtt_ms) : 0ULL;
                         const auto remaining_us = token_delay == std::numeric_limits<std::uint64_t>::max()
@@ -457,6 +468,9 @@ struct DesktopMediaSendPacer::Impl {
                 if (!running || generation != frame_generation) {
                     return;
                 }
+                if (cancel_active_optional_quality) {
+                    continue;
+                }
                 now_us = steady_now_us();
                 if (now_us >= deadline_us) continue;
                 const auto probe_limit = recovery_probe.wire_budget_bytes == 0
@@ -465,17 +479,19 @@ struct DesktopMediaSendPacer::Impl {
                     && telemetry.probe_end_sequence == 0
                     && telemetry.probe_wire_bytes + wire_bytes <= probe_limit;
                 probe_generation = probe_packet ? recovery_probe.generation : 0;
-                const auto effective_rate_kbps = probe_packet
-                    ? telemetry.pacing_bitrate_kbps
-                    : (recovery_probe.phase == MediaRecoveryProbePhase::kProbing
-                            && recovery_probe.baseline_rate_kbps != 0
-                        ? recovery_probe.baseline_rate_kbps : telemetry.pacing_bitrate_kbps);
+                const auto effective_rate_kbps = !probe_packet
+                        && recovery_probe.phase == MediaRecoveryProbePhase::kProbing
+                        && recovery_probe.baseline_rate_kbps != 0
+                    ? recovery_probe.baseline_rate_kbps : telemetry.pacing_bitrate_kbps;
                 budget.update_rate(effective_rate_kbps, now_us);
-                const std::uint64_t delay_us = budget.delay_until_available_us(
-                    wire_bytes,
-                    now_us);
-                const bool in_flight_available = telemetry.in_flight_bytes + wire_bytes
-                    <= telemetry.in_flight_limit_bytes;
+                const auto token_delay_us = budget.delay_until_available_us(wire_bytes, now_us);
+                auto delay_us = token_delay_us;
+                const auto retry_us = guard_egress ? egress.retry_at_us(wire_bytes) : 0;
+                if (guard_egress) {
+                    delay_us = std::max(delay_us, egress.spacing_delay_us(now_us, effective_rate_kbps));
+                }
+                const bool in_flight_available = retry_us <= now_us
+                    && telemetry.in_flight_bytes + wire_bytes <= telemetry.in_flight_limit_bytes;
                 const bool buffered_available = transport_state.open
                     && transport_state.buffered_amount + wire_bytes
                         <= telemetry.buffered_limit_bytes;
@@ -486,7 +502,8 @@ struct DesktopMediaSendPacer::Impl {
                     if (probe_generation != 0) {
                         telemetry.probe_wire_bytes += wire_bytes;
                         const auto next_offset = payload_offset + plan.max_fragment_payload_bytes;
-                        const auto next_wire_bytes = next_offset >= frame.payload.size() ? 0
+                        const auto next_wire_bytes = frame.native_rtp ? rtp.wire_bytes(fragment_index + 1)
+                            : next_offset >= frame.payload.size() ? 0
                             : kFragmentHeaderBytes + std::min(frame.payload.size() - next_offset,
                                 plan.max_fragment_payload_bytes);
                         // Publish the boundary before an ACK can race with it.
@@ -494,6 +511,11 @@ struct DesktopMediaSendPacer::Impl {
                             telemetry.probe_end_sequence = transport_sequence;
                     }
                     break;
+                }
+                // Control may have drained while the SDK was sampled outside
+                // the lock. Do not sleep through the last writable notification.
+                if (!buffered_available && state_revision != writable_revision) {
+                    continue;
                 }
                 if (!transport_state.open) {
                     deadline_reason = "media_channel_unavailable_deadline";
@@ -539,21 +561,27 @@ struct DesktopMediaSendPacer::Impl {
                     : std::min(remaining_us, delay_us);
                 if (!in_flight_available && next_expiry_refresh_us > now_us)
                     wait_us = std::min(wait_us, next_expiry_refresh_us - now_us);
+                if (retry_us > now_us) {
+                    wait_us = std::min(wait_us, retry_us - now_us);
+                }
                 const auto wait_begin_us = steady_now_us();
                 const bool notified = deadline_wait.wait_for(
                     lock,
                     std::chrono::microseconds(wait_us),
                     [&]() {
                         return !running || generation != frame_generation
+                            || cancel_active_optional_quality
                             || writable_revision != observed_writable_revision;
                     });
                 const auto wake_us = steady_now_us();
                 const auto elapsed = wake_us - wait_begin_us;
                 if (transport_state.open && in_flight_available && buffered_available) {
-                    budget.observe_wait(wait_us, elapsed);
-                    telemetry.frame_token_limited = true;
-                    telemetry.token_wait_total_us += elapsed;
-                    telemetry.timer_lateness_us = budget.lateness_us();
+                    if (token_delay_us != 0) {
+                        budget.observe_wait(wait_us, elapsed);
+                        telemetry.frame_token_limited = true;
+                        telemetry.token_wait_total_us += elapsed;
+                        telemetry.timer_lateness_us = budget.lateness_us();
+                    }
                 } else {
                     budget.suspend(wake_us);
                 }
@@ -574,13 +602,9 @@ struct DesktopMediaSendPacer::Impl {
                 }
             }
 
-            if (!serialize_encoded_video_fragment(
-                    view,
-                    plan,
-                    fragment_index,
-                    transport_sequence,
-                    &packet,
-                    &error)) {
+            if (!(frame.native_rtp ? rtp.serialize(view, fragment_index, transport_sequence, packet)
+                                   : serialize_encoded_video_fragment(
+                                       view, plan, fragment_index, transport_sequence, &packet, &error))) {
                 trace.outcome = 2;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
@@ -625,6 +649,11 @@ struct DesktopMediaSendPacer::Impl {
             }
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                // A source reset cannot retract an accepted send. A full
+                // transport reset clears this ledger after the worker exits.
+                if (guard_egress && send_result.accepted) {
+                    egress.submitted(transport_sequence, packet.size(), send_begin_us);
+                }
                 if (!running || generation != frame_generation) {
                     release_in_flight(packet.size());
                     return;
@@ -664,17 +693,21 @@ struct DesktopMediaSendPacer::Impl {
                 .first_packet = fragment_index == 0,
                 .target_fps = frame.target_fps,
                 .target_bitrate_kbps = frame.target_bitrate_kbps,
-                .application_limited = fragment_index == 0 && application_limited,
+                .application_limited = fragment_index == 0,
                 .probe_generation = probe_generation,
                 .send_begin_us = send_begin_us,
             };
             {
                 std::lock_guard lock(mutex);
-                telemetry.active_bytes = frame.payload.size() > payload_offset + plan.max_fragment_payload_bytes
+                telemetry.active_bytes = frame.native_rtp ? plan.wire_bytes - sent_wire_bytes
+                    : frame.payload.size() > payload_offset + plan.max_fragment_payload_bytes
                     ? frame.payload.size() - payload_offset - plan.max_fragment_payload_bytes : 0;
-                if (probe_generation != 0 && probe_generation == recovery_probe.generation
-                    && fragment_index + 1 == plan.fragment_count)
-                    telemetry.probe_end_sequence = transport_sequence;
+                if (probe_generation != 0 && probe_generation == recovery_probe.generation) {
+                    ++telemetry.probe_packets_sent;
+                    if (fragment_index + 1 == plan.fragment_count) {
+                        telemetry.probe_end_sequence = transport_sequence;
+                    }
+                }
             }
             const auto callback_begin_us = tracing ? steady_now_us() : 0;
             if (packet_sent_callback) {
@@ -728,93 +761,27 @@ struct DesktopMediaSendPacer::Impl {
     }
 
     void run() {
-        while (true) {
+        for (;;) {
             PacedEncodedVideoFrame frame;
             std::uint64_t frame_generation = 0;
-            std::uint64_t frames_sent_before = 0;
             {
-                std::unique_lock<std::mutex> lock(mutex);
-                application_limited = pending.empty();
-                if (application_limited) budget.suspend(steady_now_us());
-                cv.wait(lock, [&]() { return !running || !pending.empty(); });
+                std::unique_lock lock(mutex);
+                cv.wait(lock, [&]() { return !running || active.has_value(); });
                 if (!running) {
                     return;
                 }
-                if (application_limited) budget.suspend(steady_now_us());
-                while (running && !pending.empty()) {
-                    const auto now = steady_now_us();
-                    if (now >= next_frame_us) break;
-                    deadline_wait.wait_until(lock, MediaPacerWait::Clock::time_point(
-                        std::chrono::microseconds(next_frame_us)));
-                }
-                if (!running) return;
-                if (pending.empty()) continue;
-                frame = std::move(pending.front());
-                pending.pop_front();
-                active_capacity = frame.payload.capacity();
-                refresh_queue();
-                if (!frame.keyframe && (telemetry.keyframe_required
-                        || frame.recovery_generation != telemetry.recovery_generation)) {
-                    ++telemetry.dependency_pending_drops;
-                    active_capacity = 0;
-                    recycle(std::move(frame.payload));
-                    lock.unlock();
-                    notify_capacity();
-                    continue;
-                }
-                telemetry.active_depth = 1;
-                telemetry.frame_token_limited = false;
-                telemetry.active_bytes = frame.payload.size();
-                frames_sent_before = telemetry.frames_sent;
-                active_recovery_frame = frame.recovery_frame;
+                frame = std::move(*active);
+                active.reset();
                 frame_generation = generation;
-                // Advance a cumulative frame clock. A late wake keeps its
-                // fractional remainder, while a long send permits at most one
-                // immediate catch-up frame instead of replaying the backlog.
-                const auto fps = frame.target_fps;
-                const auto slot_us = steady_now_us();
-                if (fps == 0) {
-                    next_frame_us = 0;
-                    frame_cadence_remainder = 0;
-                    frame_cadence_fps = 0;
-                } else {
-                    const auto period = std::max<std::uint64_t>(1, 1000000ULL / fps);
-                    if (frame_cadence_fps != fps || next_frame_us == 0
-                        || slot_us > next_frame_us + 2 * period) {
-                        next_frame_us = slot_us;
-                        frame_cadence_remainder = 0;
-                        frame_cadence_fps = fps;
-                    }
-                    const auto numerator = 1000000ULL + frame_cadence_remainder;
-                    next_frame_us += numerator / fps;
-                    frame_cadence_remainder = numerator % fps;
-                }
             }
-            cv.notify_all();
-            notify_capacity();
-            const auto started_us = steady_now_us();
+
+            // Keep the slot occupied through the final SDK call and the
+            // frame outcome callback. No successor can be encoded meanwhile.
             send_frame(frame, frame_generation);
             {
-                std::lock_guard<std::mutex> lock(mutex);
-                telemetry.active_depth = 0;
-                telemetry.active_bytes = 0;
-                active_capacity = 0;
-                if (generation == frame_generation && !telemetry.congested
-                    && telemetry.frames_sent > frames_sent_before) {
-                    const auto service_us = static_cast<double>(steady_now_us() - started_us);
-                    if (frame.keyframe) {
-                        key_service.add(service_us);
-                    } else if (!telemetry.frame_token_limited) {
-                        // A token-paced frame measures the selected network
-                        // rate, not local scheduling jitter. Learning that wait
-                        // as normal service would expand the FIFO precisely
-                        // while the sender needs latest-frame backpressure.
-                        normal_service.add(service_us);
-                    }
-                }
+                std::lock_guard lock(mutex);
                 recycle(std::move(frame.payload));
-                refresh_queue();
-                active_recovery_frame = false;
+                release_active();
             }
             cv.notify_all();
             notify_capacity();
@@ -867,8 +834,10 @@ void DesktopMediaSendPacer::stop() {
         }
         impl_->running = false;
         ++impl_->generation;
-        impl_->clear_pending();
-        impl_->free_payloads.clear();
+        if (impl_->active) {
+            impl_->release_active();
+        }
+        impl_->free_payload = {};
         worker = std::move(impl_->worker);
     }
     impl_->notify_waiters();
@@ -880,10 +849,9 @@ void DesktopMediaSendPacer::stop() {
 void DesktopMediaSendPacer::reset(bool reset_transport_sequence) {
     std::unique_lock<std::mutex> lock(impl_->mutex);
     ++impl_->generation;
-    impl_->clear_pending();
-    impl_->next_frame_us = 0;
-    impl_->frame_cadence_remainder = 0;
-    impl_->frame_cadence_fps = 0;
+    if (impl_->active) {
+        impl_->release_active();
+    }
     ++impl_->writable_revision;
     impl_->notify_waiters();
     if (impl_->worker.get_id() != std::this_thread::get_id()) {
@@ -891,13 +859,12 @@ void DesktopMediaSendPacer::reset(bool reset_transport_sequence) {
     }
     if (reset_transport_sequence) {
         impl_->next_transport_sequence = 0;
+        impl_->egress = {};
         impl_->budget.reset();
         impl_->telemetry.in_flight_bytes = 0;
         impl_->acknowledged_packets = 0;
         impl_->admission_trace = {};
         impl_->policy = {};
-        impl_->normal_service.reset();
-        impl_->key_service.reset();
     }
     impl_->telemetry.keyframe_required = true;
     ++impl_->telemetry.recovery_generation;
@@ -905,6 +872,9 @@ void DesktopMediaSendPacer::reset(bool reset_transport_sequence) {
     impl_->telemetry.next_admission_ms = 0;
     impl_->telemetry.rejected_wire_bytes = 0;
     impl_->telemetry.budget_retry_attempt = 0;
+    impl_->telemetry.probe_wire_bytes = 0;
+    impl_->telemetry.probe_packets_sent = 0;
+    impl_->telemetry.probe_end_sequence = 0;
     impl_->recovery_probe = {};
     lock.unlock();
     impl_->notify_capacity();
@@ -945,6 +915,7 @@ void DesktopMediaSendPacer::update_budget(
         if (recovery_probe != nullptr && recovery_probe->generation >= impl_->recovery_probe.generation) {
             if (recovery_probe->generation != impl_->recovery_probe.generation) {
                 impl_->telemetry.probe_wire_bytes = 0;
+                impl_->telemetry.probe_packets_sent = 0;
                 impl_->telemetry.probe_end_sequence = 0;
             }
             admission_changed |= recovery_probe->phase != impl_->recovery_probe.phase;
@@ -952,14 +923,25 @@ void DesktopMediaSendPacer::update_budget(
         }
         impl_->telemetry.pacing_bitrate_kbps = pacing_bitrate_kbps;
         impl_->telemetry.smoothed_rtt_ms = smoothed_rtt_ms;
+        const auto previous_debt = impl_->egress.outstanding();
+        const auto previous_limit = impl_->egress.limit();
         impl_->refresh_admission_locked(in_flight_bytes, estimate, now_us);
         impl_->telemetry.in_flight_limit_bytes = impl_->policy.in_flight_limit_bytes != 0
             ? impl_->policy.in_flight_limit_bytes
             : resolve_pacer_window_bytes(pacing_bitrate_kbps, smoothed_rtt_ms);
-        impl_->telemetry.buffered_limit_bytes = impl_->telemetry.in_flight_limit_bytes;
+        // SRTP submissions have no local SCTP buffer. Keep the outstanding
+        // service ledger across frame boundaries and wake on actual progress.
+        impl_->egress.configure(pacing_bitrate_kbps, smoothed_rtt_ms, impl_->telemetry.in_flight_limit_bytes);
+        admission_changed |= previous_debt > impl_->egress.outstanding() || previous_limit < impl_->egress.limit();
+        if (impl_->protected_mode) {
+            impl_->telemetry.in_flight_limit_bytes = impl_->egress.limit();
+            impl_->telemetry.buffered_limit_bytes = kProtectedMediaPacketBytes;
+        } else {
+            impl_->telemetry.buffered_limit_bytes = impl_->telemetry.in_flight_limit_bytes;
+        }
         impl_->budget.set_window_limit(impl_->telemetry.in_flight_limit_bytes);
         impl_->budget.update_rate(pacing_bitrate_kbps, now_us);
-        impl_->refresh_queue();
+        impl_->refresh_storage();
         ++impl_->writable_revision;
     }
     impl_->notify_waiters();
@@ -996,13 +978,26 @@ void DesktopMediaSendPacer::notify_writable() {
     impl_->notify_waiters();
 }
 
+MediaAdmissionResult DesktopMediaSendPacer::admit_encode(bool recovery_preferred) {
+    std::lock_guard lock(impl_->mutex);
+    if (recovery_preferred && impl_->active_optional_quality_frame && !impl_->cancel_active_optional_quality) {
+        // Only recovery may interrupt an optional IDR. Its predictive
+        // successors remain forbidden until the replacement IDR succeeds.
+        impl_->cancel_active_optional_quality = true;
+        impl_->telemetry.keyframe_required = true;
+        ++impl_->telemetry.recovery_generation;
+        impl_->notify_waiters();
+    }
+    return impl_->admission_locked(steady_now_us() / 1000);
+}
+
 bool DesktopMediaSendPacer::can_accept_frame() const {
     return admission().ready();
 }
 
 MediaAdmissionResult DesktopMediaSendPacer::admission() const {
     std::lock_guard lock(impl_->mutex);
-    impl_->refresh_queue();
+    impl_->refresh_storage();
     return impl_->admission_locked(steady_now_us() / 1000);
 }
 
@@ -1025,7 +1020,7 @@ MediaAdmissionResult DesktopMediaSendPacer::submit_reserved(PacedEncodedVideoFra
     impl_->telemetry.reserved_bytes = 0;
     if (!impl_->running || generation != impl_->generation) {
         impl_->recycle(std::move(frame.payload));
-        impl_->refresh_queue();
+        impl_->refresh_storage();
         return {.state = MediaAdmissionState::kStopped, .detail = "capture generation changed during encode"};
     }
     if (frame.frame_id == 0 || frame.rate_revision == 0 || frame.codec == 0
@@ -1042,19 +1037,31 @@ MediaAdmissionResult DesktopMediaSendPacer::submit_reserved(PacedEncodedVideoFra
         result.state = MediaAdmissionState::kWaitRecovery;
         result.detail = "media pacer requires a keyframe";
         impl_->recycle(std::move(frame.payload));
-        impl_->refresh_queue();
+        impl_->refresh_storage();
         lock.unlock();
         impl_->notify_capacity();
         return result;
     }
     frame.recovery_generation = impl_->telemetry.recovery_generation;
-    frame.recovery_frame = frame.keyframe && (frame.recovery_frame
-        || frame.keyframe_refresh_generation != 0 || impl_->telemetry.keyframe_required);
+    // A quality ticket that fell back to a normal IDR still yields. It must
+    // not occupy the recovery slot or block the next real recovery frame.
+    frame.recovery_frame = frame.keyframe
+        && !frame.optional_quality_refresh
+        && !frame.quality_still_refresh
+        && (frame.recovery_frame
+            || frame.keyframe_refresh_generation != 0
+            || impl_->telemetry.keyframe_required);
     frame.enqueued_us = steady_now_us();
     if (frame.trace.enabled) frame.trace.enqueued_us = frame.enqueued_us;
     impl_->telemetry.target_fps = frame.target_fps;
-    impl_->pending.push_back(std::move(frame));
-    impl_->refresh_queue();
+    impl_->telemetry.active_depth = 1;
+    impl_->telemetry.active_bytes = frame.payload.size();
+    impl_->telemetry.frame_token_limited = false;
+    impl_->active_capacity = frame.payload.capacity();
+    impl_->active_recovery_frame = frame.recovery_frame;
+    impl_->active_optional_quality_frame = frame.optional_quality_refresh;
+    impl_->active.emplace(std::move(frame));
+    impl_->refresh_storage();
     result.state = MediaAdmissionState::kReady;
     lock.unlock();
     impl_->notify_waiters();
@@ -1063,13 +1070,10 @@ MediaAdmissionResult DesktopMediaSendPacer::submit_reserved(PacedEncodedVideoFra
 
 DesktopMediaSendPacer::EncodeReservation DesktopMediaSendPacer::reserve_encode() {
     std::lock_guard lock(impl_->mutex);
-    impl_->refresh_queue();
+    impl_->refresh_storage();
     EncodeReservation reservation;
     if (!impl_->admission_locked(steady_now_us() / 1000).ready()) return reservation;
-    if (!impl_->free_payloads.empty()) {
-        reservation.payload = std::move(impl_->free_payloads.back());
-        impl_->free_payloads.pop_back();
-    }
+    reservation.payload = std::move(impl_->free_payload);
     impl_->encode_reserved = true;
     impl_->telemetry.reserved_bytes = transport_detail::kMaximumEncodedFrameBytes;
     impl_->reservation_generation = impl_->generation;
@@ -1086,7 +1090,7 @@ void DesktopMediaSendPacer::cancel_reservation(std::uint64_t generation, std::ve
             impl_->encode_reserved = false;
             impl_->telemetry.reserved_bytes = 0;
             impl_->recycle(std::move(payload));
-            impl_->refresh_queue();
+            impl_->refresh_storage();
         }
     }
     impl_->notify_capacity();
@@ -1124,10 +1128,12 @@ bool DesktopMediaSendPacer::submit(PacedEncodedVideoFrame frame, std::string* er
 
 MediaPacerTelemetry DesktopMediaSendPacer::telemetry() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->refresh_queue();
+    impl_->refresh_storage();
     auto snapshot = impl_->telemetry;
+    if (impl_->protected_mode) {
+        snapshot.in_flight_bytes = std::max(snapshot.in_flight_bytes, impl_->egress.outstanding());
+    }
     snapshot.high_resolution_wait = impl_->deadline_wait.high_resolution();
-    if (!impl_->pending.empty()) snapshot.oldest_pending_us = steady_now_us() - impl_->pending.front().enqueued_us;
     return snapshot;
 }
 

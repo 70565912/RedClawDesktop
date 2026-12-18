@@ -23,6 +23,14 @@ public:
     ~NavigationThumbnailWorker();
     NavigationThumbnailWorker(const NavigationThumbnailWorker&) = delete;
     NavigationThumbnailWorker& operator=(const NavigationThumbnailWorker&) = delete;
+    enum class Demand {
+        kLegacy,
+        kSuppressed
+    };
+
+    // Only older Controllers require remote JPEGs. Invalidate pending
+    // work on negotiation, disconnect and reuse by the next Controller.
+    void set_demand(Demand demand);
     void set_sender(Sender sender);
     void invalidate();
     [[nodiscard]] bool wants_frame(std::uint64_t now_ms) const;

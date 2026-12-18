@@ -2,6 +2,7 @@
 #include "redclaw/net/media_frame_trace.h"
 #include "redclaw/net/media_sample_window.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -127,72 +128,19 @@ struct ReceiverAssemblyQuality {
     std::uint32_t fps_scale_percent = 100;
 };
 
-struct ReceiverDecodeCapacitySample {
-    bool playback_sample_valid = true;
-    std::uint64_t reassembled_frames = 0;
-    std::uint64_t decoded_frames = 0;
-    std::uint64_t window_ms = 0;
-    std::uint32_t current_target_fps = 1;
-    std::uint32_t maximum_target_fps = 1;
-    bool revision_consistent = false;
-    bool source_active = false;
-    bool network_stable = false;
-    bool hard_pressure = false;
-    std::uint64_t rate_revision = 0;
-    std::uint64_t source_revision = 0;
-    bool displayable_caught_up = false;
-    // Only populated with independently healthy transport and visible playback.
-    bool queue_trial_allowed = false;
-    bool presentation_feedback_available = false;
-    std::uint64_t matched_feedback_id = 0;
-    bool trial_blocked = false;
-    bool playback_interrupted = false;
-    bool native_send_queue_empty = true;
-    std::uint64_t presented_frames = 0;
-    std::uint32_t media_queue_ms = 0;
+inline constexpr std::uint32_t kRttRecoveryClearBelowMs = 40;
+inline constexpr std::uint32_t kRttRecoverySevereMs = 200;
+
+// Only clear RTT can confirm an increase. A delivering low-rate trial
+// can back off once within its original deadline as elevated RTT falls.
+enum class RttRecoveryState {
+    kUnverified,
+    kWatching,
+    kClear,
+    kPressure,
 };
 
-struct ReceiverDecodeCapacityDecision {
-    bool valid = false;
-    bool pressure = false;
-    bool stable = false;
-    bool target_changed = false;
-    std::uint32_t observed_decode_fps = 0;
-    std::uint32_t target_fps = 1;
-    std::uint32_t pressure_windows = 0;
-    std::uint32_t stable_windows = 0;
-    std::uint64_t decrease_total = 0;
-    std::uint64_t increase_total = 0;
-};
-
-class ReceiverDecodeCapacityController final {
-public:
-    [[nodiscard]] ReceiverDecodeCapacityDecision update(
-        const ReceiverDecodeCapacitySample& sample);
-    void reset();
-
-private:
-    std::mutex mutex_;
-    struct FrameRateTrial {
-        std::uint32_t baseline_fps = 0, initial_queue_ms = 0;
-        std::uint64_t source_revision = 0, elapsed_ms = 0, observed_ms = 0, presented = 0, decoded = 0;
-    } trial_;
-    std::uint64_t trial_cooldown_ms_ = 0, last_trial_feedback_id_ = 0;
-    std::size_t low_fps_retry_step_ = 0;
-    std::uint32_t pressure_windows_ = 0;
-    std::uint32_t stable_windows_ = 0;
-    std::uint64_t decrease_total_ = 0;
-    std::uint64_t increase_total_ = 0;
-    struct DecodeWindow {
-        std::uint64_t elapsed_ms = 0;
-        std::uint64_t reassembled = 0;
-        std::uint64_t decoded = 0;
-        std::uint32_t progress_samples = 0;
-    } decode_window_;
-    std::uint64_t healthy_ms_ = 0;
-    std::uint64_t rate_revision_ = 0;
-    std::uint64_t source_revision_ = 0;
-};
+[[nodiscard]] std::string_view rtt_recovery_state_name(RttRecoveryState state) noexcept;
 
 struct StreamRttSignal {
     bool valid = false;
@@ -328,6 +276,12 @@ struct MediaTransportEstimate {
     // Exact current-revision timing match and the portion excluded by its causal bound.
     std::uint64_t matched_feedback_id = 0;
     std::uint32_t bounded_queue_excess_ms = 0;
+    // Last exact packet's wire bits divided by Host handoff-to-ACK time.
+    // Zero means unavailable. This can qualify a probe, never a rate increase.
+    std::uint32_t matched_packet_kbps = 0;
+    // Latest exact arrival matched to a live send in this connection, even
+    // after a rate change. Only retires sender debt, never qualifies a probe.
+    std::uint64_t serviced_sequence = 0;
 };
 
 // Diagnostic only: one latest applied packet, not a packet history or a
@@ -353,6 +307,8 @@ struct MediaTransportTimingSample {
     bool clock_rate_ready = false;
     std::uint32_t raw_queue_ms = 0;
     std::uint32_t feedback_bound_ms = 0;
+    // Host-local handoff-to-ACK time for this matched packet. Zero means unavailable.
+    std::uint64_t handoff_to_feedback_us = 0;
 };
 
 // Call only on the periodic diagnostic path, never for each packet. The RTT
@@ -415,6 +371,8 @@ struct MediaCongestionSample {
     std::uint32_t smoothed_rtt_ms = 0;
     std::uint32_t rtt_queue_delay_ms = 0;
     std::uint64_t rtt_sample_id = 0;
+    // Host monotonic time of this Ping ACK, in milliseconds. Zero means absent.
+    std::uint64_t rtt_ack_steady_ms = 0;
     bool rtt_fresh = false;
     bool local_backpressure = false;
     bool native_send_queue_blocked = false;
@@ -423,15 +381,51 @@ struct MediaCongestionSample {
     bool media_channel_open = false;
     std::size_t buffered_amount = 0;
     MediaSendDemand demand;
+    // Periodic Host measurements. Source identity fences cost and probe history.
+    std::uint64_t source_revision = 0;
+    std::uint64_t rate_revision = 0;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t codec = 0;
+    std::uint32_t mean_frame_wire_bytes = 0;
 };
 
-enum class MediaRecoveryProbePhase { kNone, kProbing, kConfirmed, kCancelled };
+enum class MediaRecoveryProbePhase {
+    kNone,
+    kProbing,
+    kConfirmed,
+    kCancelled,
+    kAwaitingClear,
+};
+
+// Stable numeric diagnostics for the most recent probe generation.
+enum class MediaProbeStop {
+    kNone,
+    kSourceChanged,
+    kControlProtection,
+    kBelowFloor,
+    kTimeout,
+    kPressure,
+    kChannelClosed,
+    kInvalidTrain,
+    kRtt,
+    kIneligible,
+};
 struct MediaRecoveryProbe {
     std::uint64_t generation = 0;
     MediaRecoveryProbePhase phase = MediaRecoveryProbePhase::kNone;
     std::size_t wire_budget_bytes = 0;
     std::uint32_t baseline_rate_kbps = 0;
     bool recovery = true;
+    MediaProbeStop stop = MediaProbeStop::kNone;
+};
+
+struct RttRecoveryObservation {
+    RttRecoveryState state = RttRecoveryState::kUnverified;
+    std::optional<double> trend_ms_per_second;
+    std::size_t sample_count = 0;
+    // Reports a transition on the periodic update that observed it.
+    bool state_changed = false;
 };
 
 struct MediaCongestionDecision {
@@ -441,7 +435,7 @@ struct MediaCongestionDecision {
     bool probe = false;
     bool backoff = false;
     bool isolated_loss = false;
-    bool reduce_fps = false;
+    bool cut_bitrate = false;
     std::uint64_t probe_count = 0;
     std::uint64_t backoff_count = 0;
     MediaRecoveryProbe recovery_probe;
@@ -457,12 +451,15 @@ struct MediaCongestionDecision {
     // measured_headroom_probe, media_probe_confirmed.
     std::string cap_reason;
     std::string reason;
+    RttRecoveryObservation rtt_recovery;
+    std::uint32_t wire_bytes_per_frame = 0;
 };
 
 // Pacing floor for an encoder target/max. Codec-agnostic: the encoder budget
 // already carries any per-codec scaling. Headroom lets motion bursts and
 // keyframes exceed the average encoder rate without waiting on the token bucket.
 inline constexpr std::uint32_t kMediaPacingFloorHeadroomPercent = 125;
+inline constexpr std::uint32_t kClearLowFpsProbeCeiling = 14;
 [[nodiscard]] std::uint32_t resolve_media_pacing_floor_kbps(
     std::uint32_t encoder_target_kbps, std::uint32_t encoder_max_kbps);
 
@@ -475,7 +472,13 @@ public:
     void reset();
 
 private:
-    MediaCongestionDecision update_locked(const MediaCongestionSample& sample, bool native_queue_vote);
+    void update_rtt_recovery_locked(const MediaCongestionSample& sample);
+    bool periodic_queue_pressure_locked(const MediaCongestionSample& sample);
+    MediaCongestionDecision update_locked(
+        const MediaCongestionSample& sample,
+        bool native_queue_vote,
+        bool periodic,
+        bool periodic_queue_pressure);
     std::mutex mutex_;
     MediaCongestionSample latest_;
     MediaCongestionDecision decision_;
@@ -492,26 +495,58 @@ private:
     std::uint64_t probe_count_ = 0;
     std::uint64_t backoff_count_ = 0;
     std::uint64_t periodic_ack_id_ = 0, periodic_rtt_id_ = 0;
+    std::uint64_t periodic_queue_ack_ms_ = 0;
+    std::uint32_t periodic_queue_ms_ = 0;
     std::uint64_t last_transport_feedback_sample_id_ = 0;
     std::uint64_t last_rtt_sample_id_ = 0;
+
+    struct RttRecoveryPoint {
+        std::uint64_t ack_steady_ms = 0;
+        std::uint32_t queue_delay_ms = 0;
+    };
+    static constexpr std::size_t kRttRecoveryPointLimit = 5;
+    std::array<RttRecoveryPoint, kRttRecoveryPointLimit> rtt_recovery_points_{};
+    std::size_t rtt_recovery_point_count_ = 0;
+    std::uint64_t last_recovery_rtt_sample_id_ = 0;
+    std::uint64_t last_recovery_rtt_ack_ms_ = 0;
+
     MediaRecoveryProbe recovery_probe_;
     std::uint64_t recovery_probe_started_ms_ = 0;
     std::uint32_t recovery_probe_original_rate_ = 0;
+    std::uint32_t frame_wire_bytes_ = 0;
     std::uint64_t last_backoff_sample_ms_ = 0;
     std::uint64_t last_network_drain_ms_ = 0;
     enum class PressureBackoff { kNone, kLocal, kNetwork };
     PressureBackoff pressure_backoff_ = PressureBackoff::kNone;
+    bool protecting_control_path_ = false;
+    std::uint64_t observed_expired_packets_ = 0;
 };
 
-// Independent constraints use the same previous cadence, never sequential
-// subtraction. Recovery cannot override a pressure cap in the same tick.
-[[nodiscard]] std::uint32_t select_stream_target_fps(
-    std::uint32_t current_fps, bool encoder_pressure,
-    const MediaCongestionDecision& network,
-    const ReceiverDecodeCapacityDecision& capacity);
+constexpr std::uint32_t kAdaptiveStreamBitrateFloorKbps = 400;
+
+struct AdaptiveStreamTargetInput {
+    std::uint32_t current_bitrate_kbps = 0;
+    std::uint32_t profile_ceiling_bitrate_kbps = 0;
+    std::uint32_t bitrate_floor_kbps = kAdaptiveStreamBitrateFloorKbps;
+    bool hot_rate_control_supported = false;
+    bool encoder_pressure = false;
+    bool relief_window = false;
+    MediaCongestionDecision network;
+};
+
+struct AdaptiveStreamTargetDecision {
+    std::uint32_t target_bitrate_kbps = 0;
+    std::uint32_t target_max_bitrate_kbps = 0;
+    bool bitrate_changed = false;
+};
+
+// Only encoder bitrate changes. A busy sender stops admission before encoding.
+[[nodiscard]] AdaptiveStreamTargetDecision resolve_adaptive_stream_targets(
+    const AdaptiveStreamTargetInput& input);
 
 struct PacedEncodedVideoFrame {
     MediaFrameTrace trace;
+    bool native_rtp = false;
     std::uint64_t frame_id = 0;
     std::uint64_t rate_revision = 0;
     std::uint64_t capture_region_revision = 1;
@@ -522,6 +557,12 @@ struct PacedEncodedVideoFrame {
     std::uint32_t target_fps = 0;
     std::uint32_t target_bitrate_kbps = 0;
     std::uint64_t keyframe_refresh_generation = 0;
+    // Optional settled-picture refresh, including one that fell back to a
+    // normal IDR. Recovery frames displace these before taking encoder capacity.
+    bool optional_quality_refresh = false;
+    // Uses the long still-frame send deadline. Set only when the extra budget
+    // was actually applied.
+    bool quality_still_refresh = false;
     // Local-only dependency lease, assigned by the pacer on admission.
     std::uint64_t recovery_generation = 0;
     bool recovery_frame = false;
@@ -597,12 +638,14 @@ struct MediaPacerTelemetry {
     std::uint64_t next_admission_ms = 0;
     std::uint64_t rejected_wire_bytes = 0;
     std::uint64_t probe_wire_bytes = 0;
+    // Accepted sends in this probe generation, independent of receiver ACKs.
+    std::uint32_t probe_packets_sent = 0;
     std::uint64_t budget_retry_attempt = 0;
     std::size_t pending_bytes = 0;
     std::size_t active_bytes = 0;
     std::size_t retained_bytes = 0;
     std::size_t reserved_bytes = 0;
-    std::size_t queue_target_frames = 1;
+    std::size_t queue_target_frames = 0;
     std::size_t queue_target_bytes = 0;
     std::uint64_t queue_target_us = 0;
     std::uint64_t oldest_pending_us = 0;
@@ -620,6 +663,8 @@ struct MediaPacerTelemetry {
 
 inline constexpr std::uint64_t kMediaPacerMaximumFrameDeadlineMs = 5000;
 inline constexpr std::uint64_t kMediaPacerRecoveryFrameDeadlineMs = 10000;
+// One settled-desktop IDR may cross a slow path. Later frames keep the shorter deadlines.
+inline constexpr std::uint64_t kMediaPacerStillFrameDeadlineMs = 30000;
 inline constexpr std::uint64_t kEncodedVideoReassemblyTimeoutMs =
     kMediaPacerMaximumFrameDeadlineMs + 500;
 inline constexpr std::uint64_t kEncodedKeyframeReassemblyTimeoutMs =
@@ -647,7 +692,21 @@ struct MediaPacerFrameBudget {
     std::size_t wire_bytes,
     std::uint32_t pacing_bitrate_kbps,
     std::uint32_t smoothed_rtt_ms,
-    bool recovery_frame = false);
+    bool recovery_frame = false,
+    bool still_reference = false);
+
+// A settled desktop may replace a soft held picture with one nominal-bitrate
+// IDR. The check does not change the submission cadence.
+struct StaticStillRefreshInput {
+    bool source_static = false;
+    bool path_clear = false;
+    std::uint32_t held_bitrate_kbps = 0;
+    std::uint32_t still_bitrate_kbps = 0;
+    std::uint64_t source_revision = 0;
+    std::uint64_t requested_revision = 0;
+};
+
+[[nodiscard]] bool static_still_refresh_due(const StaticStillRefreshInput& input) noexcept;
 
 constexpr std::size_t kMaxNavigationThumbnailJpegBytes = 512U * 1024U;
 
@@ -766,6 +825,9 @@ public:
     void notify_writable();
 
     [[nodiscard]] MediaAdmissionResult admission() const;
+    // Recovery may cancel an optional still between packets. The sole slot
+    // remains busy until the sender has returned from its last callback.
+    [[nodiscard]] MediaAdmissionResult admit_encode(bool recovery_preferred);
     [[nodiscard]] MediaAdmissionResult submit_frame(PacedEncodedVideoFrame frame);
     [[nodiscard]] bool can_accept_frame() const;
     bool submit(PacedEncodedVideoFrame frame, std::string* error_detail = nullptr);
@@ -878,9 +940,6 @@ private:
 
 [[nodiscard]] ReceiverAssemblyQuality evaluate_receiver_assembly_quality(
     const ReceiverAssemblyQualityWindow& window);
-[[nodiscard]] std::uint32_t saturating_reduce_stream_target_fps(
-    std::uint32_t current_fps,
-    std::uint32_t decrement);
 [[nodiscard]] StreamRttSignal evaluate_stream_rtt_signal(
     std::uint32_t latest_rtt_ms,
     std::uint32_t minimum_rtt_ms,

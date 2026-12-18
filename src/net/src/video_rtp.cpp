@@ -1,0 +1,249 @@
+#include "redclaw/net/video_rtp.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace redclaw::net {
+namespace {
+
+constexpr std::uint32_t kSsrc = 0x52435631;
+constexpr std::size_t kMaxAccessUnit = 16 * 1024 * 1024;
+constexpr std::size_t kFirstHeader = 76;
+constexpr std::size_t kMaxPacket = 1200;
+
+using Bytes = std::span<const std::uint8_t>;
+
+void put(std::vector<std::uint8_t>& out, std::uint64_t value, unsigned length) {
+    while (length) {
+        --length;
+        out.push_back(static_cast<std::uint8_t>(value >> (length * 8)));
+    }
+}
+
+template<class T = std::uint32_t>
+T get(Bytes in, std::size_t offset, unsigned length) {
+    T value = 0;
+    for (unsigned i = 0; i < length; ++i) {
+        value = static_cast<T>((value << 8) | in[offset + i]);
+    }
+    return value;
+}
+
+std::size_t prefix(Bytes data, std::size_t start) {
+    for (auto i = start; i + 2 < data.size(); ++i) {
+        if (!data[i] && !data[i + 1] && data[i + 2] == 1) return i;
+    }
+    return data.size();
+}
+
+unsigned nal_type(std::uint8_t header, bool hevc) {
+    return hevc ? (header >> 1) & 63 : header & 31;
+}
+
+bool valid_nal(unsigned type, bool hevc) {
+    return hevc ? type < 48 : type > 0 && type < 24;
+}
+
+bool valid_rect(std::uint32_t size, std::uint32_t pos, std::uint32_t span) {
+    return size && size <= 65535 && pos < size && span && span <= size - pos;
+}
+
+}  // namespace
+
+bool VideoRtpPlan::build(
+    const EncodedVideoFrameView& frame,
+    std::size_t packet_budget,
+    EncodedVideoFragmentPlan& plan) {
+    parts_.clear();
+    normalized_bytes_ = 0;
+    plan = {};
+    codec_ = frame.codec;
+    const auto data = frame.payload;
+    const auto limit = std::min(kMaxPacket, packet_budget);
+    if ((codec_ != 1 && codec_ != 2) || data.empty() || data.size() > kMaxAccessUnit
+        || !frame.rate_revision || !frame.capture_region_revision || limit < kFirstHeader + 4
+        || !valid_rect(frame.width, frame.content_rect_x,
+            frame.content_rect_width ? frame.content_rect_width : frame.width)
+        || !valid_rect(frame.height, frame.content_rect_y,
+            frame.content_rect_height ? frame.content_rect_height : frame.height)) return false;
+
+    const bool hevc = codec_ == 2;
+    auto pos = prefix(data, 0);
+    if (pos == data.size() || std::any_of(data.begin(), data.begin() + pos, [](auto b) { return b != 0; })) {
+        return false;
+    }
+    // RFC 6184 non-interleaved mode and RFC 7798 without DONL. Preserve
+    // parameter sets, SEI and every slice, normalizing Annex B start codes.
+    while (pos < data.size()) {
+        const auto nal = pos + 3;
+        pos = prefix(data, nal);
+        auto end = pos;
+        while (end > nal && !data[end - 1]) --end;
+        if (end <= nal + codec_ || (data[nal] & 128) || !valid_nal(nal_type(data[nal], hevc), hevc)
+            || (hevc && !(data[nal + 1] & 7))) return false;
+        normalized_bytes_ += static_cast<std::uint32_t>(4 + end - nal);
+        if (normalized_bytes_ > kMaxAccessUnit) return false;
+        const bool split = end - nal > limit - (parts_.empty() ? kFirstHeader : 12);
+        auto offset = nal + (split ? codec_ : 0);
+        while (offset < end) {
+            if (parts_.size() >= 65535) return false;
+            const auto header = (parts_.empty() ? kFirstHeader : 12) + (split ? codec_ + 1 : 0);
+            const auto length = std::min(limit - header, end - offset);
+            const auto flags = (offset == nal + codec_ ? 128 : 0) | (offset + length == end ? 64 : 0);
+            parts_.push_back({offset, length, nal, static_cast<std::uint8_t>(flags), split});
+            plan.wire_bytes += header + length;
+            offset += length;
+        }
+    }
+    plan.fragment_count = static_cast<std::uint16_t>(parts_.size());
+    return !parts_.empty();
+}
+
+std::size_t VideoRtpPlan::wire_bytes(std::size_t index) const {
+    if (index >= parts_.size()) return 0;
+    const auto& part = parts_[index];
+    return (index ? 12 : kFirstHeader) + part.length + (part.fragmented ? codec_ + 1 : 0);
+}
+
+bool VideoRtpPlan::serialize(
+    const EncodedVideoFrameView& frame,
+    std::size_t index,
+    std::uint64_t sequence,
+    std::vector<std::uint8_t>& packet) const {
+    if (index >= parts_.size() || !sequence || codec_ != frame.codec) return false;
+    const auto& part = parts_[index];
+    if (part.offset + part.length > frame.payload.size()) return false;
+    const bool hevc = codec_ == 2;
+    packet.clear();
+    packet.reserve(wire_bytes(index));
+    packet.push_back(index ? 0x80 : 0x90);
+    packet.push_back(static_cast<std::uint8_t>((hevc ? 98 : 96) | (index + 1 == parts_.size() ? 128 : 0)));
+    put(packet, sequence, 2);
+    put(packet, frame.timestamp_ms * 90, 4);
+    put(packet, kSsrc, 4);
+    if (!index) {
+        // The negotiated RTP extension carries desktop metadata only once
+        // per access unit. Keep the full transport sequence for feedback.
+        put(packet, 0x5243, 2);
+        put(packet, 15, 2);
+        packet.push_back(1);
+        packet.push_back(frame.keyframe ? 1 : 0);
+        put(packet, parts_.size(), 2);
+        put(packet, normalized_bytes_, 4);
+        put(packet, sequence, 8);
+        put(packet, frame.frame_id, 8);
+        put(packet, frame.rate_revision, 8);
+        put(packet, frame.capture_region_revision, 8);
+        put(packet, frame.timestamp_ms, 8);
+        put(packet, frame.width, 2);
+        put(packet, frame.height, 2);
+        put(packet, frame.content_rect_x, 2);
+        put(packet, frame.content_rect_y, 2);
+        put(packet, frame.content_rect_width ? frame.content_rect_width : frame.width, 2);
+        put(packet, frame.content_rect_height ? frame.content_rect_height : frame.height, 2);
+    }
+    if (part.fragmented) {
+        const auto first = frame.payload[part.nal];
+        packet.push_back(static_cast<std::uint8_t>(hevc ? (first & 0x81) | 98 : (first & 0xe0) | 28));
+        if (hevc) packet.push_back(frame.payload[part.nal + 1]);
+        packet.push_back(static_cast<std::uint8_t>(part.flags | nal_type(first, hevc)));
+    }
+    const auto body = frame.payload.subspan(part.offset, part.length);
+    packet.insert(packet.end(), body.begin(), body.end());
+    return true;
+}
+
+bool VideoRtpReader::parse(
+    Bytes packet,
+    VideoRtpScratch& scratch,
+    EncodedVideoFragmentView& fragment) {
+    if (packet.size() <= 12 || packet.size() > kMaxPacket || get(packet, 8, 4) != kSsrc
+        || (packet[0] != 0x90 && packet[0] != 0x80)) return false;
+    const auto pt = packet[1] & 127;
+    if (pt != 96 && pt != 98) return false;
+    const bool hevc = pt == 98;
+    const bool first = packet[0] == 0x90;
+    const bool marker = (packet[1] & 128) != 0;
+    if (first) {
+        if (packet.size() <= kFirstHeader || get(packet, 12, 4) != 0x5243000f
+            || packet[16] != 1 || packet[17] > 1) return false;
+        EncodedVideoFragmentView m;
+        m.codec = hevc ? 2 : 1;
+        m.keyframe = packet[17] != 0;
+        m.fragment_count = get<std::uint16_t>(packet, 18, 2);
+        m.total_payload_bytes = get(packet, 20, 4);
+        m.transport_sequence = get<std::uint64_t>(packet, 24, 8);
+        m.frame_id = get<std::uint64_t>(packet, 32, 8);
+        m.rate_revision = get<std::uint64_t>(packet, 40, 8);
+        m.capture_region_revision = get<std::uint64_t>(packet, 48, 8);
+        m.timestamp_ms = get<std::uint64_t>(packet, 56, 8);
+        m.width = get(packet, 64, 2);
+        m.height = get(packet, 66, 2);
+        m.content_rect_x = get(packet, 68, 2);
+        m.content_rect_y = get(packet, 70, 2);
+        m.content_rect_width = get(packet, 72, 2);
+        m.content_rect_height = get(packet, 74, 2);
+        if (!m.fragment_count || !m.total_payload_bytes || m.total_payload_bytes > kMaxAccessUnit
+            || m.total_payload_bytes > m.fragment_count * kMaxPacket
+            || !m.transport_sequence || !m.rate_revision || !m.capture_region_revision
+            || !valid_rect(m.width, m.content_rect_x, m.content_rect_width)
+            || !valid_rect(m.height, m.content_rect_y, m.content_rect_height)
+            || (expected_ && m.transport_sequence != expected_ && !m.keyframe)) return false;
+        metadata_ = m;
+        expected_ = m.transport_sequence;
+        index_ = 0;
+        open_fu_ = 0;
+    }
+    if (index_ >= metadata_.fragment_count || metadata_.codec != (hevc ? 2 : 1)
+        || get(packet, 2, 2) != (expected_ & 0xffff)
+        || get(packet, 4, 4) != static_cast<std::uint32_t>(metadata_.timestamp_ms * 90)
+        || marker != (index_ + 1 == metadata_.fragment_count)) return false;
+
+    auto body = packet.subspan(first ? kFirstHeader : 12);
+    const auto n = metadata_.codec;
+    if (body.size() <= n || (body[0] & 128) || (hevc && !(body[1] & 7))) return false;
+    const auto type = nal_type(body[0], hevc);
+    std::size_t written = 0;
+    const auto start_code = [&] {
+        scratch[0] = scratch[1] = scratch[2] = 0;
+        scratch[3] = 1;
+        written = 4;
+    };
+    if (type == (hevc ? 49U : 28U)) {
+        const auto flags = body[n];
+        const bool start = (flags & 128) != 0;
+        const bool end = (flags & 64) != 0;
+        const auto original = flags & 63;
+        if (!valid_nal(original, hevc) || (start && end) || (marker && !end)
+            || body.size() <= static_cast<std::size_t>(n + 1)) return false;
+        const auto h = static_cast<std::uint8_t>(hevc ? (body[0] & 0x81) | (original << 1)
+                                                    : (body[0] & 0xe0) | original);
+        const auto identity = static_cast<std::uint16_t>((h << 8) | (hevc ? body[1] : 0));
+        if (start) {
+            if (open_fu_) return false;
+            start_code();
+            scratch[written++] = h;
+            if (hevc) scratch[written++] = body[1];
+            open_fu_ = identity;
+        } else if (!open_fu_ || open_fu_ != identity) {
+            return false;
+        }
+        if (end) open_fu_ = 0;
+        body = body.subspan(n + 1);
+    } else {
+        if (open_fu_ || !valid_nal(type, hevc)) return false;
+        start_code();
+    }
+    fragment = metadata_;
+    fragment.fragment_index = index_++;
+    fragment.transport_sequence = expected_++;
+    if (written) {
+        std::memcpy(scratch.data() + written, body.data(), body.size());
+        fragment.payload = {scratch.data(), written + body.size()};
+    } else {
+        fragment.payload = body;
+    }
+    return true;
+}
+
+}  // namespace redclaw::net

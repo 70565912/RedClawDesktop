@@ -8,6 +8,23 @@
 
 namespace redclaw::runtime {
 
+// This notice exists only on the local worker-to-GUI bridge.
+inline constexpr std::string_view kLocalInputBackpressureNotice = "controller_input_backpressure";
+inline constexpr std::string_view kInputRecoveryRequestPrefix = "input-resume-v1:";
+
+// An eligible pause advertises a token tied to the current Host input grant.
+// Renewing, revoking, or pausing that grant retires the previous token.
+inline std::string remote_input_recovery_token(const redclaw::input::RemoteInputSession& session) {
+    using Reason = redclaw::input::RemoteInputPauseReason;
+    using State = redclaw::input::RemoteInputSessionState;
+    if (!session.authorized() || session.state() != State::kPaused
+        || (session.pause_reason() != Reason::kLeaseExpired
+            && session.pause_reason() != Reason::kQueueOverflow)) {
+        return {};
+    }
+    return std::string(kInputRecoveryRequestPrefix) + std::to_string(session.eligibility_revision());
+}
+
 inline void discard_obsolete_remote_input(
     std::deque<redclaw::protocol::StreamControlMessageV1>& messages,
     bool retain_empty_sync = false) {

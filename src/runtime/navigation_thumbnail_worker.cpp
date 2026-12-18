@@ -1,4 +1,5 @@
 #include "runtime/navigation_thumbnail_worker.h"
+#include "redclaw/diag/peer_timeline.h"
 #include "redclaw/net/video_frame_transport.h"
 #include <chrono>
 #include <condition_variable>
@@ -24,6 +25,7 @@ public:
     mutable std::mutex mutex;
     std::condition_variable ready;
     bool running;
+    Demand demand = Demand::kLegacy;
     std::uint64_t generation = 1, revision = 0;
     std::optional<std::uint64_t> last_prepare_ms;
     std::optional<Job> pending;
@@ -36,7 +38,8 @@ public:
         if (enabled) worker = std::thread([this, encode = std::move(encode)] { run(encode); });
     }
     bool due(std::uint64_t now_ms) const {
-        return running && sender && (!last_prepare_ms || now_ms >= *last_prepare_ms + 1000);
+        return running && sender && demand == Demand::kLegacy
+            && (!last_prepare_ms || now_ms >= *last_prepare_ms + 1000);
     }
     void invalidate_locked() {
         ++generation;
@@ -85,6 +88,14 @@ public:
                         // Never hold the queue mutex across transport calls.
                         sent = job.sender(packet);
                         sending_us = elapsed_us(started);
+                        diag::record_peer_event(
+                            diag::PeerEvent::kNavigationSent,
+                            job.revision,
+                            std::chrono::duration_cast<std::chrono::microseconds>(started.time_since_epoch()).count(),
+                            packet.size(),
+                            jpeg.size(),
+                            sending_us,
+                            sent);
                     }
                 }
             } catch (...) { ok = false; }
@@ -101,6 +112,14 @@ public:
 NavigationThumbnailWorker::NavigationThumbnailWorker(bool enabled, Encoder encoder)
     : impl_(std::make_unique<Impl>(enabled, std::move(encoder))) {}
 NavigationThumbnailWorker::~NavigationThumbnailWorker() { stop(); }
+void NavigationThumbnailWorker::set_demand(Demand demand) {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->demand != demand) {
+        impl_->invalidate_locked();
+        impl_->demand = demand;
+    }
+}
+
 void NavigationThumbnailWorker::set_sender(Sender sender) {
     std::lock_guard lock(impl_->mutex);
     impl_->invalidate_locked();

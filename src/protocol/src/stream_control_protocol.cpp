@@ -266,6 +266,8 @@ bool validate_stream_control_message_v1(const StreamControlMessageV1& message, s
             || (message.latest_received_frame_id > 0 && message.observed_rate_revision == 0)
             || message.latest_displayable_keyframe_id > message.latest_displayable_frame_id
             || message.latest_presented_frame_id > message.latest_displayable_frame_id
+            || (message.presented_keyframe_id != 0
+                && message.presented_keyframe_id > message.latest_displayable_frame_id)
             || ((message.latest_displayable_frame_id > 0
                  || message.latest_presented_frame_id > 0)
                 && message.observed_source_activity_revision == 0))) {

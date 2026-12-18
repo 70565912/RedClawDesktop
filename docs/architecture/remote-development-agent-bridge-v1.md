@@ -7,6 +7,8 @@ Task: `P1-AG-01`
 
 The bridge lets either desktop endpoint submit a bounded task to an Agent on the peer without taking over existing user sessions. Desktop Host/Controller role controls capture/playback, not Agent request/execution. Video, input and Agent work remain independent.
 
+This Agent channel is not the remote PowerShell terminal. Terminal, file and clipboard calls use [workspace control](workspace-control-v1.md). Cross-machine Agent collaboration follows [the result contract](../../.agents/skills/remote-agent-result-contract/SKILL.md). The distinction is in [AGENTS.md](../../AGENTS.md).
+
 The first version is intentionally limited to the logged-in Windows user session, one active turn, eight queued turns, registered Host projects, and RedClaw-created provider sessions. It does not expose arbitrary Host paths, Cursor Cloud Agent, service-session login, mobile clients, a second connection password, automatic commit/push/merge, or cross-Agent delegation.
 
 ## Transport and envelopes

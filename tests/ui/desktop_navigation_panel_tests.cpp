@@ -61,6 +61,52 @@ redclaw::protocol::StreamControlMessageV1 region_message(
   return message;
 }
 
+TEST(DesktopNavigationPanelTests, SamplesPresentedFullPictureOnlyOncePerSecond) {
+    redclaw::ui::DesktopNavigationPanel panel;
+    panel.set_display_catalog(displays(), 1);
+    panel.set_transport_available(true);
+    auto catalog = region_message(
+        redclaw::protocol::StreamControlMessageTypeV1::kDesktopDisplayCatalog,
+        "display-a", 3);
+    catalog.navigation_preview_version = 1;
+    catalog.display_catalog_revision = 1;
+    panel.observe_preview_source(catalog);
+    panel.presented(12, 3);
+    EXPECT_FALSE(panel.local_preview_due(100));
+    panel.show();
+    ASSERT_TRUE(panel.local_preview_due(100));
+    QImage preview(320, 180, QImage::Format_RGB32);
+    preview.fill(Qt::blue);
+    panel.publish_local_preview(preview, 100);
+    EXPECT_FALSE(panel.local_preview_due(2000));
+    panel.presented(13, 3);
+    EXPECT_FALSE(panel.local_preview_due(1099));
+    EXPECT_TRUE(panel.local_preview_due(1100));
+    panel.presented(14, 4);
+    EXPECT_FALSE(panel.local_preview_due(2100));
+    catalog.region_right = 32768;
+    catalog.capture_region_revision = 4;
+    int requests = 0;
+    panel.set_region_request_callback([&](const std::string& id, auto l, auto t, auto r, auto b, auto) {
+        ++requests;
+        EXPECT_EQ(id, "display-a");
+        EXPECT_EQ(l, 0);
+        EXPECT_EQ(t, 0);
+        EXPECT_EQ(r, 65535);
+        EXPECT_EQ(b, 65535);
+        return true;
+    });
+    panel.observe_preview_source(catalog);
+    EXPECT_FALSE(panel.local_preview_due(2100));
+    EXPECT_EQ(requests, 0);
+    auto* picker = panel.findChild<QButtonGroup*>();
+    ASSERT_NE(picker, nullptr);
+    picker->button(0)->click();
+    EXPECT_EQ(requests, 1);
+    panel.set_transport_available(false);
+    EXPECT_FALSE(panel.negotiated_preview());
+}
+
 TEST(DesktopNavigationPanelTests, SwitchFailureReturnsToConfirmedDisplay) {
   redclaw::ui::DesktopNavigationPanel panel;
   panel.set_display_catalog(displays(), 1);
@@ -301,7 +347,7 @@ TEST(DesktopNavigationPanelTests, HostRevisionOnAnotherDisplayAdvancesNextReques
   EXPECT_EQ(requested_revision, 12U);
 }
 
-TEST(DesktopNavigationPanelTests, SelectionCommitsOnlyOnMouseReleaseAndIsRemembered) {
+TEST(DesktopNavigationPanelTests, PreviewDraggingNeverCropsAndDisplaySwitchUsesFullExtent) {
   redclaw::ui::DesktopNavigationPanel panel;
   panel.resize(520, 360);
   panel.set_display_catalog(displays(), 1);
@@ -354,10 +400,7 @@ TEST(DesktopNavigationPanelTests, SelectionCommitsOnlyOnMouseReleaseAndIsRemembe
       QEvent::MouseButtonRelease, finish, finish, finish,
       Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
   QCoreApplication::sendEvent(selection, &release);
-  ASSERT_EQ(request_count, 1);
-  EXPECT_EQ(last_display, "display-a");
-  EXPECT_LT(last_right, 65535U);
-  const std::uint16_t remembered_right = last_right;
+  ASSERT_EQ(request_count, 0);
 
   auto* picker = panel.findChild<QButtonGroup*>();
   ASSERT_NE(picker, nullptr);
@@ -366,7 +409,8 @@ TEST(DesktopNavigationPanelTests, SelectionCommitsOnlyOnMouseReleaseAndIsRemembe
   EXPECT_EQ(last_right, 65535U);
   picker->button(0)->click();
   EXPECT_EQ(last_display, "display-a");
-  EXPECT_EQ(last_right, remembered_right);
+  EXPECT_EQ(last_right, 65535U);
+  EXPECT_EQ(request_count, 2);
 }
 
 TEST(DesktopNavigationPanelTests, ObservedHostRevisionSurvivesCatalogRefreshAndPendingRequest) {

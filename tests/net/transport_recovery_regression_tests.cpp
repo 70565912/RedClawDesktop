@@ -33,10 +33,12 @@ PacedEncodedVideoFrame frame(std::uint64_t id, bool keyframe, std::size_t bytes 
     return f;
 }
 
-TEST(TransportRecovery, FailureInvalidatesAlreadyQueuedPredictiveFrame) {
+TEST(TransportRecovery, BusySenderRejectsSuccessorAndFailureRequiresKeyframe) {
     std::mutex mutex;
     std::condition_variable cv;
-    bool entered = false, released = false, recovered = false;
+    bool entered = false;
+    bool released = false;
+    bool recovery_requested = false;
     unsigned completed = 0;
     std::atomic<unsigned> sends{0};
     DesktopMediaSendPacer pacer;
@@ -50,30 +52,56 @@ TEST(TransportRecovery, FailureInvalidatesAlreadyQueuedPredictiveFrame) {
                 return MediaPacerSendResult{.accepted = false};
             }
             return MediaPacerSendResult{.accepted = true};
-        }, [] { return MediaPacerTransportState{.open = true}; },
+        },
+        [] { return MediaPacerTransportState{.open = true}; },
         [&](const SentMediaTransportPacket&) { pacer.update_budget(20000, 13, 0); },
         [&](const MediaPacerFrameEvent& e) {
-            { std::lock_guard lock(mutex);
-              completed += e.type == MediaPacerFrameEventType::kSent;
-              recovered |= e.type == MediaPacerFrameEventType::kKeyframeRequired; }
+            {
+                std::lock_guard lock(mutex);
+                completed += e.type == MediaPacerFrameEventType::kSent;
+                recovery_requested |= e.type == MediaPacerFrameEventType::kKeyframeRequired;
+            }
+            cv.notify_all();
+        },
+        [&] {
+            std::lock_guard lock(mutex);
             cv.notify_all();
         }));
     pacer.update_budget(20000, 13, 0);
     ASSERT_TRUE(pacer.submit(frame(1, true)));
-    { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, 2s, [&] { return completed == 1; })); }
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, 2s, [&] { return completed == 1 && pacer.can_accept_frame(); }));
+    }
     ASSERT_TRUE(pacer.submit(frame(2, false)));
-    { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, 2s, [&] { return entered; })); }
-    ASSERT_TRUE(pacer.submit(frame(3, false)));
-    { std::lock_guard lock(mutex); released = true; }
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, 2s, [&] { return entered; }));
+    }
+    EXPECT_FALSE(pacer.reserve_encode());
+    EXPECT_FALSE(pacer.submit(frame(3, false)));
+    EXPECT_EQ(pacer.telemetry().active_depth, 1U);
+    EXPECT_EQ(pacer.telemetry().pending_depth, 0U);
+    {
+        std::lock_guard lock(mutex);
+        released = true;
+    }
     cv.notify_all();
-    { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, 2s, [&] { return recovered; })); }
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, 2s, [&] { return recovery_requested && pacer.can_accept_frame(); }));
+    }
     EXPECT_EQ(sends.load(), 2U);
-    EXPECT_EQ(pacer.telemetry().dependency_pending_drops, 1U);
+    EXPECT_EQ(pacer.telemetry().dependency_pending_drops, 0U);
     EXPECT_TRUE(pacer.telemetry().keyframe_required);
     EXPECT_FALSE(pacer.submit(frame(4, false)));
     ASSERT_TRUE(pacer.submit(frame(5, true)));
-    { std::unique_lock lock(mutex); ASSERT_TRUE(cv.wait_for(lock, 2s, [&] { return completed == 2; })); }
+    {
+        std::unique_lock lock(mutex);
+        ASSERT_TRUE(cv.wait_for(lock, 2s, [&] { return completed == 2 && pacer.can_accept_frame(); }));
+    }
     EXPECT_FALSE(pacer.telemetry().keyframe_required);
+    EXPECT_EQ(sends.load(), 3U);
     pacer.stop();
 }
 

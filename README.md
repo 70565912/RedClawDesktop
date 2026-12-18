@@ -71,6 +71,10 @@ RedClawDesktop 让开发者通过机器码连接自己的 Windows 开发机，�
 
 开发联调的连接码与密码只保存在本机；仓库不提供共享调试码。按[双机联调手册](docs/testing/cross-lan-dual-machine-integration-playbook.md#私有调试连接码和密码)配置忽略的本地文件，提交前运行 `python scripts/security/check_debug_credentials.py`。
 
+### 原生桌面视频
+
+支持视频轨道的构建默认请求 RTP/SRTP，Host 优先发送可靠控制报文。两端按共同能力协商，旧端仍可使用 DataChannel 视频。构建 Controller 前请核对[视频 SDK 与验证方法](docs/testing/github-actions-validation.md#native-desktop-defaults)。
+
 ## ICE UDP 端口与路由器设置
 
 - 产品默认 ICE UDP 端口为 **55000**，可在 GUI 的网络设置中修改并保存。

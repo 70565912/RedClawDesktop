@@ -2,6 +2,7 @@
 #include "gui_latency_probe.h"
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <QJsonDocument>
 #include <QMetaObject>
@@ -69,25 +70,46 @@ QJsonObject GuiDiagnosticWriter::snapshot() const {
         {"status_persisted_version", qint64(persisted_version_)}, {"status_writing_version", qint64(writing_version_)},
         {"status_pending_version", qint64(pending_status_ ? pending_status_->version : 0)},
         {"status_coalesced", qint64(coalesced_status_)}, {"failures", qint64(failures_)},
+        {"first_failure_stage", first_failure_stage_},
         {"last_error", last_error_}, {"evidence_integrity", dropped_logs_ == 0 && failures_ == 0}};
 }
 
-void GuiDiagnosticWriter::failure_locked(const QString& error) {
+void GuiDiagnosticWriter::failure_locked(const QString& error, const QString& stage) {
+    if (failures_ == 0) {
+        first_failure_stage_ = stage;
+    }
     ++failures_; last_error_ = error.isEmpty() ? QStringLiteral("diagnostic write failed") : error.left(1024);
 }
 
 void GuiDiagnosticWriter::record_external_loss(const QString& error) {
-    std::lock_guard lock(mutex_); failure_locked(error);
+    std::lock_guard lock(mutex_);
+    failure_locked(error, QStringLiteral("runtime_diagnostics"));
 }
 
 bool GuiDiagnosticWriter::write_status(const QString& path, const QJsonObject& status, QString* error) {
-    QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly)) { if (error) *error = file.errorString(); return false; }
     const auto bytes = QJsonDocument(status).toJson(QJsonDocument::Indented);
-    if (file.write(bytes) != bytes.size() || !file.commit()) {
-        if (error) *error = file.errorString(); return false;
+    for (unsigned attempt = 0;; ++attempt) {
+        QSaveFile file(path);
+        if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) {
+            if (error) *error = file.errorString();
+            return false;
+        }
+        if (file.commit()) {
+            return true;
+        }
+#if defined(_WIN32)
+        // A reader without delete sharing can transiently block replacement.
+        // Retry only the immutable status on the writer thread. Never replay
+        // an append or trace export and never fall back to in-place writes.
+        if (attempt < 4 && (file.error() == QFileDevice::RenameError
+                || file.error() == QFileDevice::PermissionsError)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5U << attempt));
+            continue;
+        }
+#endif
+        if (error) *error = file.errorString();
+        return false;
     }
-    return true;
 }
 
 void GuiDiagnosticWriter::run() {
@@ -127,7 +149,10 @@ void GuiDiagnosticWriter::run() {
         } catch (...) { ok = false; error = "diagnostic worker exception"; }
         {
             std::lock_guard lock(mutex_);
-            if (!ok) failure_locked(error);
+            if (!ok) {
+                failure_locked(error, status ? QStringLiteral("status")
+                    : log ? QStringLiteral("log") : QStringLiteral("barrier_work"));
+            }
             if (log) { completed_logs_ = log->sequence; log_bytes_ -= log->bytes; }
             if (status) {
                 completed_version_ = status->version; writing_version_ = 0;

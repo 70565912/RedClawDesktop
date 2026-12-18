@@ -77,7 +77,7 @@
 操作者与专用 Agent 的章程（目标、2026-11-06 进度、决策、Agent 门禁）在仓库根目录，不替代下面的长日志和模块账本：
 
 - [SPEC.md](../SPEC.md)
-- [PROGRESS.md](../PROGRESS.md)
+- [PROGRESS.md](../PROGRESS.md)（日期和摘要；正文在 [progress/](progress/)）
 - [DECISIONS.md](../DECISIONS.md)
 - [AGENTS.md](../AGENTS.md)
 - [当前状态](runtime/PROJECT_STATE.md)

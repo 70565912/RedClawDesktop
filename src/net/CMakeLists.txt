@@ -3,6 +3,7 @@ add_library(redclaw_net STATIC
   src/ice_candidate_diagnostics.cpp
   src/ice_udp_mapping.cpp
   src/video_frame_transport.cpp
+  src/video_rtp.cpp
   src/navigation_thumbnail_transport.cpp
   src/sent_video_frame_metadata.cpp
   src/media_transport_feedback.cpp

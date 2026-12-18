@@ -42,6 +42,33 @@ struct SlowEncoder {
     }
     void release() { std::lock_guard lock(mutex); released = true; changed.notify_all(); }
 };
+TEST(NavigationThumbnail, OnlyLegacyControllersNeedRemoteJpeg) {
+    using Worker = runtime::NavigationThumbnailWorker;
+    std::atomic<int> sends{0};
+    Worker worker(true, [](const auto&, auto* jpeg, auto*) {
+        *jpeg = {0xff, 0xd8, 0xff, 0xd9};
+        return true;
+    });
+    worker.set_sender([&](auto) {
+        ++sends;
+        return true;
+    });
+    auto frame = pixels();
+    worker.set_demand(Worker::Demand::kSuppressed);
+    frame.source_region = {0, 0, 640, 360, 1};
+    worker.submit(frame, "panel", 1, 1000);
+    EXPECT_FALSE(worker.wants_frame(2000));
+    EXPECT_EQ(sends.load(), 0);
+    worker.set_demand(Worker::Demand::kLegacy);
+    frame.source_region = {0, 0, 640, 360, 3};
+    worker.submit(frame, "panel", 1, 4000);
+    EXPECT_FALSE(worker.wants_frame(4100));
+    ASSERT_TRUE(wait_for([&] { return sends.load() == 1; }));
+    worker.set_demand(Worker::Demand::kSuppressed);
+    EXPECT_FALSE(worker.wants_frame(6000));
+    worker.stop();
+}
+
 TEST(NavigationThumbnail, BoundedPreparationPreservesAspectPaddingAndSource) {
     auto frame = pixels(1080, 1920);
     const auto original = frame.data;

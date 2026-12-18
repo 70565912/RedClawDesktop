@@ -3,6 +3,11 @@
 Implementation contract for X00-T21; current task status is on the
 [module kanban](../runtime/MODULE_KANBAN.md).
 
+This is the connected desktop's remote terminal and file/clipboard API. It is
+not the remote Agent bridge. A caller uses it to run authorized commands in the
+peer PowerShell. The Agent result contract does not apply here. See
+[AGENTS.md](../../AGENTS.md).
+
 The Controller listens on the current-user named pipe
 `RedClawDesktop.WorkspaceControl.v1` by default in Debug builds. Release builds
 require `--enable-workspace-control`; use `--workspace-control-name <name>` for an

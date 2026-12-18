@@ -62,6 +62,23 @@ class OpenGLPlaybackWidget final : public QOpenGLWidget,
     update();
   }
 
+    QImage navigation_preview() override {
+        const auto& frame = pending_frame_;
+        if (has_pending_frame_ || !texture_id_ || frame.pixels.empty()) {
+            return {};
+        }
+        const auto w = frame.content_rect_width ? frame.content_rect_width : frame.width;
+        const auto h = frame.content_rect_height ? frame.content_rect_height : frame.height;
+        const auto offset = static_cast<std::size_t>(frame.content_rect_y) * frame.row_pitch
+            + static_cast<std::size_t>(frame.content_rect_x) * 4;
+        if (!w || !h || w > frame.row_pitch / 4
+            || offset + (h - 1ULL) * frame.row_pitch + w * 4ULL > frame.pixels.size()) {
+            return {};
+        }
+        const QImage view(frame.pixels.data() + offset, w, h, frame.row_pitch, QImage::Format_RGB32);
+        return view.scaled(320, 320, Qt::KeepAspectRatio, Qt::SmoothTransformation).copy();
+    }
+
   PresentOutcome present_frame(const DirectFrameData& frame, QString* error_detail) override {
     if (frame.width == 0 || frame.height == 0 || frame.pixels.empty()) {
       if (error_detail != nullptr) {

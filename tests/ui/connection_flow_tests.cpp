@@ -47,6 +47,7 @@
 #include <QMainWindow>
 #include <QVBoxLayout>
 #include "ui/remote_input_capture.h"
+#include "ui/playback/controller_input_intent.h"
 #include "ui/stun_server_policy.h"
 #include "runtime/input_control_boundary.h"
 
@@ -251,6 +252,137 @@ TEST(ControllerRemoteInputCapture, NavigationRejectAndLateCompletionPreserveOrig
   capture.confirm_capture_region_change(4, 4);
   EXPECT_FALSE(capture.control_enabled());
   EXPECT_FALSE(capture.input_forwarding());
+}
+
+TEST(ControllerInputIntent, NetworkPauseRetainsStartUntilTheHostAcknowledgesRecovery) {
+    using redclaw::protocol::RemoteInputControlStateV1;
+    using redclaw::protocol::RemoteInputStatusReasonV1;
+    using redclaw::ui::ControllerInputActivation;
+    constexpr std::string_view token = "input-resume-v1:8";
+    redclaw::ui::ControllerInputIntent intent;
+    EXPECT_FALSE(intent.observe_peer_epoch("host-first"));
+    EXPECT_EQ(intent.confirm_active({}), ControllerInputActivation::kNone);
+    intent.request();
+    ASSERT_EQ(intent.confirm_active({}), ControllerInputActivation::kUserRequest);
+    intent.suspend_for_transport();
+    EXPECT_TRUE(intent.requested());
+    EXPECT_TRUE(intent.recovering());
+    EXPECT_FALSE(intent.can_request_recovery());
+    EXPECT_EQ(intent.confirm_active({}), ControllerInputActivation::kNone);
+    intent.observe_pause(
+        RemoteInputControlStateV1::kPaused, RemoteInputStatusReasonV1::kLeaseExpired, true, token);
+    EXPECT_TRUE(intent.can_request_recovery());
+    EXPECT_FALSE(intent.request_pending());
+    EXPECT_EQ(intent.confirm_active(token), ControllerInputActivation::kNone);
+    intent.note_recovery_request_sent();
+    EXPECT_TRUE(intent.request_pending());
+    // The worker may have dropped the Start. Only an exact Host echo can
+    // activate the capture again, even if earlier Active reports arrive.
+    EXPECT_EQ(intent.confirm_active({}), ControllerInputActivation::kNone);
+    EXPECT_EQ(intent.confirm_active("input-resume-v1:7"), ControllerInputActivation::kNone);
+    EXPECT_EQ(intent.confirm_active(token), ControllerInputActivation::kRecovery);
+    EXPECT_TRUE(intent.requested());
+    EXPECT_FALSE(intent.recovering());
+}
+
+TEST(ControllerInputIntent, StopRevocationAndNewSessionRejectLateActiveStatus) {
+    using redclaw::protocol::RemoteInputControlStateV1;
+    using redclaw::protocol::RemoteInputStatusReasonV1;
+    using redclaw::ui::ControllerInputActivation;
+    constexpr std::string_view token = "input-resume-v1:8";
+    redclaw::ui::ControllerInputIntent intent;
+    EXPECT_FALSE(intent.observe_peer_epoch("host-first"));
+    intent.observe_pause(
+        RemoteInputControlStateV1::kPaused, RemoteInputStatusReasonV1::kQueueOverflow, true, token);
+    EXPECT_FALSE(intent.requested());
+    for (const auto reason : {RemoteInputStatusReasonV1::kLocalPause,
+                             RemoteInputStatusReasonV1::kDisconnected,
+                             RemoteInputStatusReasonV1::kNoVideo,
+                             RemoteInputStatusReasonV1::kInjectionFailed}) {
+        intent.request();
+        ASSERT_EQ(intent.confirm_active({}), ControllerInputActivation::kUserRequest);
+        intent.observe_pause(
+            RemoteInputControlStateV1::kPaused, RemoteInputStatusReasonV1::kQueueOverflow, true, token);
+        ASSERT_TRUE(intent.recovering());
+        intent.note_recovery_request_sent();
+        intent.observe_pause(RemoteInputControlStateV1::kPaused, reason, true, {});
+        EXPECT_FALSE(intent.requested());
+        EXPECT_EQ(intent.confirm_active(token), ControllerInputActivation::kNone);
+    }
+    intent.request();
+    intent.observe_pause(
+        RemoteInputControlStateV1::kPaused, RemoteInputStatusReasonV1::kLeaseExpired, true, token);
+    intent.note_recovery_request_sent();
+    intent.observe_pause(
+        RemoteInputControlStateV1::kPaused, RemoteInputStatusReasonV1::kLeaseExpired, false, token);
+    EXPECT_EQ(intent.confirm_active(token), ControllerInputActivation::kNone);
+    intent.request();
+    intent.observe_pause(
+        RemoteInputControlStateV1::kPaused, RemoteInputStatusReasonV1::kLeaseExpired, true, token);
+    intent.note_recovery_request_sent();
+    EXPECT_TRUE(intent.observe_peer_epoch("host-replacement"));
+    EXPECT_EQ(intent.confirm_active(token), ControllerInputActivation::kNone);
+    intent.request();
+    EXPECT_EQ(intent.confirm_active(token), ControllerInputActivation::kNone);
+    EXPECT_EQ(intent.confirm_active({}), ControllerInputActivation::kUserRequest);
+}
+
+TEST(ControllerInputIntent, LegacyPeerKeepsManualStartAndNeverRetriesWithoutAToken) {
+    using redclaw::protocol::RemoteInputControlStateV1;
+    using redclaw::protocol::RemoteInputStatusReasonV1;
+    using redclaw::ui::ControllerInputActivation;
+    redclaw::ui::ControllerInputIntent intent;
+    EXPECT_FALSE(intent.observe_peer_epoch("legacy-host"));
+    intent.request();
+    ASSERT_EQ(intent.confirm_active({}), ControllerInputActivation::kUserRequest);
+    intent.observe_pause(
+        RemoteInputControlStateV1::kPaused, RemoteInputStatusReasonV1::kLeaseExpired, true, {});
+    EXPECT_FALSE(intent.can_request_recovery());
+    EXPECT_FALSE(intent.requested());
+    intent.request();
+    EXPECT_EQ(intent.confirm_active({}), ControllerInputActivation::kUserRequest);
+}
+
+TEST(RemoteInputControlBoundary, RecoveryTokenSurvivesTheExistingWireFormatAndFencesLaterStop) {
+    using namespace redclaw::input;
+    using namespace redclaw::protocol;
+    InputPolicyGate gate;
+    InMemoryInputInjectorBackend backend;
+    RemoteInputSession session(gate, backend);
+    session.set_authorized(true);
+    ASSERT_TRUE(session.request_active(1000));
+    ASSERT_TRUE(session.expire_lease(4000));
+    const auto token = redclaw::runtime::remote_input_recovery_token(session);
+    ASSERT_FALSE(token.empty());
+
+    StreamControlMessageV1 request;
+    request.type = StreamControlMessageTypeV1::kInputControlRequest;
+    request.session_epoch = "controller-session";
+    request.message_id = 1;
+    request.sent_at_ms = 4001;
+    request.input_requested_active = true;
+    request.request_id = token;
+    const auto read_request = parse_stream_control_message_v1(serialize_stream_control_message_v1(request));
+    ASSERT_TRUE(read_request.ok) << read_request.error;
+    EXPECT_EQ(read_request.value.request_id, token);
+
+    StreamControlMessageV1 status;
+    status.type = StreamControlMessageTypeV1::kInputControlStatus;
+    status.session_epoch = "host-session";
+    status.message_id = 1;
+    status.sent_at_ms = 4002;
+    status.input_supported = status.input_authorized = true;
+    status.input_state = RemoteInputControlStateV1::kActive;
+    status.request_id = token;
+    const auto read_status = parse_stream_control_message_v1(serialize_stream_control_message_v1(status));
+    ASSERT_TRUE(read_status.ok) << read_status.error;
+    EXPECT_EQ(read_status.value.request_id, token);
+    session.pause(RemoteInputPauseReason::kLocalPause);
+    EXPECT_TRUE(redclaw::runtime::remote_input_recovery_token(session).empty());
+    request.request_id.clear();
+    const auto legacy_request = parse_stream_control_message_v1(serialize_stream_control_message_v1(request));
+    ASSERT_TRUE(legacy_request.ok);
+    EXPECT_TRUE(legacy_request.value.input_requested_active);
 }
 
 TEST(RemoteInputControlBoundary, NavigationKeepsStopAndDiscardsObsoleteInput) {

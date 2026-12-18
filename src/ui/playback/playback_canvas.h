@@ -22,6 +22,9 @@ class PlaybackCanvas {
   virtual PresentOutcome present_frame(const DirectFrameData& frame, QString* error_detail) = 0;
   virtual PresentOutcome present_image(const QImage& image, QString* error_detail) = 0;
   virtual void clear_frame() {}
+    // GUI thread only. The returned overview owns its pixels. It must
+    // never present, acknowledge a frame, or retain an extra decoder slot.
+    [[nodiscard]] virtual QImage navigation_preview() { return {}; }
   template<class Callback>
   bool after_draw(PresentOutcome outcome, Callback&& callback) {
     if (outcome == PresentOutcome::kPresented) callback();

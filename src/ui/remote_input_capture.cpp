@@ -6,6 +6,7 @@
 #include <cmath>
 #include <utility>
 
+#include <QApplication>
 #include <QDateTime>
 #include <QEvent>
 #include <QCoreApplication>
@@ -184,7 +185,7 @@ bool ControllerRemoteInputCapture::acknowledge_input_sequence(
     }) != 0;
 }
 
-bool ControllerRemoteInputCapture::activate(QString* error) {
+bool ControllerRemoteInputCapture::activate(QString* error, bool focus_canvas) {
     if (active_) {
         if (error != nullptr) {
             error->clear();
@@ -206,13 +207,22 @@ bool ControllerRemoteInputCapture::activate(QString* error) {
     if (!install_keyboard_capture(error)) {
         return false;
     }
-    canvas_keyboard_target_ = true;
-    canvas_->setFocus(Qt::OtherFocusReason);
+    if (focus_canvas) {
+        canvas_keyboard_target_ = true;
+        canvas_->setFocus(Qt::OtherFocusReason);
+    } else {
+        canvas_keyboard_target_ = canvas_keyboard_target_
+            && is_canvas_widget(QApplication::focusWidget());
+    }
     const std::uint32_t retained_flags = local_suspension_flags_
         & (static_cast<std::uint32_t>(LocalInputSuspensionReason::kGeometryTransaction)
             | static_cast<std::uint32_t>(LocalInputSuspensionReason::kWorkspaceTransfer)
             | static_cast<std::uint32_t>(LocalInputSuspensionReason::kCaptureRegionChange));
     local_suspension_flags_ = retained_flags;
+    if (!canvas_keyboard_target_) {
+        local_suspension_flags_ |=
+            static_cast<std::uint32_t>(LocalInputSuspensionReason::kLocalUiFocus);
+    }
     if (window_ == nullptr || !window_->isVisible() || window_->isMinimized()) {
         local_suspension_flags_ |=
             static_cast<std::uint32_t>(LocalInputSuspensionReason::kHiddenOrMinimized);
@@ -253,7 +263,6 @@ void ControllerRemoteInputCapture::pause(bool notify_peer, const QString& reason
     const ControllerInputPauseObservation observation{source, age_ms(last_application_ack_us_),
         age_ms(last_sync_sent_us_), desktop_geometry_revision_, pending_capture_region_revision_};
     active_ = false;
-    canvas_keyboard_target_ = false;
     local_suspension_release_sent_ = false;
     local_suspension_flags_ = 0;
     pending_capture_region_revision_ = 0;
@@ -765,14 +774,14 @@ void ControllerRemoteInputCapture::enqueue_critical(
     }
     if (latest_mouse_move_.has_value()) {
         if (critical_events_.size() >= kCriticalQueueCapacity) {
-            pause(true, "Remote input queue overflowed.");
+            pause(false, "Remote input queue overflowed.", "input_queue_overflow");
             return;
         }
         critical_events_.push_back(std::move(*latest_mouse_move_));
         latest_mouse_move_.reset();
     }
     if (critical_events_.size() >= kCriticalQueueCapacity) {
-        pause(true, "Remote input queue overflowed.");
+        pause(false, "Remote input queue overflowed.", "input_queue_overflow");
         return;
     }
     critical_events_.push_back(std::move(event));
@@ -818,8 +827,9 @@ void ControllerRemoteInputCapture::flush_batch() {
     }
     QString error;
     if (!send_message(std::move(message), &error)) {
-        pause(true, error.isEmpty() ? "The runtime input channel is unavailable." : error,
-            error == kInputAckStalled ? "ack_window_full" : "input_batch_send");
+        const bool ack_stalled = error == kInputAckStalled;
+        pause(!ack_stalled, error.isEmpty() ? "The runtime input channel is unavailable." : error,
+            ack_stalled ? "ack_window_full" : "input_batch_send");
         return;
     }
     ++sent_batch_count_;
@@ -853,8 +863,9 @@ void ControllerRemoteInputCapture::send_state_sync(bool release_during_transfer)
     }
     QString error;
     if (!send_message(std::move(message), &error)) {
-        pause(true, error.isEmpty() ? "The runtime input channel is unavailable." : error,
-            error == kInputAckStalled ? "ack_window_full" : "state_sync_send");
+        const bool ack_stalled = error == kInputAckStalled;
+        pause(!ack_stalled, error.isEmpty() ? "The runtime input channel is unavailable." : error,
+            ack_stalled ? "ack_window_full" : "state_sync_send");
         return;
     }
     last_sync_sent_us_ = gui_monotonic_us();
