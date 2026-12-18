@@ -4,10 +4,10 @@
 
 **面向开发者的 Windows P2P 远程桌面与远端 Agent 工作台**
 
-[English](README.en.md) · [下载 v0.1.15](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15) · [构建文档](docs/README.md) · [问题反馈](https://github.com/70565912/RedClawDesktop/issues)
+[English](README.en.md) · [下载 v0.1.16](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.16) · [构建文档](docs/README.md) · [问题反馈](https://github.com/70565912/RedClawDesktop/issues)
 
-[![Release](https://img.shields.io/badge/release-v0.1.15-blue)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15)
+[![Release](https://img.shields.io/badge/release-v0.1.16-blue)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.16)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.16)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)](CMakeLists.txt)
 [![Qt 6](https://img.shields.io/badge/Qt-6-41CD52?logo=qt)](https://www.qt.io/)
@@ -16,7 +16,7 @@
 
 RedClawDesktop 让开发者通过机器码连接自己的 Windows 开发机，在同一个界面中查看真实桌面、发送经过授权的键鼠输入，并与开发机上的 AI coding Agent 交互。连接采用在线 DHT rendezvous 与 ICE/STUN/TURN 协商，优先建立端到端 P2P 直连。
 
-> `v0.1.15` 是 Windows x64 Developer Preview。本版缩短低帧率恢复重试的首次冷却，按成熟的解码反馈判断积压，并更新到 RedClawP2P 0.3.0。详见[发行说明](docs/releases/v0.1.15.md)。
+> `v0.1.16` 是 Windows x64 Developer Preview。支持视频轨道的构建默认使用 RTP/SRTP，Host 优先发送可靠控制报文，并只向空闲发送器提交最新画面。旧端仍按共同能力使用原视频通道。详见[发行说明](docs/releases/v0.1.16.md)。
 
 ![RedClawDesktop 连接首页：本机机器码、对方机器码和连接密码](docs/assets/redclaw-connection-homepage.png)
 
@@ -30,7 +30,7 @@ RedClawDesktop 让开发者通过机器码连接自己的 Windows 开发机，�
 
 ## 当前能力
 
-| 能力 | v0.1.15 状态 |
+| 能力 | v0.1.16 状态 |
 | --- | --- |
 | 连接密码 | 必填；无密码的 v0.1.3 及更早版本会被拒绝 |
 | Windows Host / Controller 图形界面 | 可用 |
@@ -51,11 +51,11 @@ RedClawDesktop 让开发者通过机器码连接自己的 Windows 开发机，�
 
 ## 快速开始
 
-1. 从 [v0.1.15 Release](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15) 下载 `RedClawDesktop-windows-x64-v0.1.15.zip` 和 `SHA256SUMS.txt`。
+1. 从 [v0.1.16 Release](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.16) 下载 `RedClawDesktop-windows-x64-v0.1.16.zip` 和 `SHA256SUMS.txt`。
 2. 校验 ZIP：
 
    ```powershell
-   Get-FileHash .\RedClawDesktop-windows-x64-v0.1.15.zip -Algorithm SHA256
+   Get-FileHash .\RedClawDesktop-windows-x64-v0.1.16.zip -Algorithm SHA256
    ```
 
 3. 解压到一个全新目录，运行 `redclaw_desktop.exe`。具备连接密码能力的 Host 和 Controller 通过共同能力互通；连接不要求相同版本或相同二进制。

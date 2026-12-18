@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-18 — Windows v0.1.16
+
+Publish the mainline desktop since v0.1.15 as a Windows x64 Developer Preview. Video-track builds request native RTP/SRTP, the Host keeps reliable control ahead of video, and an idle sender admits only the latest picture. See [v0.1.16](../releases/v0.1.16.md).
+
 ## 2026-12-18 — Native video on capable desktop builds (M06-T01)
 
 [Desktop defaults](../progress/2026-12-14--frame-rate-model.md#native-default) use one SDK-aware video selection function for Host and Controller. Control remains prioritized on the Host. The paired workflow removes the three experiment overrides on both candidate roles and checks actual SRTP plus control priority. The failure regression now checks refusal of a busy successor, rejection of predictive frames after failure and successful keyframe recovery.

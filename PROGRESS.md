@@ -2,6 +2,10 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-18 — Windows v0.1.16
+
+[v0.1.16](docs/releases/v0.1.16.md) publishes the native SRTP default, reliable-control priority and single-frame sender admission that passed 9/9 on two Windows runners.
+
 ## 2026-12-18 — Desktop video defaults
 
 [M06-T01](docs/progress/2026-12-14--frame-rate-model.md#native-default) requests native SRTP on capable builds and keeps reliable control priority enabled, with a paired check that removes the candidate overrides.

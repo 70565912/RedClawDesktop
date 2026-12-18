@@ -4,10 +4,10 @@
 
 **A Windows P2P remote desktop and remote Agent workspace for developers**
 
-[简体中文](README.md) · [Download v0.1.15](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15) · [Developer docs](docs/README.md) · [Issues](https://github.com/70565912/RedClawDesktop/issues)
+[简体中文](README.md) · [Download v0.1.16](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.16) · [Developer docs](docs/README.md) · [Issues](https://github.com/70565912/RedClawDesktop/issues)
 
-[![Release](https://img.shields.io/badge/release-v0.1.15-blue)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15)
+[![Release](https://img.shields.io/badge/release-v0.1.16-blue)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.16)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D4?logo=windows)](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.16)
 [![License](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus)](CMakeLists.txt)
 [![Qt 6](https://img.shields.io/badge/Qt-6-41CD52?logo=qt)](https://www.qt.io/)
@@ -16,7 +16,7 @@
 
 RedClawDesktop connects a developer to their own Windows workstation by device code. One GUI combines the live desktop, explicitly authorized keyboard and mouse input, and interaction with AI coding Agents running on the Host. Online DHT rendezvous and ICE/STUN/TURN negotiation are used to establish a direct P2P connection whenever possible.
 
-> `v0.1.15` is a Windows x64 Developer Preview. It shortens the first low-frame-rate retry, evaluates decode pressure over complete feedback windows, and updates RedClawP2P to 0.3.0. See the [release notes](docs/releases/v0.1.15.md).
+> `v0.1.16` is a Windows x64 Developer Preview. Video-track builds use RTP/SRTP by default, the Host sends reliable control first, and an idle sender admits only the latest picture. Older peers keep the previous video channel through capability negotiation. See the [release notes](docs/releases/v0.1.16.md).
 
 ![RedClawDesktop connection page with device codes and connection passwords](docs/assets/redclaw-connection-homepage.png)
 
@@ -30,7 +30,7 @@ RedClawDesktop connects a developer to their own Windows workstation by device c
 
 ## Current capabilities
 
-| Capability | v0.1.15 status |
+| Capability | v0.1.16 status |
 | --- | --- |
 | Connection password | Required; passwordless v0.1.3 and earlier releases are rejected |
 | Windows Host and Controller GUI | Available |
@@ -51,11 +51,11 @@ RedClawDesktop connects a developer to their own Windows workstation by device c
 
 ## Quick start
 
-1. Download `RedClawDesktop-windows-x64-v0.1.15.zip` and `SHA256SUMS.txt` from the [v0.1.15 Release](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.15).
+1. Download `RedClawDesktop-windows-x64-v0.1.16.zip` and `SHA256SUMS.txt` from the [v0.1.16 Release](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.16).
 2. Verify the archive:
 
    ```powershell
-   Get-FileHash .\RedClawDesktop-windows-x64-v0.1.15.zip -Algorithm SHA256
+   Get-FileHash .\RedClawDesktop-windows-x64-v0.1.16.zip -Algorithm SHA256
    ```
 
 3. Extract it into a new directory and run `redclaw_desktop.exe`. Host and Controller builds that implement connection authentication negotiate their common capabilities; connecting does not require identical versions or binaries.
@@ -68,6 +68,10 @@ File, clipboard and terminal features use common negotiated capabilities. Unsupp
 The [local workspace control API](docs/architecture/workspace-control-v1.md) lets scripts use the current P2P session for terminal, file and clipboard operations. Debug builds enable the current-user pipe by default; Release builds require `--enable-workspace-control`. No public listener is added. Candidate bundles include `maintenance/invoke-workspace-control.ps1` and are delivered separately from the running instance.
 
 The portable archive does not install a Windows service. Windows SmartScreen may warn because this Developer Preview is not code-signed.
+
+### Native desktop video
+
+Builds with video-track support request RTP/SRTP by default, and the Host sends reliable control first. Both sides negotiate the shared capability set; an older peer can still use DataChannel video. Before building a Controller, check the [video SDK and validation notes](docs/testing/github-actions-validation.md#native-desktop-defaults).
 
 ## Unified remote desktop window
 
