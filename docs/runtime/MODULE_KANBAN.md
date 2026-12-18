@@ -1,6 +1,10 @@
 # Module Kanban
 
-Updated: 2026-12-11
+Updated: 2026-12-18
+
+[M06-T01 · Native defaults](../progress/2026-12-14--frame-rate-model.md#native-default) requires negotiated media and priority evidence without environment overrides on the candidate.
+
+[M06-T01 · R33](../progress/2026-12-14--frame-rate-model.md#natural-r33) passed paired H.264 communication and recovery in all nine cases. Retain packet and latency observations separately from release qualification.
 
 M06-T01 is in progress. The December 11 fix for the retained 5 FPS ceiling passed the Debug build, the residual-queue regression and the dual-machine motion baseline. Physical impairment and input recovery remain pending after cancellation of the elevation request. The earlier R6 merge and temporary SDK 0.2.1 pin are recorded in the [merge handoff](../progress/2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff.md#2026-12-09--merge-of-peer-frame-rate-wip-into-m06-t01-handoff).
 
@@ -99,7 +103,9 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 
 ## M06 Session
 
-Updated: 2026-12-11
+Updated: 2026-12-18
+
+[R33](../progress/2026-12-14--frame-rate-model.md#natural-r33) passed same-session recovery after 11/11 reception gaps and 8/8 releases. The archive contains 38,798 matched presentations and 1,313 complete control exchanges.
 
 The M06-T01 static still IDR review follow-up passed the local Debug build and seven focused suites. The December 11 inbound cap run missed the motion recovery gate. The subsequent Grok review follow-up passed the local Debug build and two focused suites. Commit `afa16db` is now connected on both machines. Before any cap, the idle 1584×990 picture stayed on 15–21 KB ordinary IDRs. The later same-session 77/62/32 KiB/s cap reached 1 FPS without the earlier large upward jumps, but 10-second presentation was 1.88 FPS and no Host transmit window reached 24 FPS within 30 seconds. Pause, loss, display-switch recovery and single-frame backend validation remain open. See [the cap retest](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--afa16db-入站限速复测).
 

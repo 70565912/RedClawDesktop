@@ -1,10 +1,23 @@
 #include "redclaw/net/net_module.h"
+#include "redclaw/net/desktop_egress.h"
 #include <rcp2p/peer.h>
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
 
 namespace redclaw::net {
+
+bool desktop_video_track_enabled() {
+#if defined(RCP2P_VIDEO_TRACK_V1)
+    constexpr bool supported = true;
+#else
+    // A forced request on an older SDK still reports video_track_sdk_unavailable.
+    constexpr bool supported = false;
+#endif
+    static const bool enabled = desktop_flag_enabled("REDCLAW_RTP_VIDEO", supported);
+    return enabled;
+}
+
 namespace {
 template<class Fn>
 auto call(std::string *detail, Fn&& fn) {

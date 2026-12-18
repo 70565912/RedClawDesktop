@@ -190,6 +190,8 @@ Before Qt startup, discard inherited logging rule settings and exclude the ordin
 
 ## D16 — Bound media queue estimates with matched packet feedback
 
+The matched-feedback, congestion, continuity, static quality and input protections remain in force. The [R33 decision](#r33-acceptance) supersedes the historical frame-rate mechanism and method-specific acceptance rules below. Keep the original numbers with their original results.
+
 The Host uses a common media budget for packet-feedback peers with valid playback reports. It divides a congestion drain or a fresh confirmed probe rate by the smoothed wire cost of completed frames. Persistent congestion can reapply a lower budget target when new matched queue or RTT evidence supports it. A repeated feedback observation cannot reapply the same cut. The pacer tests available headroom with one generation of real media and at most 64 KiB of tagged packets. The applied cadence and queue state bound both the request and the trial granted by its acknowledgement. A draining queue allows a quarter-step rounded up with a minimum of two FPS. A clear queue allows a half-step rounded up with a minimum of two FPS, or a ceiling of 14 FPS when recovering from 1–3 FPS. Only an intact, timely, matching packet train supplies an increased budget. The receiver verifies each cadence jump with five seconds of actual send, decode and presentation at the applied revision. A jump to 24 FPS or higher must deliver at least 24 FPS. After a partial recovery the Host can retest the intermediate measured delivery rate. The earlier one-FPS path remains for peers lacking usable frame-cost or presentation feedback. Media policy does not own the capture cadence or input lease.
 
 During recovery, a clear RTT trend and three distinct matched packet observations can authorize one early cadence probe per elevated media queue episode. The queue must fall by at least 12 ms across two decreases over at least 250 ms. Require live playback, no loss or local backpressure, and at most one media fragment already in flight before probing. The early train limits both tagged bytes and concurrent in-flight bytes to 32 KiB. Queue growth, loss, invalid feedback, source or rate changes, or renewed RTT pressure cancel provisional headroom. An intact matched train still needs the existing receiver playback confirmation before the cadence is accepted.
@@ -237,6 +239,20 @@ Updated 2026-12-10 by Ryan: local development tracks the SDK source at
 `F:\RedClawP2P\out\install`. A frozen copy under `RedClawDesktop\local` is not
 the current dependency. The path layout is recorded in
 [AGENTS.md](AGENTS.md) and [local machine configuration](docs/setup/local-machine-config.md).
+
+## D18 — Validate the cadence design before changing runtime policy
+
+2026-12-18 — Desktop video now requests native SRTP on both capable roles by default. Keep reliable Host control priority on. The installed SDK must expose `RCP2P_VIDEO_TRACK_V1` to offer the native track. If either endpoint lacks video support, retain authenticated DataChannel media. A forced request with a legacy local SDK keeps its explicit diagnostic. This change does not set machine or user environment variables. [Default launch verification](docs/testing/github-actions-validation.md#native-desktop-defaults) is separate from the previous explicit-mode replay.
+
+<a id="r33-acceptance"></a>
+
+2026-12-18 — [R33](docs/progress/2026-12-14--frame-rate-model.md#natural-r33) removes the frame-rate actuator and encoded successor queue from the Host. Retain the 30 FPS supply ceiling and event-driven raw capture, live bitrate adjustment, byte pacing, confirmed service accounting, control priority and dependency recovery. Both arms use the same SDK, native SRTP and reliable DataChannel. Freeze R32 at f5ab9f6 and identify each executable separately. No wire or capability changes.
+
+2026-12-18 — [R33 automatic acceptance](scripts/service/rtp-study/check_communication.py) uses `r33-communication-recovery-v2` for the paired native SRTP suite. Keep the original network loads. Test exclusive encoding, a fixed supply ceiling, the H.264 path through actual GUI presentation, reliable replies and session continuity. Reject missing cases or traces, a session change, queued encoding, failed visible delivery or incomplete recovery. The separate scene still requires single-fragment discard and recovery, a successful resume and applied input after lease expiry.
+
+Allow transient media loss. For each contiguous range of submitted sequence numbers missing after RTP parsing, require a newer frame encoded after the final submission and shown by the Controller, followed by another later frame. Apply the same proof to removal of the cap using the remaining moving desktop. Check frame identity and presentation order. Exclude the later static refresh from proof of motion recovery. The 40-second lead-in and 60-second follow-up define control observation coverage only. Record missing packets, interruptions and control RTT as diagnostics, without using a zero-loss requirement, deadline to a target rate, forced start, trial, rollback or reference ratio.
+
+The original GitHub run retains its historical status. [The offline decision](docs/progress/2026-12-14--frame-rate-model.md#natural-r33) uses both Windows archives and the original job identity. This scope leaves the release rules unchanged.
 
 ## Not decided in this file
 

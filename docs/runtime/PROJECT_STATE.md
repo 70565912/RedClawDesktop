@@ -1,6 +1,10 @@
 # Project State
 
-Updated: 2026-11-06
+Updated: 2026-12-18
+
+## M06-T01 natural sender and H.264 communication
+
+[R33](../progress/2026-12-14--frame-rate-model.md#natural-r33) at `8a08087` passed all nine H.264 communication cases on replay of the original two Windows archives. The same session showed fresh content and further progress after each gap and release. Longest display interruption and control RTT remain visible as experience metrics. That replay covers explicit activation. [The next build](../progress/2026-12-14--frame-rate-model.md#native-default) requests native video and prioritizes control by default. Verify the candidate without the former environment settings.
 
 ## v0.1.12 release preparation
 

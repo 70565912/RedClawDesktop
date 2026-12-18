@@ -1,5 +1,17 @@
 # Development Log
 
+## 2026-12-18 — Native video on capable desktop builds (M06-T01)
+
+[Desktop defaults](../progress/2026-12-14--frame-rate-model.md#native-default) use one SDK-aware video selection function for Host and Controller. Control remains prioritized on the Host. The paired workflow removes the three experiment overrides on both candidate roles and checks actual SRTP plus control priority. The failure regression now checks refusal of a busy successor, rejection of predictive frames after failure and successful keyframe recovery.
+
+## 2026-12-18 — Paired communication recovery gate (M06-T01)
+
+[R33 replay](../progress/2026-12-14--frame-rate-model.md#natural-r33) used 130 unchanged inputs from run `50224476722`. The gate now checks fresh presentation and further progress after each gap and release. It keeps delay and packet counts in separate observations. All nine cases passed without a new cloud run or product change.
+
+## 2026-12-18 — Single-frame send admission and communication verification (M06-T01)
+
+[R33](../progress/2026-12-14--frame-rate-model.md#natural-r33) at `8a08087` replaces cadence trials and encoded successors with one raw capture slot and an exclusive reservation through send completion. The receiver policy can request bitrate changes. Native packet pacing, service credit, control priority and recovery remain active. No wire change. The [paired replay](../../scripts/service/rtp-study/check_communication.py) verified the Windows archives and identified missing parsed packets in all seven unforced network sessions. The original Actions score still includes historical tracking. The communication gate and documentation were updated locally after dispatch.
+
 ## 2026-12-11 — Deep-cap motion recovery (M06-T01)
 
 The Host passes the live clear-path probe generation into the cadence policy. The 1 FPS probe can measure before the queue clears, and a stronger current proof can replace a provisional lower trial. The Debug build, focused media CTest suites and input session tests passed. The two candidate machines reconnected and presented 28.4 FPS before impairment. The local elevation request was canceled before applying the cap. Physical recovery and input acceptance remain pending. See [the deep-cap recovery record](../progress/2026-12-10--static-still-quality-without-cadence-restore.md#2026-12-11--恢复试档与旧拥塞上限整改).

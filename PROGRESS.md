@@ -2,6 +2,14 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-18 — Desktop video defaults
+
+[M06-T01](docs/progress/2026-12-14--frame-rate-model.md#native-default) requests native SRTP on capable builds and keeps reliable control priority enabled, with a paired check that removes the candidate overrides.
+
+## 2026-12-18 — Natural backpressure at encode admission
+
+[M06-T01](docs/progress/2026-12-14--frame-rate-model.md#natural-r33) passed all nine R33 communication checks on the archived Windows pair at `8a08087`, including recovery after all eleven valid-reception gaps and all eight cap releases.
+
 ## 2026-12-11 — Recover across the previous congestion ceiling
 
 A fresh clear-path budget can open a higher trial, with the 1 FPS / 698 ms model passing both timing gates and the dual-machine motion baseline measured before the elevation request was canceled.

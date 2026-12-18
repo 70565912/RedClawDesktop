@@ -2900,7 +2900,7 @@ int run_runtime_mode(
     const bool protected_backpressure = desktop_video && options.role == RuntimeRole::kHost
         && redclaw::net::protected_backpressure_enabled();
     const bool prioritize_control = desktop_video && options.role == RuntimeRole::kHost;
-    const bool protect_srtp = prioritize_control && redclaw::net::desktop_flag_enabled("REDCLAW_RTP_VIDEO");
+    const bool request_video_track = desktop_video && redclaw::net::desktop_video_track_enabled();
     redclaw::runtime::DesktopControlPriority control_priority(
         prioritize_control ? &stream_media_pacer : nullptr);
     redclaw::net::MediaTransportEstimate stream_transport_estimate_snapshot;
@@ -6021,8 +6021,7 @@ int run_runtime_mode(
 
     redclaw::net::IceGatheringConfig gathering_config;
     gathering_config.initiate_offer = options.role == RuntimeRole::kHost;
-    const auto* video_mode = std::getenv("REDCLAW_RTP_VIDEO");
-    gathering_config.video_track = desktop_video && video_mode && std::string_view(video_mode) == "1";
+    gathering_config.video_track = request_video_track;
     gathering_config.enable_ice_tcp = options.enable_ice_tcp;
     // DHT delivery may outlast the native initial ICE burst. Keep candidates
     // immediate, with bounded initial probes; established consent remains native.
@@ -12567,7 +12566,8 @@ int run_runtime_mode(
                           << " in_flight_limit_bytes="
                           << pacer_telemetry.in_flight_limit_bytes
                           << " protected_backpressure=" << protected_backpressure
-                          << " srtp_control_priority=" << protect_srtp
+                          << " srtp_control_priority=" << (prioritize_control && request_video_track)
+                          << " video_track_requested=" << static_cast<int>(request_video_track)
                           << " serviced_sequence=" << transport_estimate.serviced_sequence
                           << " pacer_outstanding_bytes=" << pacer_telemetry.in_flight_bytes
                           << " control_deferrals=" << control_priority.deferrals()

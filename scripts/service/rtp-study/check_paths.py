@@ -54,6 +54,8 @@ def verify(profiles, reference, current):
                     require(len(digest) == 64 and hashes.setdefault((arm, role), digest) == digest,
                             "executable changed")
                     require(row["media_paths"] == [1] and row["requested_rtp"] is True, "SRTP not active")
+                    if arm == "evidence" and os.environ.get("REQUIRE_MEDIA_DEFAULTS") == "1":
+                        require(row.get("media_defaults") is True, "missing default-mode launch evidence")
                     if role == "host":
                         require(row["priority_modes"] == [1], "control priority not active")
                         require(row["video_codecs"] == ["h264"], "unexpected video codec")

@@ -24,9 +24,15 @@ $caseName = if ($Baseline) { "base-$ProfileName" } else { $ProfileName }
 # requires the original full 40 s before and 60 s after the same link curve.
 $exportAfter = if ($env:RTP_STUDY -eq '1') { 206 } else { 190 }
 if ($env:RTP_STUDY -eq '1') {
-    $env:REDCLAW_RTP_VIDEO = '1'
-    $env:REDCLAW_SRTP_CONTROL_PRIORITY = '1'
-    $env:REDCLAW_PROTECTED_BACKPRESSURE = '0'
+    # Only the frozen reference needs opt-ins. Exercise the installed defaults
+    # on both candidate roles, including the separate recovery scene.
+    if ($Baseline) {
+        $env:REDCLAW_RTP_VIDEO = '1'
+        $env:REDCLAW_SRTP_CONTROL_PRIORITY = '1'
+        $env:REDCLAW_PROTECTED_BACKPRESSURE = '0'
+    } else {
+        Remove-Item Env:\REDCLAW_RTP_VIDEO,Env:\REDCLAW_SRTP_CONTROL_PRIORITY,Env:\REDCLAW_PROTECTED_BACKPRESSURE -ErrorAction SilentlyContinue
+    }
 }
 $root = Join-Path $env:RUNNER_TEMP "redclaw-cloud-peer/$caseName"
 $privatePath = Join-Path $root 'handshake-private.dpapi'
@@ -627,7 +633,14 @@ try {
     if ($traceJob) { Remove-Job -Job $traceJob -Force }
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }
     if ($env:RTP_STUDY -eq '1' -and $runtime) {
-        $receipt.requested_rtp = $env:REDCLAW_RTP_VIDEO -eq '1'
+        $receipt.media_defaults = -not ($launch.Environment.ContainsKey('REDCLAW_RTP_VIDEO') -or
+            $launch.Environment.ContainsKey('REDCLAW_SRTP_CONTROL_PRIORITY') -or
+            $launch.Environment.ContainsKey('REDCLAW_PROTECTED_BACKPRESSURE'))
+        $receipt.requested_rtp = if ($Baseline) {
+            $env:REDCLAW_RTP_VIDEO -eq '1'
+        } else {
+            [bool](Get-RuntimeLines | Where-Object { $_ -match '\bvideo_track_requested=1\b' } | Select-Object -First 1)
+        }
         if ($Role -eq 'host') {
             $receipt.priority_modes = @(Get-RuntimeLines | ForEach-Object {
                 if ($_ -match '\bprotected_backpressure=0 srtp_control_priority=([01])\b') {

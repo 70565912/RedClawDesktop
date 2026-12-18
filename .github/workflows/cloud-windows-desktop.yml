@@ -456,8 +456,13 @@ jobs:
           pattern: windows-independent-*
           path: evidence
       - name: Check acceptance boundaries
-        run: python3 scripts/service/test_check_cloud_desktop.py
-      - name: Check both peers and score actual playback
+        run: |
+          if [ "$RTP_STUDY" = 1 ]; then
+            python3 scripts/service/rtp-study/test_communication.py
+          else
+            python3 scripts/service/test_check_cloud_desktop.py
+          fi
+      - name: Verify both peers and actual playback
         env:
           GH_TOKEN: ${{ github.token }}
           BUILD_RESULT: ${{ needs.candidate.result }}
@@ -475,12 +480,11 @@ jobs:
                 cp -r "evidence/$dir/base-$profile" "baseline/$dir/$profile" || failed=1
               done
             done
-            # A measured baseline failure is a comparison result, not a veto
-            # on the candidate. Missing cases, artifacts or wrong paths still fail.
-            python3 scripts/service/check_cloud_desktop.py baseline "$GITHUB_SHA" $DESKTOP_PROFILES || echo "R32 did not meet R33 criteria"
-            python3 scripts/service/rtp-study/check_paths.py $DESKTOP_PROFILES || failed=1
+            # Use the original network fixtures only as transport loads.
+            REQUIRE_MEDIA_DEFAULTS=1 python3 scripts/service/rtp-study/check_communication.py $DESKTOP_PROFILES || failed=1
+          else
+            python3 scripts/service/check_cloud_desktop.py evidence "$GITHUB_SHA" $DESKTOP_PROFILES || failed=1
           fi
-          python3 scripts/service/check_cloud_desktop.py evidence "$GITHUB_SHA" $DESKTOP_PROFILES || failed=1
           test "$failed" = 0
           test "$BUILD_RESULT" = success
       - uses: actions/upload-artifact@v4
@@ -490,5 +494,5 @@ jobs:
           path: |
             evidence/acceptance.json
             evidence/backpressure.json
-            baseline/acceptance.json
+            evidence/communication.json
           if-no-files-found: error

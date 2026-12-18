@@ -1,6 +1,7 @@
 #include "support/auth_pair.h"
 #include "redclaw/capture/capture_module.h"
 #include "redclaw/net/video_rtp.h"
+#include "redclaw/net/desktop_egress.h"
 #include "redclaw/render/render_module.h"
 #include <rcp2p/peer.h>
 #include "redclaw/service/dht_rendezvous.h"
@@ -138,7 +139,9 @@ void round_trip(bool hevc) {
     pair.host.onDataChannelBinaryMessage([&](auto kind, auto data) {
         if (kind == Kind::kControl && data.size() == 1 && data[0] == 37) echoed = true;
     });
-    pair.start(true, true);
+    const bool request_video = redclaw::net::desktop_video_track_enabled();
+    ASSERT_TRUE(request_video);
+    pair.start(request_video, request_video);
     ASSERT_TRUE(pair.wait([&] { return pair.host_open == kinds.size() && pair.client_open == kinds.size(); }));
     ASSERT_TRUE(pair.host.videoTrackActive());
     ASSERT_TRUE(pair.client.videoTrackActive());
