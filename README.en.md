@@ -16,7 +16,7 @@
 
 RedClawDesktop connects a developer to their own Windows workstation by device code. One GUI combines the live desktop, explicitly authorized keyboard and mouse input, and interaction with AI coding Agents running on the Host. Online DHT rendezvous and ICE/STUN/TURN negotiation are used to establish a direct P2P connection whenever possible.
 
-> `v0.1.17` is a Windows x64 Developer Preview. It includes RedClawP2P 0.3.1, reorders late RTP packets and avoids repeated slowdowns from overlapping reports of the same packet gap. See the [release notes](docs/releases/v0.1.17.md).
+> `v0.1.17` is a Windows x64 Developer Preview. It includes RedClawP2P 0.3.1, reorders late RTP packets and avoids repeated slowdowns from overlapping reports of the same packet gap. See the [release notes](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.17).
 
 ![RedClawDesktop connection page with device codes and connection passwords](docs/assets/redclaw-connection-homepage.png)
 

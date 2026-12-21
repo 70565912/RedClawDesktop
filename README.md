@@ -16,7 +16,7 @@
 
 RedClawDesktop 让开发者通过机器码连接自己的 Windows 开发机，在同一个界面中查看真实桌面、发送经过授权的键鼠输入，并与开发机上的 AI coding Agent 交互。连接采用在线 DHT rendezvous 与 ICE/STUN/TURN 协商，优先建立端到端 P2P 直连。
 
-> `v0.1.17` 是 Windows x64 Developer Preview。新版集成 RedClawP2P 0.3.1，支持短时 RTP 乱序重排，减少重复丢包反馈造成的降速。详见[发行说明](docs/releases/v0.1.17.md)。
+> `v0.1.17` 是 Windows x64 Developer Preview。新版集成 RedClawP2P 0.3.1，支持短时 RTP 乱序重排，减少重复丢包反馈造成的降速。详见[发行说明](https://github.com/70565912/RedClawDesktop/releases/tag/v0.1.17)。
 
 ![RedClawDesktop 连接首页：本机机器码、对方机器码和连接密码](docs/assets/redclaw-connection-homepage.png)
 
