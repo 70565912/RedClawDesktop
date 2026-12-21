@@ -110,6 +110,30 @@ function Get-RuntimeLines {
     } | Sort-Object
 }
 
+function Get-StartupEvidence($Snapshot) {
+    # Only export fixed markers and the worker exit number. The original
+    # errors and runtime lines can contain local addresses or credentials.
+    $lines = @(Get-RuntimeLines)
+    $exitCode = $null
+    if ($Snapshot.phase -eq 'failed' -and
+        $Snapshot.last_error -cmatch '^(?:Stopped|Crashed) \(exit=(-?[0-9]{1,10})\)$') {
+        $exitCode = [long]$Matches[1]
+    }
+    [ordered]@{
+        worker_exit = $exitCode
+        credential_rejected = [bool]($lines -match 'Runtime connection_auth rejected')
+        port_reservation_failed = [bool]($lines -match 'Runtime ICE UDP port reservation failed')
+        runtime_started = [bool]($lines -match 'RedClawDesktop runtime mode started')
+        signaling_init_failed = [bool]($lines -match 'Runtime signaling init failed')
+        dht_init_failed = [bool]($lines -match 'Runtime DHT (listener startup|publisher instance initialization) failed')
+        dht_initialized = [bool]($lines -match 'Runtime DHT setup complete')
+        pacer_failed = [bool]($lines -match 'Runtime desktop media pacer failed to start')
+        gathering_requested = [bool]($lines -match 'Runtime ICE gathering start requested')
+        gathering_started = [bool]($lines -match 'Runtime ICE gathering started')
+        offer_failed = [bool]($lines -match 'Runtime persistent Host DHT offer failed')
+    }
+}
+
 function Get-LossCounters {
     $lines = @(Get-RuntimeLines)
     # The runtime can still be appending the last line. Use one complete
@@ -551,7 +575,10 @@ try {
         $receipt.recovery_keyframe_completed = $receipt.loss_injected -and
             [long]$receipt.loss.desktop.qa_media_recovery_keyframe_id -gt [long]$receipt.loss.desktop.qa_media_loss_frame_id
     }
-    if (-not $activeAt) { throw 'The cross-runner pair did not enter streaming.' }
+    if (-not $activeAt) {
+        $receipt.startup = Get-StartupEvidence (Get-PeerStatus)
+        throw 'The cross-runner pair did not enter streaming.'
+    }
     if ($Phase -eq 'RunScenes') {
         if ($Role -eq 'controller') {
             $receipt.stage = 'desktop_scenarios'
