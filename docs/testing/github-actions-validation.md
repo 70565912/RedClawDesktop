@@ -6,32 +6,15 @@ GitHub-hosted Windows runners provide repeatable build and package checks on a n
 
 Host and Controller request a native SRTP track by default when the SDK exposes `RCP2P_VIDEO_TRACK_V1`. Control stays on the reliable DataChannel and has priority on the Host. Older SDKs and peers retain the authenticated DataChannel path. Explicit `REDCLAW_RTP_VIDEO=0` disables video-track negotiation for diagnostics. A forced `1` on a build without the SDK API returns `video_track_sdk_unavailable`.
 
-Use the [local SDK build](../setup/local-machine-config.md) and check its installed header from the Desktop repository before building the Controller.
+Use the [local SDK build](../setup/local-machine-config.md) at v0.3.1 with both configurations installed into the same prefix. For a clean build without a local SDK, configure with `-DREDCLAW_P2P_DOWNLOAD=ON` or pass the published development ZIP via `-DREDCLAW_P2P_ARCHIVE=<path>`. Both archive paths enforce the [SHA-256 lock](../../cmake/RedClawP2P.lock.cmake). The SDK ships the video API directly.
 
-```powershell
-$sdk = (Resolve-Path ..\RedClawP2P).Path
-Select-String -LiteralPath "$sdk\out\install\include\rcp2p\peer.h" -SimpleMatch '#define RCP2P_VIDEO_TRACK_V1'
-```
-
-If the installed header lacks the marker, check the SDK source header too. The cloud build uses SDK commit `1db0bb9e85a5d863edbbe05c57ecb2613ce53cd9` and the checked-in [video patch](../../scripts/service/rtp-study/RedClawP2P-v1.patch). Apply it once to a clean SDK checkout at that revision if its source header lacks the marker. Preserve other changes. The following commands leave the branch unchanged.
-
-```powershell
-if ((git -C $sdk rev-parse HEAD) -ne '1db0bb9e85a5d863edbbe05c57ecb2613ce53cd9') { throw 'Check SDK revision' }
-if (git -C $sdk status --porcelain) { throw 'Review SDK changes first' }
-$patch = (Resolve-Path .\scripts\service\rtp-study\RedClawP2P-v1.patch).Path
-git -C $sdk apply --check --unidiff-zero $patch
-if ($LASTEXITCODE) { throw 'SDK patch mismatch' }
-git -C $sdk apply --unidiff-zero $patch
-if ($LASTEXITCODE) { throw 'SDK patch failed' }
-```
-
-Install both SDK configurations to the same prefix as described in the linked guide. Build Desktop with `.\build.ps1 -Configuration Debug -Target redclaw_desktop` and start the Controller normally. No experiment variables are required. Verify `video_track_active=1` while media and control are open on both roles, and `srtp_control_priority=1` on Host. The candidate logs `video_track_requested` separately. Requesting a track alone does not verify the negotiation.
+Build Desktop with `.\build.ps1 -Configuration Debug -Target redclaw_desktop` and start the Controller normally. No experiment variables are required. Verify `video_track_active=1` while media and control are open on both roles, and `srtp_control_priority=1` on Host. The candidate logs `video_track_requested` separately. Requesting a track alone does not verify the negotiation.
 
 In the paired workflow the frozen reference keeps the original explicit flags. Both candidate launch environments omit `REDCLAW_RTP_VIDEO`, `REDCLAW_SRTP_CONTROL_PRIORITY` and `REDCLAW_PROTECTED_BACKPRESSURE`. The workflow sets `REQUIRE_MEDIA_DEFAULTS=1` for the scorer. Older explicit-mode receipts can still be replayed locally to evaluate delivery but cannot satisfy this launch check.
 
 ## Protected R32 and natural R33
 
-On the existing cloud branch, a qualifying push tagged `[rtp-study]` pairs protected SRTP from the fixed R32 source with the current build. Each independent Windows job builds both versions against the same SDK. A role must keep one binary hash throughout each arm. The two arms must differ. The job SHA identifies the harness, and `source_commit` identifies the executable source. Both arms use reliable control priority. Each original network case runs in a fresh session on the same pair. Network rates and durations stay unchanged.
+Choose `paired` in Cloud Windows desktop validation to compare the fixed R32 sender with the current build. The candidate downloads the locked archive. In the disposable R32 checkout the job refreshes only the dependency lock, reuses the candidate ZIP and verifies the staged Debug DLLs against the extracted library. The original `[rtp-study]` push trigger also selects this comparison. Each independent Windows job builds both versions against the same SDK. A role must keep one binary hash throughout each arm. The two arms must differ. The job SHA identifies the harness, and `source_commit` identifies the executable source. Both arms use reliable control priority. Each original network case runs in a fresh session on the same pair. Network rates and durations stay unchanged.
 
 For [R33](../../DECISIONS.md#r33-acceptance), the [communication checker](../../scripts/service/rtp-study/check_communication.py) requires all eight paired network profiles and the scene profile. The [sender audit](../../scripts/service/rtp-study/check_paths.py) verifies actual SRTP, source, H.264, exclusive use and a fixed supply ceiling of 30. Match every presentation to Host encoding and valid RTP reception, then check reliable control and session continuity. A contiguous range of missing parsed packets can pass if fresh playback resumes and progresses in the same session. The Controller must also show newly encoded frames after release while the board is moving. No comparison to a target FPS applies. The independent display-switch check still needs multiple displays.
 

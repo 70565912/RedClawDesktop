@@ -2,6 +2,10 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-21 — Native video SDK
+
+[M06-T01](docs/progress/2026-12-21--p2p-sdk-031.md) pins RedClawP2P 0.3.1 for local and cloud builds and removes the Desktop SDK patch.
+
 ## 2026-12-18 — Windows v0.1.16
 
 [v0.1.16](docs/releases/v0.1.16.md) publishes the native SRTP default, reliable-control priority and single-frame sender admission that passed 9/9 on two Windows runners.

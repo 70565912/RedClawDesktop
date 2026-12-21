@@ -25,7 +25,7 @@ existing one-to-one baseline and a bidirectional cross-network exchange between
 pure C programs built against an SDK installation before switching the desktop
 runtime. See the [SDK extraction and integration design](docs/architecture/standalone-p2p-sdk-plan.md).
 
-Both desktop roles consume the installed SDK for the authenticated WebRTC peer,
+Both desktop roles consume [RedClawP2P 0.3.1](cmake/RedClawP2P.lock.cmake) for the authenticated WebRTC peer,
 online DHT I/O and router mapping. Desktop owns machine-code UI, session policy,
 signaling record selection, media, consent and input. Acceptance on the designated
 remote Host requires real desktop presentation, authorized input and recovery

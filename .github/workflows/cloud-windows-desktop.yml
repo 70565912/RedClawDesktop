@@ -6,13 +6,14 @@ on:
       profile:
         description: Desktop verification profile
         type: choice
-        options: [regression, scenes, loss, network, cap, curve, varying]
+        options: [regression, paired, scenes, loss, network, cap, curve, varying]
         default: regression
   push:
     branches:
       - cursor/cloud-agent-1796806557052-06f09
     paths:
       - .github/workflows/cloud-windows-desktop.yml
+      - cmake/RedClawP2P.lock.cmake
       - scripts/service/rtp-study/**
       - src/net/src/video_rtp.cpp
       - tests/net/rtp_video_integration_tests.cpp
@@ -34,10 +35,10 @@ permissions:
   actions: read
 
 env:
-  RTP_STUDY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[rtp-study]') && '1' || '0' }}
+  RTP_STUDY: ${{ (inputs.profile == 'paired' || (github.event_name == 'push' && contains(github.event.head_commit.message, '[rtp-study]'))) && '1' || '0' }}
   R32_COMMIT: f5ab9f6550abdd6dfb4e14e5dcc565f34f6ef6a6
   # Each reference and each replay gets a fresh peer session on the same two builds.
-  DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression') && 'cap ref1100 ref840 ref1000 curve curve2 curve3 varying scenes' || inputs.profile }}
+  DESKTOP_PROFILES: ${{ (github.event_name == 'push' || inputs.profile == 'regression' || inputs.profile == 'paired') && 'cap ref1100 ref840 ref1000 curve curve2 curve3 varying scenes' || inputs.profile }}
   # Extra pairs are recorded separately from the unchanged acceptance list.
   NAVIGATION_PROFILES: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[navigation-study]') && 'overview' || '' }}
 
@@ -103,7 +104,7 @@ jobs:
     runs-on: windows-2022
     # Two complete arms require 77.6 minutes of observation alone. Allow
     # cold SDK + FFmpeg builds without shortening a single fixture or gate.
-    timeout-minutes: ${{ contains(github.event.head_commit.message, '[rtp-study]') && 300 || 90 }}
+    timeout-minutes: ${{ (inputs.profile == 'paired' || contains(github.event.head_commit.message, '[rtp-study]')) && 300 || 90 }}
     strategy:
       fail-fast: false
       matrix:
@@ -142,47 +143,15 @@ jobs:
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           "VCPKG_ROOT=$env:GITHUB_WORKSPACE\vcpkg" >> $env:GITHUB_ENV
           "commit=$baseline" >> $env:GITHUB_OUTPUT
-          $variant = if ($env:RTP_STUDY -eq '1') { "-rtp-sdk-1db0bb9-$env:ImageVersion" } else { '' }
-          "variant=$variant" >> $env:GITHUB_OUTPUT
 
       - name: Restore vcpkg binary cache
         id: vcpkg_cache
         uses: actions/cache/restore@v4
         with:
           path: build/vcpkg-binary-cache
-          key: ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}${{ steps.vcpkg.outputs.variant }}
+          key: ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
           restore-keys: |
             ${{ runner.os }}-vcpkg-${{ steps.vcpkg.outputs.commit }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'vcpkg-overlays/**') }}
-
-      - name: Check out the pinned video SDK source
-        if: env.RTP_STUDY == '1'
-        uses: actions/checkout@v4
-        with:
-          repository: 70565912/RedClawP2P
-          ref: 1db0bb9e85a5d863edbbe05c57ecb2613ce53cd9
-          path: build/p2p-source
-          persist-credentials: false
-
-      - name: Build the same native media SDK for both transports
-        if: env.RTP_STUDY == '1'
-        shell: pwsh
-        run: |
-          $patch = Join-Path $env:RUNNER_TEMP 'video.patch'
-          $source = Get-Content scripts/service/rtp-study/RedClawP2P-v1.patch -Raw
-          [IO.File]::WriteAllText($patch, ($source -replace "\r\n", "`n"))
-          git -C build/p2p-source apply --index --unidiff-zero $patch
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cmake -S build/p2p-source -B build/p2p-build -G "Visual Studio 17 2022" -A x64 "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" -DVCPKG_TARGET_TRIPLET=x64-windows
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          # Visual Studio generates all four desktop configurations. The SDK
-          # maps MinSizeRel and RelWithDebInfo to its Release import library.
-          foreach ($config in 'Debug','Release') {
-            cmake --build build/p2p-build --config $config --target p2p --parallel 4
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            cmake --install build/p2p-build --config $config --prefix "$env:GITHUB_WORKSPACE/build/p2p-install"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          exit $LASTEXITCODE
 
       - name: Configure the pinned SDK and GUI build
         shell: pwsh
@@ -194,11 +163,7 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $env:QT_ROOT_DIR 'bin/windeployqt.exe'))) {
             throw 'The Qt deployment tool was not installed.'
           }
-          $sdk = @('-DREDCLAW_P2P_DOWNLOAD=ON')
-          if ($env:RTP_STUDY -eq '1') {
-            $sdk = @('-DREDCLAW_P2P_DOWNLOAD=OFF', "-DRedClawP2P_DIR=$env:GITHUB_WORKSPACE/build/p2p-install/lib/cmake/RedClawP2P")
-          }
-          cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" @sdk -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
+          cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" -DREDCLAW_P2P_DOWNLOAD=ON -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
           exit $LASTEXITCODE
 
       - name: Save configured dependencies
@@ -223,7 +188,12 @@ jobs:
         run: |
           if ((git rev-parse HEAD) -ne $env:R32_COMMIT) { throw 'Unexpected reference source' }
           $qtDir = Join-Path $env:QT_ROOT_DIR 'lib/cmake/Qt6'
-          cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" -DREDCLAW_P2P_DOWNLOAD=OFF "-DRedClawP2P_DIR=$env:GITHUB_WORKSPACE/build/p2p-install/lib/cmake/RedClawP2P" -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
+          # R32 requests an EXACT version. Change only its dependency lock in
+          # this disposable checkout and reverify the same archive against it.
+          $archives = @(Get-ChildItem -LiteralPath "$env:GITHUB_WORKSPACE/build/vs2022-x64/_deps/downloads" -File -Filter 'RedClawP2P-*-win-x64-devel.zip')
+          if ($archives.Count -ne 1) { throw 'Expected one verified SDK archive' }
+          Copy-Item -LiteralPath "$env:GITHUB_WORKSPACE/cmake/RedClawP2P.lock.cmake" -Destination cmake/RedClawP2P.lock.cmake
+          cmake --preset vs2022-x64 "-DQt6_DIR=$qtDir" "-DREDCLAW_P2P_ARCHIVE=$($archives[0].FullName)" -DREDCLAW_P2P_DOWNLOAD=OFF -DBUILD_TESTING=ON -DREDCLAW_TESTS_IN_DEFAULT_BUILD=OFF
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\build.ps1 -SkipConfigure -Configuration Debug -Target redclaw_desktop -DebugBuildPreset debug -Parallel 4
           exit $LASTEXITCODE
@@ -234,8 +204,28 @@ jobs:
           .\build.ps1 -SkipConfigure -Configuration Debug -Target redclaw_desktop -DebugBuildPreset debug -Parallel 4
           exit $LASTEXITCODE
 
+      - name: Verify staged SDK matches the locked archive
+        shell: pwsh
+        run: |
+          $dll = 'redclaw_p2p-1d.dll'
+          $installed = @(Get-Item -Path "build/vs2022-x64/_deps/RedClawP2P/*/bin/Debug/$dll")
+          if ($installed.Count -ne 1) { throw 'Expected one extracted SDK runtime' }
+          $expected = (Get-FileHash -LiteralPath $installed[0].FullName).Hash
+          $prefix = $installed[0].Directory.Parent.Parent.FullName
+          $manifest = Get-Content -LiteralPath "$prefix/share/RedClawP2P/RELEASE-MANIFEST.json" -Raw | ConvertFrom-Json
+          if ($manifest.runtime_sha256."bin/Debug/$dll" -ne $expected) { throw 'SDK manifest mismatch' }
+          if (-not (Select-String -LiteralPath "$prefix/include/rcp2p/peer.h" -Pattern '^#define RCP2P_VIDEO_TRACK_V1 1$' -Quiet)) {
+            throw 'SDK header lacks native video support'
+          }
+          Write-Host "SDK $($manifest.version) from $($manifest.source_commit)"
+          $dirs = @('release/Debug')
+          if ($env:RTP_STUDY -eq '1') { $dirs += 'r32/release/Debug' }
+          foreach ($dir in $dirs) {
+            if ((Get-FileHash -LiteralPath "$dir/$dll").Hash -ne $expected) { throw "SDK mismatch in $dir" }
+          }
+          Write-Host "Verified Debug SDK SHA-256 $expected"
+
       - name: Require H264 and HEVC over authenticated SRTP before pairing
-        if: env.RTP_STUDY == '1'
         shell: pwsh
         run: |
           cmake --build --preset debug --target redclaw_rtp_video_integration_tests --parallel 4

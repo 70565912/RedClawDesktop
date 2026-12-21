@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-21 — M06-T01 SDK 0.3.1
+
+The [native video C API](../progress/2026-12-21--p2p-sdk-031.md) now ships in the SDK. Desktop checks the release ZIP digest and compares the staged Debug DLL with the extracted SDK in the Windows desktop workflow.
+
 ## 2026-12-18 — Windows v0.1.16
 
 Publish the mainline desktop since v0.1.15 as a Windows x64 Developer Preview. Video-track builds request native RTP/SRTP, the Host keeps reliable control ahead of video, and an idle sender admits only the latest picture. See [v0.1.16](../releases/v0.1.16.md).

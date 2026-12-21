@@ -1,6 +1,6 @@
 # Module Kanban
 
-Updated: 2026-12-18
+Updated: 2026-12-21
 
 [M06-T01 · Native defaults](../progress/2026-12-14--frame-rate-model.md#native-default) requires negotiated media and priority evidence without environment overrides on the candidate.
 
@@ -103,7 +103,9 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 
 ## M06 Session
 
-Updated: 2026-12-18
+Updated: 2026-12-21
+
+[M06-T01](../progress/2026-12-21--p2p-sdk-031.md) uses the same SDK 0.3.1 archive for both Windows comparison builds.
 
 [R33](../progress/2026-12-14--frame-rate-model.md#natural-r33) passed same-session recovery after 11/11 reception gaps and 8/8 releases. The archive contains 38,798 matched presentations and 1,313 complete control exchanges.
 

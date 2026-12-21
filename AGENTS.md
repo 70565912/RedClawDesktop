@@ -134,7 +134,7 @@ RedClawDesktop 是面向开发者远程接入自己开发机的 Windows-first �
 
 - 安装前缀：`F:\RedClawP2P\out\install`。Debug 运行库在 `bin\Debug`，Release 运行库在 `bin`。
 - 未跟踪的 `CMakeUserPresets.json` 里，`RedClawP2P_DIR` 指向 `F:/RedClawP2P/out/install/lib/cmake/RedClawP2P`。
-- `REDCLAW_P2P_DOWNLOAD` 保持 `OFF`。版本锁仍是 [cmake/RedClawP2P.lock.cmake](cmake/RedClawP2P.lock.cmake) 里的 0.3.0。
+- `REDCLAW_P2P_DOWNLOAD` 保持 `OFF`。版本锁见 [cmake/RedClawP2P.lock.cmake](cmake/RedClawP2P.lock.cmake)，当前为 0.3.1。
 - vcpkg 使用 `E:\SDK\vcpkg`。
 - SDK 源码变化后，在 `F:\RedClawP2P` 把 Debug 和 Release 安装到同一个 `out\install`，再配置桌面工程。不要把 `RedClawDesktop\local` 下的旧 SDK 快照当作当前依赖。
 
