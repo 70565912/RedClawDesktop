@@ -842,10 +842,126 @@ TEST(AdaptiveController, ApplicationLimitedLocalBackpressureNeverDrainsBelowDema
     EXPECT_GE(d.in_flight_limit_bytes, 16384U);
 }
 
-TEST(AdaptiveController, NetworkCongestionStillDrainsBelowFloorAndFloorRestoresAfterHold) {
+void advance_receipt(MediaCongestionSample& sample) {
+    auto& t = sample.transport;
+    ++t.feedback_sample_id;
+    t.matched_feedback_id = t.feedback_sample_id;
+    t.rate_revision = sample.rate_revision;
+    t.last_feedback_host_us = sample.now_steady_ms * 1000;
+    t.latest_acknowledged_sequence += 12;
+    t.serviced_sequence = t.latest_acknowledged_sequence;
+}
+
+TEST(AdaptiveController, Incident135145DoesNotMultiplyOneHoleAcrossRollingFeedback) {
+    MediaCongestionController controller;
+    auto s = hevc_application_limited_sample(3762);
+    s.encoder_target_bitrate_kbps = 3010;
+    s.transport.application_limited = false;
+    s.transport.delivery_rate_valid = true;
+    s.rate_revision = s.source_revision = 5;
+    s.transport.feedback_interval_us = 100000;
+    s.transport.feedback_round_trip_us = 126061;
+    // Observed per-second values. Intervening ACKs model the same hole
+    // persisting in the 500 ms window, not additional packet losses.
+    const unsigned rtt[] = {2, 3, 7, 7, 2, 7, 7, 6};
+    const unsigned queue[] = {15, 17, 15, 25, 31, 68, 30, 26};
+    for (unsigned i = 0; i < 8; ++i) {
+        s.now_steady_ms = 1000 + i * 1000;
+        s.rtt_ack_steady_ms = s.now_steady_ms;
+        ++s.rtt_sample_id;
+        s.rtt_queue_delay_ms = rtt[i];
+        s.transport.queue_delay_ms = queue[i];
+        s.transport.delivery_bitrate_kbps = i == 3 || i == 4 ? 577 : 3100;
+        s.transport.lost_packets = i >= 3 ? 27 : 20;
+        s.transport.loss_per_mille = i == 3 ? 118 : 0;
+        advance_receipt(s);
+        auto d = controller.update(s);
+        if (i == 3) {
+            for (int ack = 0; ack < 4; ++ack) {
+                s.now_steady_ms += 100;
+                advance_receipt(s);
+                d = controller.on_feedback(s.transport, s.demand, s.now_steady_ms);
+                EXPECT_EQ(d.backoff_count, 0U);
+            }
+            EXPECT_GT(d.ack_clock_until_us, s.now_steady_ms * 1000);
+        }
+        EXPECT_EQ(d.backoff_count, 0U);
+        EXPECT_EQ(d.pacing_bitrate_kbps, 3762U);
+    }
+    s.transport.matched_feedback_id = 0;
+    EXPECT_EQ(controller.update(s).ack_clock_until_us, 0U);
+}
+
+TEST(AdaptiveController, DistinctLossBurstsStillDrain) {
+    MediaCongestionController controller;
+    auto s = hevc_application_limited_sample(3762);
+    s.transport.application_limited = false;
+    s.transport.delivery_rate_valid = true;
+    s.transport.delivery_bitrate_kbps = 580;
+    s.transport.loss_per_mille = 118;
+    s.rate_revision = 5;
+    for (unsigned i = 1; i <= 3; ++i) {
+        s.now_steady_ms += 120;
+        ++s.transport.lost_packets;
+        advance_receipt(s);
+        const auto d = controller.update(s);
+        EXPECT_EQ(d.backoff, i == 3);
+        EXPECT_EQ(d.ack_clock_until_us, 0U);
+    }
+}
+
+TEST(AdaptiveController, AlternatingLossAndSuccessfulBatchesStillDrain) {
+    MediaCongestionController controller;
+    auto s = hevc_application_limited_sample(3762);
+    s.transport.application_limited = false;
+    s.transport.delivery_rate_valid = true;
+    s.transport.delivery_bitrate_kbps = 580;
+    s.transport.loss_per_mille = 118;
+    s.rate_revision = 5;
+    for (unsigned i = 0; i < 6; ++i) {
+        s.now_steady_ms += 80;
+        s.rtt_ack_steady_ms = s.now_steady_ms;
+        ++s.rtt_sample_id;
+        s.transport.lost_packets = 1 + i / 2;
+        advance_receipt(s);
+        const auto d = controller.update(s);
+        EXPECT_EQ(d.backoff_count, i >= 4 ? 1U : 0U);
+        if (i >= 2) {
+            EXPECT_EQ(d.ack_clock_until_us, 0U);
+        }
+    }
+}
+
+TEST(AdaptiveController, LateSnapshotCannotReopenAckClockOrRenewDeadline) {
+    MediaCongestionController controller;
+    auto s = hevc_application_limited_sample(3762);
+    s.rate_revision = 5;
+    for (int i = 0; i < 3; ++i) {
+        s.now_steady_ms += 80;
+        s.rtt_ack_steady_ms = s.now_steady_ms;
+        ++s.rtt_sample_id;
+        advance_receipt(s);
+        controller.update(s);
+    }
+    const auto deadline = controller.update(s).ack_clock_until_us;
+    ASSERT_GT(deadline, 0U);
+    s.transport.feedback_round_trip_us *= 3;
+    EXPECT_EQ(controller.update(s).ack_clock_until_us, deadline);
+    auto newer = s;
+    newer.now_steady_ms += 10;
+    advance_receipt(newer);
+    newer.transport.queue_delay_ms = 120;
+    auto d = controller.on_feedback(newer.transport, newer.demand, newer.now_steady_ms);
+    EXPECT_EQ(d.ack_clock_until_us, 0U);
+    EXPECT_EQ(controller.update(s).decision_revision, d.decision_revision);
+    EXPECT_EQ(controller.update(s).ack_clock_until_us, 0U);
+}
+
+TEST(AdaptiveController, NetworkDrainRestoresOnTwoFreshReceiptsWithoutTimedHold) {
     MediaCongestionController controller;
     const auto floor_kbps = resolve_media_pacing_floor_kbps(2664, 3196);
     auto s = hevc_application_limited_sample(floor_kbps);
+    s.rate_revision = 5;
     s.transport.application_limited = false;
     s.transport.delivery_rate_valid = true;
     s.transport.delivery_bitrate_kbps = floor_kbps;
@@ -869,19 +985,21 @@ TEST(AdaptiveController, NetworkCongestionStillDrainsBelowFloorAndFloorRestoresA
     const auto drained = d.pacing_bitrate_kbps;
     const auto drain_ms = s.now_steady_ms;
 
-    // Pressure clears but feedback becomes application-limited, so no probe
-    // can run. The cap stays drained during the hold, then returns to the floor.
     s.transport.queue_delay_ms = 0;
     s.transport.application_limited = true;
     s.transport.delivery_rate_valid = false;
     s.transport.delivery_bitrate_kbps = 0;
-    s.now_steady_ms = drain_ms + 500;
-    ++s.transport.feedback_sample_id;
-    d = controller.update(s);
-    EXPECT_EQ(d.pacing_bitrate_kbps, drained);
-    s.now_steady_ms = drain_ms + 2500;
-    ++s.transport.feedback_sample_id;
-    d = controller.update(s);
+    for (unsigned i = 1; i <= 3; ++i) {
+        s.now_steady_ms = drain_ms + 100 * i;
+        s.rtt_ack_steady_ms = s.now_steady_ms;
+        ++s.rtt_sample_id;
+        advance_receipt(s);
+        d = controller.update(s);
+        if (i < 3) {
+            EXPECT_EQ(d.pacing_bitrate_kbps, drained);
+            EXPECT_EQ(controller.update(s).pacing_bitrate_kbps, drained);
+        }
+    }
     EXPECT_EQ(d.pacing_bitrate_kbps, floor_kbps);
     EXPECT_EQ(d.cap_reason, "demand_floor_restored");
 }
@@ -993,6 +1111,11 @@ TEST(AdaptiveController, SevereQueueAndAckStallReserveMediaHeadroomForControl) {
     sample.now_steady_ms += 2500;
     ++sample.rtt_sample_id;
     sample.rtt_ack_steady_ms = sample.now_steady_ms;
+    EXPECT_EQ(controller.update(sample).pacing_bitrate_kbps, 128U);
+    advance_receipt(sample);
+    EXPECT_EQ(controller.update(sample).pacing_bitrate_kbps, 128U);
+    sample.now_steady_ms += 100;
+    advance_receipt(sample);
     EXPECT_GT(controller.update(sample).pacing_bitrate_kbps, 128U);
 }
 

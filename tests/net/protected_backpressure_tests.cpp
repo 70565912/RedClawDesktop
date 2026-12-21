@@ -342,6 +342,70 @@ TEST(NativeExit, OldRateReceiptRetiresOnlyMatchedDebt) {
     EXPECT_EQ(estimator.snapshot(3100000, 29).serviced_sequence, 0U);
 }
 
+TEST(NativeExit, RecoveryUsesAckCreditButStopsAtTheFlightLimit) {
+    if (protected_backpressure_enabled()) {
+        GTEST_SKIP() << "Native track only";
+    }
+    MediaCongestionDecision policy;
+    policy.pacing_bitrate_kbps = 512;
+    policy.decision_revision = 1;
+    policy.in_flight_limit_bytes = 4800;
+    policy.ack_clock_until_us = UINT64_MAX;
+    policy.ack_rate_revision = 1;
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool complete = false;
+    std::size_t bytes = 0;
+    std::uint64_t last_sequence = 0;
+    DesktopMediaSendPacer pacer;
+    ASSERT_TRUE(pacer.start(
+        [](std::span<const std::uint8_t>) { return MediaPacerSendResult{.accepted = true}; },
+        [] { return MediaPacerTransportState{.open = true}; },
+        [&](const SentMediaTransportPacket& packet) {
+            std::lock_guard lock(mutex);
+            bytes += packet.wire_bytes;
+            last_sequence = packet.transport_sequence;
+            cv.notify_one();
+        },
+        [&](const MediaPacerFrameEvent& event) {
+            std::lock_guard lock(mutex);
+            complete = event.type == MediaPacerFrameEventType::kSent;
+            cv.notify_one();
+        }));
+    pacer.update_policy(policy, 10, 0);
+    auto frame = make_frame(22500);
+    frame.native_rtp = true;
+    frame.recovery_frame = true;
+    frame.capture_region_revision = 1;
+    frame.payload[0] = frame.payload[1] = 0;
+    frame.payload[2] = 1;
+    frame.payload[3] = 0x65;
+    ASSERT_TRUE(pacer.submit(std::move(frame)));
+
+    std::unique_lock lock(mutex);
+    for (int i = 0; i < 8 && !complete; ++i) {
+        ASSERT_TRUE(cv.wait_for(lock, 1s, [&] {
+            return complete || bytes + 1200 > policy.in_flight_limit_bytes;
+        }));
+        if (i == 0) {
+            const auto submitted = last_sequence;
+            EXPECT_FALSE(cv.wait_for(lock, 30ms, [&] { return last_sequence != submitted; }));
+        }
+        EXPECT_LE(bytes, policy.in_flight_limit_bytes);
+        MediaTransportEstimate receipt;
+        receipt.serviced_sequence = last_sequence;
+        bytes = 0;
+        lock.unlock();
+        pacer.update_policy(policy, 10, 0, &receipt);
+        lock.lock();
+    }
+    EXPECT_TRUE(complete);
+    EXPECT_GT(last_sequence, 16U);
+    lock.unlock();
+    pacer.stop();
+    EXPECT_EQ(pacer.telemetry().token_wait_total_us, 0U);
+}
+
 TEST(NativeExit, UsesTrackWithUnmodifiedCadence) {
     if (protected_backpressure_enabled()) {
         GTEST_SKIP() << "The R30 cadence experiment has its own queue test";

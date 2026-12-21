@@ -2,6 +2,18 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-21 — Continuous input during RTP loss
+
+[M06-T01 · R35](docs/progress/2026-12-14--frame-rate-model.md#r35-cloud) verified all 962 continuous presses at the Host window, including 143 during video stalls, and resumed control after lease expiry with one Start.
+
+## 2026-12-21 — Cloud RTP and application input
+
+[M06-T01 · R34](docs/progress/2026-12-14--frame-rate-model.md#r34-cloud) passed on two Windows runners using SDK 0.3.1 with six visible recoveries and eight application key pairs across one Start and one lease expiry.
+
+## 2026-12-21 — Paired RTP fault logs
+
+[M06-T01 · R34](docs/progress/2026-12-14--frame-rate-model.md#rtp-r34) recovered six reordered frames and six single losses with continued presentation in the same session, and the [input review](docs/progress/2026-12-14--frame-rate-model.md#r34-input-review) traced the final rejected key to test shutdown.
+
 ## 2026-12-21 — Native video SDK
 
 [M06-T01](docs/progress/2026-12-21--p2p-sdk-031.md) pins RedClawP2P 0.3.1 for local and cloud builds and removes the Desktop SDK patch.

@@ -483,11 +483,21 @@ struct DesktopMediaSendPacer::Impl {
                         && recovery_probe.phase == MediaRecoveryProbePhase::kProbing
                         && recovery_probe.baseline_rate_kbps != 0
                     ? recovery_probe.baseline_rate_kbps : telemetry.pacing_bitrate_kbps;
+                // SRTP has no SDK send queue. On a healthy path return
+                // service credit directly, bounded across frame boundaries.
+                // No credit bypasses control priority or either flight limit.
+                const std::size_t burst = frame.recovery_frame ? 32 * 1024 : 16 * 1024;
+                const bool ack_clocked = frame.native_rtp
+                    && policy.ack_rate_revision == frame.rate_revision
+                    && now_us < policy.ack_clock_until_us
+                    && recovery_probe.phase != MediaRecoveryProbePhase::kProbing
+                    && egress.outstanding() + wire_bytes <= burst;
                 budget.update_rate(effective_rate_kbps, now_us);
-                const auto token_delay_us = budget.delay_until_available_us(wire_bytes, now_us);
+                const auto token_delay_us = ack_clocked ? 0
+                    : budget.delay_until_available_us(wire_bytes, now_us);
                 auto delay_us = token_delay_us;
                 const auto retry_us = guard_egress ? egress.retry_at_us(wire_bytes) : 0;
-                if (guard_egress) {
+                if (guard_egress && !ack_clocked) {
                     delay_us = std::max(delay_us, egress.spacing_delay_us(now_us, effective_rate_kbps));
                 }
                 const bool in_flight_available = retry_us <= now_us
@@ -496,7 +506,7 @@ struct DesktopMediaSendPacer::Impl {
                     && transport_state.buffered_amount + wire_bytes
                         <= telemetry.buffered_limit_bytes;
                 if (delay_us == 0 && in_flight_available && buffered_available
-                    && budget.consume(wire_bytes, now_us)) {
+                    && (budget.consume(wire_bytes, now_us) || ack_clocked)) {
                     transport_sequence = ++next_transport_sequence;
                     telemetry.in_flight_bytes += wire_bytes;
                     if (probe_generation != 0) {

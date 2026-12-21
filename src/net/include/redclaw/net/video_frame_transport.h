@@ -211,7 +211,8 @@ public:
     bool record(
         std::uint64_t transport_sequence,
         std::uint64_t receiver_steady_us,
-        std::uint64_t observed_rate_revision);
+        std::uint64_t observed_rate_revision,
+        bool native_rtp = false);
     [[nodiscard]] bool feedback_due(std::uint64_t receiver_steady_us) const;
     [[nodiscard]] std::optional<MediaTransportFeedbackBatch> take_feedback(
         std::uint64_t receiver_steady_us);
@@ -366,7 +367,7 @@ struct MediaCongestionSample {
     // Demand-derived lower bound for the pacing cap (see
     // resolve_media_pacing_floor_kbps). 0 disables the floor. Only network
     // evidence (queue, loss, RTT) may drain the cap below it, and it is
-    // restored after a hold once that pressure has cleared.
+    // restored on fresh delivery once that pressure has cleared.
     std::uint32_t pacing_floor_kbps = 0;
     std::uint32_t smoothed_rtt_ms = 0;
     std::uint32_t rtt_queue_delay_ms = 0;
@@ -452,6 +453,10 @@ struct MediaCongestionDecision {
     std::string cap_reason;
     std::string reason;
     RttRecoveryObservation rtt_recovery;
+    // Native packets may use returned service credit until this monotonic
+    // deadline. Both fields are zero on pressure, old receipts and probes.
+    std::uint64_t ack_clock_until_us = 0;
+    std::uint64_t ack_rate_revision = 0;
     std::uint32_t wire_bytes_per_frame = 0;
 };
 
@@ -491,7 +496,7 @@ private:
     std::uint32_t rtt_pressure_rounds_ = 0;
     std::uint32_t media_queue_pressure_rounds_ = 0;
     std::uint32_t pacing_bitrate_kbps_ = 0;
-    std::uint32_t consecutive_loss_windows_ = 0;
+    std::array<std::uint64_t, 3> loss_events_us_{};
     std::uint64_t probe_count_ = 0;
     std::uint64_t backoff_count_ = 0;
     std::uint64_t periodic_ack_id_ = 0, periodic_rtt_id_ = 0;
@@ -515,7 +520,9 @@ private:
     std::uint32_t recovery_probe_original_rate_ = 0;
     std::uint32_t frame_wire_bytes_ = 0;
     std::uint64_t last_backoff_sample_ms_ = 0;
-    std::uint64_t last_network_drain_ms_ = 0;
+    std::uint64_t last_lost_packets_ = 0;
+    std::uint64_t last_serviced_sequence_ = 0;
+    std::uint32_t clean_receipts_needed_ = 0;
     enum class PressureBackoff { kNone, kLocal, kNetwork };
     PressureBackoff pressure_backoff_ = PressureBackoff::kNone;
     bool protecting_control_path_ = false;

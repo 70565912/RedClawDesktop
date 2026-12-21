@@ -2,6 +2,10 @@
 
 Updated: 2026-12-21
 
+[M06-T01 · R35](../progress/2026-12-14--frame-rate-model.md#r35-cloud) passed cloud random loss, three seven-packet bursts and continuous application input. Retain the repeated loss of recovery frames as a follow-up.
+
+[M06-T01 · R34](../progress/2026-12-14--frame-rate-model.md#r34-cloud) passed focused cloud video and application input verification on SDK 0.3.1. Independent transport impairment and the full R33 matrix remain separate.
+
 [M06-T01 · Native defaults](../progress/2026-12-14--frame-rate-model.md#native-default) requires negotiated media and priority evidence without environment overrides on the candidate.
 
 [M06-T01 · R33](../progress/2026-12-14--frame-rate-model.md#natural-r33) passed paired H.264 communication and recovery in all nine cases. Retain packet and latency observations separately from release qualification.
@@ -104,6 +108,10 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 ## M06 Session
 
 Updated: 2026-12-21
+
+[R35](../progress/2026-12-14--frame-rate-model.md#r35-cloud) verified 143/143 application presses during 43 stalls. A damaged first recovery IDR coincided with each of the four recoveries above 500 ms. Bidirectional transport impairment remains untested.
+
+[R34 paired observations](../progress/2026-12-14--frame-rate-model.md#rtp-r34) cover bounded RTP reordering, ACK accounting and independent frame recovery. Two local sequences produced 5,173 verified GUI presentations. The [cloud follow-up](../progress/2026-12-14--frame-rate-model.md#r34-cloud) verified 1,345 presentations and eight window key pairs after a single Start, including three after isolated receive-side drops and one after lease expiry.
 
 [M06-T01](../progress/2026-12-21--p2p-sdk-031.md) uses the same SDK 0.3.1 archive for both Windows comparison builds.
 

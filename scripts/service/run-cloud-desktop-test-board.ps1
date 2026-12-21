@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Directory)
+param([Parameter(Mandatory)][string]$Directory, [switch]$WeakKeys)
 
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -22,6 +22,13 @@ public sealed class RedClawCloudBoard : Form {
     private Keys lastReleased;
     public int StaticPaints { get; private set; }
 
+    public bool WeakKeys { get; set; }
+    private int releases;
+
+    private bool Counted(Keys key) {
+        return WeakKeys && (int)key >= (int)Keys.F13 && (int)key <= (int)Keys.F22;
+    }
+
     public RedClawCloudBoard(Screen screen, int display, string events) {
         this.display = display;
         this.events = events;
@@ -36,14 +43,15 @@ public sealed class RedClawCloudBoard : Form {
         DoubleBuffered = true;
 
         KeyDown += (sender, args) => {
-            if (args.KeyCode == Keys.F23 || args.KeyCode == Keys.F24) {
+            if (args.KeyCode == Keys.F23 || args.KeyCode == Keys.F24 || Counted(args.KeyCode)) {
                 Record(args.KeyCode.ToString() + "_down", Point.Empty);
                 args.Handled = true;
             }
         };
         KeyUp += (sender, args) => {
-            if (args.KeyCode == Keys.F23 || args.KeyCode == Keys.F24) {
+            if (args.KeyCode == Keys.F23 || args.KeyCode == Keys.F24 || Counted(args.KeyCode)) {
                 Record(args.KeyCode.ToString() + "_up", Point.Empty);
+                if (Counted(args.KeyCode)) releases++;
                 lastReleased = args.KeyCode;
                 Invalidate();
                 args.Handled = true;
@@ -57,8 +65,10 @@ public sealed class RedClawCloudBoard : Form {
     }
 
     private void Record(string kind, Point point) {
+        long ticks = System.Diagnostics.Stopwatch.GetTimestamp();
+        long us = (long)(ticks * 1000000.0 / System.Diagnostics.Stopwatch.Frequency);
         File.AppendAllText(events, DateTimeOffset.UtcNow.ToString("o") + " " + kind + " display=" + display
-            + " x=" + point.X + " y=" + point.Y + Environment.NewLine);
+            + " steady_us=" + us + " x=" + point.X + " y=" + point.Y + Environment.NewLine);
     }
 
     public void Tick(string nextMode) {
@@ -105,6 +115,14 @@ public sealed class RedClawCloudBoard : Form {
             g.FillRectangle(lastReleased == Keys.F23 ? Brushes.Blue : Brushes.Red,
                 (left + right) / 2 - 20, top + 15, 68, 30);
         }
+        if (WeakKeys) {
+            // The complementary half detects unreadable or partially updated strips.
+            for (int i = 0; i < 22; ++i) {
+                bool white = ((releases >> (i % 11)) & 1) != 0;
+                g.FillRectangle(white != (i >= 11) ? Brushes.White : Brushes.Black,
+                    left + 96 + i * 20, top + 262, 20, 20);
+            }
+        }
         if (mode != "motion") {
             StaticPaints++;
             return;
@@ -131,6 +149,7 @@ $forms = @()
 $primary = $null
 foreach ($screen in ([Windows.Forms.Screen]::AllScreens | Sort-Object Primary -Descending)) {
     $form = [RedClawCloudBoard]::new($screen, $forms.Count + 1, $eventsPath)
+    $form.WeakKeys = [bool]$WeakKeys
     $form.Show()
     $forms += $form
     if ($screen.Primary) { $primary = $form }
