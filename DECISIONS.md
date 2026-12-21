@@ -220,6 +220,12 @@ The December 8 capture budget limits ordinary full-frame acquisition to 30 FPS i
 
 ## D17 — Independent SDK with a C ABI
 
+2026-12-21 — Use the published RedClawP2P 0.3.1 C ABI 1 for native video.
+Desktop pins the development archive and SHA-256. Both Windows comparison
+builds use that archive, with only the dependency lock refreshed in the
+temporary R32 checkout. SDK implementation changes belong in RedClawP2P.
+[Integration record](docs/progress/2026-12-21--p2p-sdk-031.md).
+
 Ryan selected an independently maintained C++20 networking SDK with a pure C
 interface. Its first deliverable extracts the authenticated one-to-one DHT/ICE
 data path. Two C consumers must exchange binary data across different networks

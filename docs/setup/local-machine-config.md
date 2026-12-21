@@ -18,7 +18,7 @@ Use `CMakeUserPresets.json`, the process environment, or IDE-local settings for 
 
 ## P2P SDK and vcpkg
 
-The SDK source is the sibling repository `F:\RedClawP2P`. Desktop consumes the prefix installed from that source, not the source tree and not a snapshot under `RedClawDesktop\local`.
+Use [RedClawP2P v0.3.1](https://github.com/70565912/RedClawP2P/releases/tag/v0.3.1) with native video support. The SDK source is the sibling repository `F:\RedClawP2P`. Desktop consumes the prefix installed from that source, not the source tree and not a snapshot under `RedClawDesktop\local`.
 
 | Use | Path |
 | --- | --- |

@@ -1,6 +1,10 @@
 # Project State
 
-Updated: 2026-12-18
+Updated: 2026-12-21
+
+## M06-T01 SDK integration
+
+[RedClawP2P 0.3.1](../progress/2026-12-21--p2p-sdk-031.md) supplies native video directly. Verify the installed package or use the locked development ZIP for new builds.
 
 ## M06-T01 natural sender and H.264 communication
 
