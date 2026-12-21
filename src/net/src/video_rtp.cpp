@@ -153,6 +153,137 @@ bool VideoRtpPlan::serialize(
     return true;
 }
 
+void VideoRtpInbox::reset() {
+    pending_.clear();
+    next_ = 0;
+    revision_ = 0;
+    feedback_us_ = 0;
+    gap_since_us_ = 0;
+}
+
+void VideoRtpInbox::deliver(
+    Bytes packet,
+    VideoRtpReceipt receipt,
+    const Sink& sink) {
+    next_ = receipt.sequence + 1;
+    if (receipt.rate_revision) {
+        revision_ = receipt.rate_revision;
+    }
+    // Continuations carry only a 16-bit sequence. A lost first fragment
+    // cannot establish a *new* revision. Keep the last observed one instead.
+    receipt.rate_revision = revision_;
+    feedback_us_ = std::max(feedback_us_, receipt.arrival_us);
+    receipt.feedback_us = feedback_us_;
+    sink(packet, receipt);
+}
+
+void VideoRtpInbox::drain(const Sink& sink) {
+    while (!pending_.empty() && pending_.begin()->first == next_) {
+        auto node = pending_.extract(pending_.begin());
+        deliver(node.mapped().bytes, node.mapped().receipt, sink);
+    }
+    gap_since_us_ = 0;
+    for (const auto& entry : pending_) {
+        const auto arrival = entry.second.receipt.arrival_us;
+        if (!gap_since_us_ || arrival < gap_since_us_) {
+            gap_since_us_ = arrival;
+        }
+    }
+}
+
+void VideoRtpInbox::expire(std::uint64_t now_us, const Sink& sink) {
+    if (!next_ && gap_since_us_ && now_us >= gap_since_us_ && now_us - gap_since_us_ >= kWaitUs) {
+        reset();
+        return;
+    }
+    while (gap_since_us_ && now_us >= gap_since_us_ && now_us - gap_since_us_ >= kWaitUs) {
+        next_ = pending_.begin()->first;
+        drain(sink);
+    }
+}
+
+void VideoRtpInbox::push(
+    Bytes packet,
+    std::uint64_t arrival_us,
+    const Sink& sink) {
+    if (!arrival_us || packet.size() <= 12 || packet.size() > kMaxPacket
+        || get(packet, 8, 4) != kSsrc || (packet[0] != 0x90 && packet[0] != 0x80)
+        || ((packet[1] & 127) != 96 && (packet[1] & 127) != 98)) {
+        return;
+    }
+    expire(arrival_us, sink);
+    const auto low = get<std::uint16_t>(packet, 2, 2);
+    VideoRtpReceipt receipt;
+    receipt.arrival_us = arrival_us;
+    if (packet[0] == 0x90) {
+        if (packet.size() <= kFirstHeader || get(packet, 12, 4) != 0x5243000f || packet[16] != 1) {
+            return;
+        }
+        receipt.sequence = get<std::uint64_t>(packet, 24, 8);
+        receipt.rate_revision = get<std::uint64_t>(packet, 40, 8);
+        if (!receipt.sequence || !receipt.rate_revision || (receipt.sequence & 0xffff) != low) {
+            return;
+        }
+        if (!next_ && !pending_.empty()) {
+            // Before the first anchor only a low sequence is known. Reuse
+            // those nodes only for continuations of this exact access unit.
+            auto unanchored = std::move(pending_);
+            pending_.clear();
+            gap_since_us_ = 0;
+            while (!unanchored.empty()) {
+                auto node = unanchored.extract(unanchored.begin());
+                const auto offset = static_cast<std::uint16_t>(node.key() - low);
+                const auto& bytes = node.mapped().bytes;
+                if (!offset || offset >= get(packet, 18, 2) || receipt.sequence >= UINT64_MAX - offset
+                    || get(bytes, 4, 4) != get(packet, 4, 4) || (bytes[1] & 127) != (packet[1] & 127)) {
+                    continue;
+                }
+                node.key() = receipt.sequence + offset;
+                node.mapped().receipt.sequence = node.key();
+                pending_.insert(std::move(node));
+            }
+        }
+    } else if (!next_) {
+        if (pending_.size() < kMaxPending && !pending_.contains(low)) {
+            pending_.emplace(low, Pending{{packet.begin(), packet.end()}, receipt});
+            if (!gap_since_us_) {
+                gap_since_us_ = arrival_us;
+            }
+        }
+        return;
+    } else {
+        // Ignore duplicates from behind the frontier, including at wrap.
+        const auto distance = static_cast<std::uint16_t>(low - static_cast<std::uint16_t>(next_));
+        if (distance >= 0x8000) {
+            return;
+        }
+        receipt.sequence = next_ + distance;
+    }
+    if (receipt.sequence < next_ || receipt.sequence == UINT64_MAX) {
+        return;
+    }
+    if (next_ && receipt.sequence != next_) {
+        if (pending_.contains(receipt.sequence)) {
+            return;
+        }
+        if (pending_.size() >= kMaxPending) {
+            next_ = std::min(receipt.sequence, pending_.begin()->first);
+            drain(sink);
+        }
+        if (receipt.sequence != next_) {
+            pending_.emplace(receipt.sequence, Pending{{packet.begin(), packet.end()}, receipt});
+            if (!gap_since_us_) {
+                gap_since_us_ = arrival_us;
+            }
+            return;
+        }
+    }
+    deliver(packet, receipt, sink);
+    if (!pending_.empty()) {
+        drain(sink);
+    }
+}
+
 bool VideoRtpReader::parse(
     Bytes packet,
     VideoRtpScratch& scratch,

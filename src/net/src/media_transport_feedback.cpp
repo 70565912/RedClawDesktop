@@ -101,7 +101,8 @@ private:
 bool MediaTransportFeedbackRecorder::record(
     std::uint64_t transport_sequence,
     std::uint64_t receiver_steady_us,
-    std::uint64_t observed_rate_revision) {
+    std::uint64_t observed_rate_revision,
+    bool native_rtp) {
     if (transport_sequence == 0 || receiver_steady_us == 0
         || observed_rate_revision == 0
         || transport_sequence <= last_transport_sequence_) {
@@ -120,6 +121,11 @@ bool MediaTransportFeedbackRecorder::record(
         const auto interval_start = last_feedback_us_ == 0 ? receiver_steady_us
             : std::min(last_feedback_us_, receiver_steady_us);
         next_feedback_due_us_ = interval_start + kTransportFeedbackIntervalUs;
+    }
+    // Return credit before a bounded native burst runs dry. Keep the normal
+    // timer for sparse traffic and the existing DataChannel batch size.
+    if (native_rtp && pending_.size() >= 12) {
+        next_feedback_due_us_ = receiver_steady_us;
     }
     return true;
 }
@@ -181,7 +187,10 @@ struct MediaTransportEstimator::Impl {
 
     mutable std::mutex mutex;
     std::size_t sent_capacity = 0;
-    std::deque<SentMediaTransportPacket> sent;
+    struct Outstanding : SentMediaTransportPacket {
+        bool reported_before_revision = false;
+    };
+    std::deque<Outstanding> sent;
     struct EarlyFeedback {
         MediaTransportFeedbackBatch batch;
         std::uint64_t received_us, current_revision;
@@ -372,7 +381,7 @@ bool MediaTransportEstimator::record_sent(const SentMediaTransportPacket& packet
     if (packet.transport_sequence <= impl_->last_sent_sequence) {
         return false;
     }
-    impl_->sent.push_back(packet);
+    impl_->sent.push_back({packet});
     if (packet.frame_id != impl_->last_sent_frame_id) {
         if (impl_->last_sent_frame_us != 0 && packet.steady_send_us >= impl_->last_sent_frame_us) {
             impl_->sent_frame_interval_ms = std::min<std::uint64_t>(
@@ -468,14 +477,29 @@ bool MediaTransportEstimator::apply_validated_feedback_locked(const MediaTranspo
         bool blocked_by_newer_revision = false;
         while (!impl_->sent.empty()
                && impl_->sent.front().transport_sequence <= arrival.transport_sequence) {
-            const SentMediaTransportPacket sent = impl_->sent.front();
+            const auto sent = impl_->sent.front();
             if (sent.rate_revision > feedback.observed_rate_revision) {
+                // A lost first RTP fragment hides a revision transition. Retain
+                // only a hint on existing metadata. Do not retire debt until
+                // a later ACK proves that this revision has been reached.
+                const auto candidate = std::lower_bound(
+                    impl_->sent.begin(), impl_->sent.end(), arrival.transport_sequence,
+                    [](const auto& entry, auto sequence) { return entry.transport_sequence < sequence; });
+                if (candidate != impl_->sent.end() && candidate->transport_sequence == arrival.transport_sequence
+                    && candidate->steady_send_us <= host_steady_us) {
+                    candidate->reported_before_revision = true;
+                }
                 blocked_by_newer_revision = true;
                 break;
             }
             impl_->sent.pop_front();
             impl_->in_flight_bytes -= sent.wire_bytes;
             const bool received = sent.transport_sequence == arrival.transport_sequence;
+            if (!received && sent.reported_before_revision) {
+                ++impl_->acknowledged_packets;
+                impl_->abandon_probe_packet(sent);
+                continue;
+            }
             if (revision_matches) {
                 impl_->outcome_window.push_back({arrival.receiver_steady_us, received});
             }

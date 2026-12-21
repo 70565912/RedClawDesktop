@@ -2,6 +2,8 @@
 
 Updated: 2026-12-21
 
+[M06-T01 · R34](../progress/2026-12-14--frame-rate-model.md#rtp-r34) completed focused paired video verification. Keep the application-level input check after actual packet loss open.
+
 [M06-T01 · Native defaults](../progress/2026-12-14--frame-rate-model.md#native-default) requires negotiated media and priority evidence without environment overrides on the candidate.
 
 [M06-T01 · R33](../progress/2026-12-14--frame-rate-model.md#natural-r33) passed paired H.264 communication and recovery in all nine cases. Retain packet and latency observations separately from release qualification.
@@ -104,6 +106,8 @@ Controller navigation follow-up (2026-10-10, M05-T01 — done): fix display sele
 ## M06 Session
 
 Updated: 2026-12-21
+
+[R34 paired observations](../progress/2026-12-14--frame-rate-model.md#rtp-r34) cover bounded RTP reordering, ACK accounting and independent frame recovery. Two complete sequences produced 5,173 verified GUI presentations. [Input verification](../progress/2026-12-14--frame-rate-model.md#r34-input-review) remains open for application delivery after loss. The final rejected key occurred during test shutdown.
 
 [M06-T01](../progress/2026-12-21--p2p-sdk-031.md) uses the same SDK 0.3.1 archive for both Windows comparison builds.
 

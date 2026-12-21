@@ -2,6 +2,10 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-21 — Paired RTP fault logs
+
+[M06-T01 · R34](docs/progress/2026-12-14--frame-rate-model.md#rtp-r34) recovered six reordered frames and six single losses with continued presentation in the same session, and the [input review](docs/progress/2026-12-14--frame-rate-model.md#r34-input-review) traced the final rejected key to test shutdown.
+
 ## 2026-12-21 — Native video SDK
 
 [M06-T01](docs/progress/2026-12-21--p2p-sdk-031.md) pins RedClawP2P 0.3.1 for local and cloud builds and removes the Desktop SDK patch.
