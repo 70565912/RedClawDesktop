@@ -2,6 +2,10 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-21 — Continuous input during RTP loss
+
+[M06-T01 · R35](docs/progress/2026-12-14--frame-rate-model.md#r35-cloud) verified all 962 continuous presses at the Host window, including 143 during video stalls, and resumed control after lease expiry with one Start.
+
 ## 2026-12-21 — Cloud RTP and application input
 
 [M06-T01 · R34](docs/progress/2026-12-14--frame-rate-model.md#r34-cloud) passed on two Windows runners using SDK 0.3.1 with six visible recoveries and eight application key pairs across one Start and one lease expiry.

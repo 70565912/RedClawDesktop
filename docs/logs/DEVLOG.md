@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-21 — Continuous input under video loss (M06-T01)
+
+[R35](../progress/2026-12-14--frame-rate-model.md#r35-cloud) adds a manually selected hosted test using a Debug-only RTP decision trace, a timed key stream and an application counter read back from the Controller screen. The same SDK 0.3.1 session recovered all 43 stalls, delivered 962/962 presses and resumed after lease expiry. Four recovery frames lost a fragment themselves. The next independent frames were encoded 500–530 ms later. The fixture leaves the reliable control path, production recovery logic and existing test profiles intact.
+
 ## 2026-12-21 — Receipt accounting and recovery under RTP faults (M06-T01)
 
 [R34](../progress/2026-12-14--frame-rate-model.md#rtp-r34) separates native transport receipt from reference validity, serializes feedback dispatch, and lets recent matched ACKs release short bursts inside the existing flight limits. The local recorder accepts a native-track hint and the pacing decision carries a bounded ACK deadline and rate revision. No wire change. Two paired HEVC runs recovered every injected fault. The [input review](../progress/2026-12-14--frame-rate-model.md#r34-input-review) traced the sixth key to a request issued during shutdown. The original desktop connection was preserved.
