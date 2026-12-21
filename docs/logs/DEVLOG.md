@@ -2,7 +2,9 @@
 
 ## 2026-12-21 — Receipt accounting and recovery under RTP faults (M06-T01)
 
-[R34](../progress/2026-12-14--frame-rate-model.md#rtp-r34) separates native transport receipt from reference validity, serializes feedback dispatch, and lets recent matched ACKs release short bursts inside the existing flight limits. The local recorder accepts a native-track hint and the pacing decision carries a bounded ACK deadline and rate revision. No wire change. Two paired HEVC runs recovered every injected fault. The [input review](../progress/2026-12-14--frame-rate-model.md#r34-input-review) traced the sixth key to a request issued during shutdown. Application delivery after single-packet loss remains unverified. The original desktop connection was preserved.
+[R34](../progress/2026-12-14--frame-rate-model.md#rtp-r34) separates native transport receipt from reference validity, serializes feedback dispatch, and lets recent matched ACKs release short bursts inside the existing flight limits. The local recorder accepts a native-track hint and the pacing decision carries a bounded ACK deadline and rate revision. No wire change. Two paired HEVC runs recovered every injected fault. The [input review](../progress/2026-12-14--frame-rate-model.md#r34-input-review) traced the sixth key to a request issued during shutdown. The original desktop connection was preserved.
+
+The [cloud recovery profile](../progress/2026-12-14--frame-rate-model.md#r34-cloud) pairs native H.264 presentation with actual application key events. SDK 0.3.1 passed all six fault checks and an independent lease expiration in the same session. The profile uses the existing Debug fixture and the hosted test board. Product binaries and the R33 comparison profiles are unchanged by the test harness.
 
 ## 2026-12-21 — M06-T01 SDK 0.3.1
 

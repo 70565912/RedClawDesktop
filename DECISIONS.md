@@ -254,6 +254,8 @@ the current dependency. The path layout is recorded in
 
 [R34 · 13:51:45 incident](docs/progress/2026-12-14--frame-rate-model.md#rtp-r34) — A decoder rejection cannot prove that the network lost a packet. Serialize native RTP reordering, feedback submission and timer expiry. A repeated observation of one gap cannot cast another congestion vote. A recent exact ACK may remove redundant pacing delays within the existing flight window. Pressure, stale feedback, unresolved probes and unavailable control retain the conservative path. Preserve negotiated wire formats and input authorization. Treat the local paired fault exercise as a focused regression. D11 and the R33 release coverage still apply.
 
+2026-12-21 — The [R34 cloud fixture](docs/progress/2026-12-14--frame-rate-model.md#r34-cloud) times presentation on the Controller monotonic clock. Count input delivery from the Host application's ordered key events. Check lease expiry separately in that same session. Keep controlled receive-side omissions distinct from physical network loss and retain the R33 matrix.
+
 <a id="r33-acceptance"></a>
 
 2026-12-18 — [R33](docs/progress/2026-12-14--frame-rate-model.md#natural-r33) removes the frame-rate actuator and encoded successor queue from the Host. Retain the 30 FPS supply ceiling and event-driven raw capture, live bitrate adjustment, byte pacing, confirmed service accounting, control priority and dependency recovery. Both arms use the same SDK, native SRTP and reliable DataChannel. Freeze R32 at f5ab9f6 and identify each executable separately. No wire or capability changes.
