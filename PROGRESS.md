@@ -2,6 +2,10 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-22 — Windows release verification
+
+The [paired trace replay](docs/progress/2026-12-14--frame-rate-model.md#release-017-feedback) distinguishes acknowledged RTP arrivals from valid decoder fragments and records the missing R32 comparison.
+
 ## 2026-12-21 — Windows v0.1.17
 
 The [v0.1.17 Windows preview](docs/releases/v0.1.17.md) packages SDK 0.3.1 and the RTP recovery changes covered by the [two-machine loss tests](docs/progress/2026-12-14--frame-rate-model.md#r35-cloud).

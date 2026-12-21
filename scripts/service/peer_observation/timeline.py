@@ -1,6 +1,6 @@
 """Read-only v1 two-Runner timeline decoder. All timestamps are monotonic microseconds."""
 from bisect import bisect_left
-from collections import defaultdict
+from collections import Counter, defaultdict
 from enum import IntEnum
 from math import ceil, floor
 from struct import Struct
@@ -82,17 +82,34 @@ class Clock:
         return c + floor(low), c + ceil(high)
 
 
-def constraints(h, c):
+def constraints(h, c, *, parse_failures=0):
     for seq, rx in c[Kind.RX].items():
         tx = h[Kind.SEND].get(seq)
         if tx:
             require((tx.a, tx.b, tx.d) == (rx.a, rx.b, rx.e) and tx.c <= tx.t,
                     f"fragment identity mismatch {seq}")
             yield rx.t, tx.c, True
-    for seq, member in c[Kind.MEMBER].items():
+    # Native RTP records transport arrival before NAL parsing. A rejected
+    # fragment can constrain the clocks but cannot fill a gap in valid RX.
+    members = c[Kind.MEMBER]
+    rejected = members.keys() - c[Kind.RX].keys()
+    if rejected:
+        require(len(rejected) == parse_failures, "unexplained feedback without valid RX")
+        batch_sizes = Counter(member.a for member in members.values())
+        for seq in rejected:
+            member = members[seq]
+            tx = h[Kind.SEND].get(seq)
+            sent = c[Kind.FEEDBACK].get(member.a)
+            ack = h[Kind.ACK].get(member.a)
+            require(tx and 0 < tx.c <= tx.t and tx.a not in c[Kind.DRAW],
+                    f"invalid rejected packet {seq}")
+            require(sent and ack and ack.t >= tx.c and sent.a == ack.a == batch_sizes[member.a]
+                    and 0 < member.b <= member.t <= sent.t,
+                    f"unverified arrival feedback {seq}")
+            yield member.b, tx.c, True
+    for seq, member in members.items():
         ack = h[Kind.ACK].get(member.a)
         if ack:
-            require(seq in c[Kind.RX], "feedback without arrival")
             yield member.t, ack.t, False
     for seq, ping in c[Kind.PING_RX].items():
         if seq in h[Kind.PING]:
