@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory)][string]$RuntimeLogs,
     [Parameter(Mandatory)][string]$EvidenceDirectory,
     [Threading.EventWaitHandle]$RtpLatch,
-    [DateTimeOffset]$StreamingAt
+    [DateTimeOffset]$StreamingAt,
+    [switch]$Weak
 )
 
 $ErrorActionPreference = 'Stop'
@@ -147,6 +148,72 @@ function Get-SteadyMicroseconds {
     [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000000.0 / [Diagnostics.Stopwatch]::Frequency)
 }
 
+function Invoke-WeakKeyStream {
+    if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not $RtpLatch) {
+        throw 'The weak-link fixture requires an isolated, latched runner.'
+    }
+    $receipt.input_lease.checkpoint = 'weak_key_stream'
+    while ([DateTimeOffset]::UtcNow -lt $StreamingAt.AddSeconds(13)) { Start-Sleep -Milliseconds 150 }
+    $path = Join-Path $RuntimeLogs 'board-counters.txt'
+    $options = [Diagnostics.ProcessStartInfo]::new('powershell.exe')
+    $options.UseShellExecute = $false
+    $options.CreateNoWindow = $true
+    foreach ($item in @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File',
+        (Join-Path $PSScriptRoot 'invoke-cloud-test-window.ps1'),'-ProcessId',$Controller.Id,
+        '-Action','ObserveKeys','-OutputPath',$path)) {
+        $options.ArgumentList.Add([string]$item)
+    }
+    $observer = [Diagnostics.Process]::Start($options)
+    $samples = [Collections.Generic.List[object]]::new()
+    try {
+        while ([DateTimeOffset]::UtcNow -lt $StreamingAt.AddSeconds(26)) { Start-Sleep -Milliseconds 100 }
+        $due = Get-SteadyMicroseconds
+        $start = $due
+        $armed = $false
+        while ($due -lt $start + 77000000) {
+            $delay = $due - (Get-SteadyMicroseconds)
+            if ($delay -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Ceiling($delay / 1000)) }
+            if (-not $armed -and $due -ge $start + 5000000) {
+                if (-not $RtpLatch.Set()) { throw 'RTP latch unavailable.' }
+                $armed = $true
+            }
+            # One outstanding debug request at a time. Never replay a delayed
+            # press or issue a second Start, even if the Controller rejects it.
+            $slot = $samples.Count % 10
+            $keyArgs = @{ ScanCode = 100 + $slot; VirtualKey = 124 + $slot }
+            $row = [ordered]@{ key = 'F' + (13 + $slot); submitted = $false }
+            $samples.Add($row)
+            $row.request_utc = [DateTimeOffset]::UtcNow.ToString('o')
+            $row.request_us = Get-SteadyMicroseconds
+            try {
+                $reply = Get-Debug 'remote_input_key_press' $keyArgs
+                $row.submitted = [bool]$reply.ok
+                if (-not $reply.ok) {
+                    $state = (Get-ClientStatus).result.remote_input
+                    $row.active = [bool]$state.active
+                    $row.forwarding = [bool]$state.input_forwarding
+                    $row.keyboard_target = [bool]$state.keyboard_target_active
+                }
+            } catch {
+                $row.transport_error = $true
+            }
+            $due = [Math]::Max([long]($due + 80000), [long](Get-SteadyMicroseconds))
+        }
+    } finally {
+        $null = $RtpLatch.Reset()
+        $receipt.presses = $samples.ToArray()
+    }
+    $receipt.same_session = Test-SamePlayback $initial (Get-ClientStatus)
+    $receipt.observer_completed = $observer.WaitForExit(18000) -and $observer.ExitCode -eq 0
+    $receipt.visible = @(Get-Content -LiteralPath $path -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_ -match '^(\d{1,4}) (\d+)$') { [ordered]@{ count = [int]$Matches[1]; us = [long]$Matches[2] } }
+    })
+    while ([DateTimeOffset]::UtcNow -lt $StreamingAt.AddSeconds(114)) { Start-Sleep -Milliseconds 150 }
+    $post = Get-Debug 'remote_input_key_press' @{ ScanCode = 110; VirtualKey = 134 }
+    if (-not $post.ok) { throw 'Post-loss key rejected.' }
+    $receipt.post_fault_tile = Wait-BoardKey 'F23'
+}
+
 function Invoke-RtpKeyChecks {
     $receipt.faults = @()
     $receipt.input_lease.checkpoint = 'rtp_faults'
@@ -225,7 +292,8 @@ try {
         $receipt.input_lease.checkpoint = 'visible_baseline_key'
         $blue = Wait-BoardKey 'F23'
         $receipt.input_lease.visible_F23_utc = $blue
-        if ($RtpLatch) { Invoke-RtpKeyChecks }
+        if ($Weak) { Invoke-WeakKeyStream }
+        elseif ($RtpLatch) { Invoke-RtpKeyChecks }
         $pauseStart = @(Get-LogMatches 'Remote input status state=paused reason=lease_expired ').Count
         $recoveredStart = @(Get-LogMatches 'Remote input recovered without a new user request').Count
         $receipt.input_lease.checkpoint = 'hold_renewals'

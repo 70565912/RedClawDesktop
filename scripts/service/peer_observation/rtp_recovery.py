@@ -70,10 +70,15 @@ def verify(host, client, hd, cd, scenes, result, utc):
             "native track or control priority missing")
     result["codec"] = host["video_codecs"]
     result["draws"] = len(c[K.DRAW])
-    faults = scenes["faults"]
-    result["faults"] = measure(h, c, faults)
     evidence, lease = host["host_scenes"], scenes["input_lease"]
-    keys = check_keys(faults, result["faults"], evidence["input_events"])
+    if client["profile"] == "weak":
+        from .weak_link import verify_weak
+        faults = scenes["presses"]
+        keys = verify_weak(h, c, scenes, evidence["input_events"], result)
+    else:
+        faults = scenes["faults"]
+        result["faults"] = measure(h, c, faults)
+        keys = check_keys(faults, result["faults"], evidence["input_events"])
     result["window_key_pairs"] = len(keys) // 2
     require(lease["start_requests"] == 1 and lease["same_session"] and lease["passed_on_controller"]
             and lease["lease_expired_received"] and lease["automatic_resume_logged"]

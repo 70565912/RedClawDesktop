@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][int]$ProcessId,
     [Parameter(Mandatory)]
-    [ValidateSet('Capture','Minimize','Restore','Activate','IsMinimized','LeaseHold')]
+    [ValidateSet('Capture','ObserveKeys','Minimize','Restore','Activate','IsMinimized','LeaseHold')]
     [string]$Action,
     [string]$OutputPath
 )
@@ -66,6 +66,8 @@ public static class RedClawCloudTestWindow {
         } finally { CloseHandle(process); }
     }
 
+    private static Rectangle strip;
+
     public static bool CaptureBoard(IntPtr window, string output) {
         Rect client;
         var origin = new Point();
@@ -95,6 +97,15 @@ public static class RedClawCloudTestWindow {
                 Math.Abs(magenta.Y - cyan.Y) > 22 || Math.Abs(yellow.Y - green.Y) > 22 ||
                 cyan.X - magenta.X < 230 || yellow.Y - magenta.Y < 105)
                 return false;
+            if (output == null) {
+                // Convert the test board's registration markers to screen pixels.
+                double dx = (cyan.X - magenta.X) / 605.0;
+                double dy = (yellow.Y - magenta.Y) / 290.0;
+                strip = new Rectangle(origin.X + magenta.X + (int)Math.Round(82 * dx),
+                    origin.Y + magenta.Y + (int)Math.Round(258 * dy),
+                    (int)Math.Round(440 * dx), 1);
+                return true;
+            }
             var board = Rectangle.FromLTRB(
                 Math.Max(magenta.Right, yellow.Right) + 4, Math.Max(magenta.Y, cyan.Y),
                 Math.Min(cyan.Left, green.Left) - 4, Math.Min(yellow.Y, green.Y));
@@ -104,10 +115,48 @@ public static class RedClawCloudTestWindow {
             return true;
         }
     }
+
+    // Export only validated counter transitions, never desktop pixels.
+    public static void ObserveKeys(IntPtr window, string output) {
+        for (int retry = 0; !CaptureBoard(window, null); retry++) {
+            if (retry == 8) throw new InvalidOperationException("Missing board markers");
+            Thread.Sleep(250);
+        }
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        long frequency = System.Diagnostics.Stopwatch.Frequency;
+        using (var records = new System.IO.StreamWriter(output))
+        using (var bitmap = new Bitmap(strip.Width, 1, PixelFormat.Format24bppRgb))
+        using (var graphics = Graphics.FromImage(bitmap)) {
+            int last = -1;
+            while (clock.ElapsedMilliseconds < 94000) {
+                graphics.CopyFromScreen(strip.X, strip.Y, 0, 0, strip.Size);
+                long stamp = (long)(System.Diagnostics.Stopwatch.GetTimestamp() * 1000000.0 / frequency);
+                int bits = 0;
+                bool valid = true;
+                for (int i = 0; i < 22; ++i) {
+                    int value = bitmap.GetPixel((2*i+1)*strip.Width/44, 0).G;
+                    if (value > 80 && value < 175) valid = false;
+                    if (value >= 175) bits |= 1 << i;
+                }
+                int count = bits & 2047;
+                if (valid && count > last && (count ^ (bits >> 11)) == 2047) {
+                    records.WriteLine("{0} {1}", count, stamp);
+                    last = count;
+                }
+                Thread.Sleep(15);
+            }
+        }
+    }
 }
 '@ -ReferencedAssemblies System.Drawing
 
 switch ($Action) {
+    'ObserveKeys' {
+        if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or -not $OutputPath) {
+            throw 'The counter reader requires a disposable cloud runner.'
+        }
+        [RedClawCloudTestWindow]::ObserveKeys($window, $OutputPath)
+    }
     'Capture' {
         if (-not $OutputPath) { throw 'Capture needs an output path.' }
         [RedClawCloudTestWindow]::CaptureBoard($window, $OutputPath)

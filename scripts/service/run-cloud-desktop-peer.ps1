@@ -5,7 +5,7 @@ param(
     [string]$Role,
     [Parameter(Mandatory)]
     [ValidateSet('cap','ref1100','ref840','ref1000','curve','curve2','curve3','varying','network','loss','scenes',
-        'overview','onefps','recovery')]
+        'overview','onefps','recovery','weak')]
     [string]$ProfileName,
     [switch]$Baseline,
     [switch]$Prepare
@@ -13,11 +13,13 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $peerRole = if ($Role -eq 'host') { 'controller' } else { 'host' }
-$rtpRecovery = $ProfileName -eq 'recovery'
+$weak = $ProfileName -eq 'weak'
+$rtpRecovery = $weak -or $ProfileName -eq 'recovery'
 $Phase = switch ($ProfileName) {
     'loss' { 'RunLoss' }
     'scenes' { 'RunScenes' }
     'recovery' { 'RunScenes' }
+    'weak' { 'RunScenes' }
     default { 'RunNetwork' }
 }
 $caseName = if ($Baseline) { "base-$ProfileName" } else { $ProfileName }
@@ -220,8 +222,8 @@ function Get-ControllerPresentationTrace($result) {
 function Get-HostSceneEvidence {
     $events = @(Get-Content -LiteralPath (Join-Path $root 'fixture-input.log') -ErrorAction SilentlyContinue |
         ForEach-Object {
-            if ($_ -match '^(?<utc>[0-9T:.+Z-]+) (?<event>F23_down|F23_up|F24_down|F24_up|click) display=(?<display>\d+) ') {
-                [ordered]@{ utc = $Matches.utc; event = $Matches.event; display = [int]$Matches.display }
+            if ($_ -match '^(?<utc>[0-9T:.+Z-]+) (?<event>F(?:1[3-9]|2[0-4])_(?:down|up)|click) display=(?<display>\d+) (?:steady_us=(?<stamp>\d+) )?') {
+                [ordered]@{ utc = $Matches.utc; event = $Matches.event; display = [int]$Matches.display; steady_us = [long]$Matches.stamp }
             }
         })
     $lines = @(Get-RuntimeLines | Sort-Object -Unique)
@@ -373,6 +375,7 @@ try {
         $sceneOptions = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
         if ($Phase -in @('RunScenes','RunNetwork')) {
             $sceneOptions += @((Join-Path $PSScriptRoot 'run-cloud-desktop-test-board.ps1'), '-Directory', $root)
+            if ($weak) { $sceneOptions += '-WeakKeys' }
         } else {
             $sceneOptions += @(
                 (Resolve-Path 'scripts/capture/run-local-high-motion-scene.ps1').Path,
@@ -406,7 +409,7 @@ try {
     $null = $launch.Environment.Remove('REDCLAW_QA_DESKTOP_LATCH')
     $null = $launch.Environment.Remove('REDCLAW_QA_RTP_SCENE')
     if ($rtpRecovery -and $Role -eq 'controller') {
-        $launch.Environment['REDCLAW_QA_RTP_SCENE'] = '135145'
+        $launch.Environment['REDCLAW_QA_RTP_SCENE'] = if ($weak) { 'weak' } else { '135145' }
     }
     if (($Phase -eq 'RunScenes' -and $Role -eq 'controller') -or
         ($ProfileName -eq 'onefps' -and $Role -eq 'host')) {
@@ -441,9 +444,10 @@ try {
             $staticAfterSeconds = if ($Phase -eq 'RunNetwork') { 202 } else { 50 }
             if ($rtpRecovery -and $activeAt) {
                 # Reassert the board's z-order and read the baseline key tile before motion.
-                # Freeze again for the separate lease-expiry check after the six faults.
+                # Freeze again for the independent lease-expiry check after the faults.
                 $age = ($now - $activeAt).TotalSeconds
-                $mode = if ($age -ge 24 -and $age -lt 68) { 'motion' } else { 'static' }
+                $motionEnd = if ($weak) { 106 } else { 68 }
+                $mode = if ($age -ge 24 -and $age -lt $motionEnd) { 'motion' } else { 'static' }
                 if ($lastBoardMode -ne $mode) {
                     Set-Content -LiteralPath $fixturePath -Value $mode -Encoding ascii
                     $lastBoardMode = $mode
@@ -484,6 +488,8 @@ try {
                 $receipt.stage = if ($Phase -eq 'RunLoss') { 'observe_loss' } else { 'observe_desktop' }
                 $observationSeconds = if ($Phase -eq 'RunLoss') {
                     if ($Role -eq 'host') { 78 } else { 55 }
+                } elseif ($weak) {
+                    if ($Role -eq 'host') { 185 } else { 155 }
                 } elseif ($rtpRecovery) {
                     if ($Role -eq 'host') { 135 } else { 110 }
                 } elseif ($Phase -eq 'RunNetwork') {
@@ -534,7 +540,7 @@ try {
             $scenario = Join-Path $PSScriptRoot 'test-cloud-desktop-scenes.ps1'
             $inputJob = Start-ThreadJob -ScriptBlock {
                 & $using:scenario -Controller $using:runtime -RuntimeLogs $using:runtimeLogs `
-                    -EvidenceDirectory $using:evidence -RtpLatch $using:latch -StreamingAt $using:activeAt
+                    -EvidenceDirectory $using:evidence -RtpLatch $using:latch -StreamingAt $using:activeAt -Weak:$using:weak
             }
         }
         if ($Phase -eq 'RunScenes' -and -not $rtpRecovery -and $Role -eq 'controller' -and $activeAt -and

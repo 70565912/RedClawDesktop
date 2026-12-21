@@ -12,6 +12,14 @@ Build Desktop with `.\build.ps1 -Configuration Debug -Target redclaw_desktop` an
 
 In the paired workflow the frozen reference keeps the original explicit flags. Both candidate launch environments omit `REDCLAW_RTP_VIDEO`, `REDCLAW_SRTP_CONTROL_PRIORITY` and `REDCLAW_PROTECTED_BACKPRESSURE`. The workflow sets `REQUIRE_MEDIA_DEFAULTS=1` for the scorer. Older explicit-mode receipts can still be replayed locally to evaluate delivery but cannot satisfy this launch check.
 
+## R35 continuous input during RTP loss
+
+Select `weak` on the candidate branch. This uses the same hosted pair and one Start as `recovery`. For 40 seconds the Debug Controller omits roughly 1% of authenticated video RTP packets using a reproducible random sequence. At 45, 53 and 61 seconds after arming, it drops seven consecutive packets across frame boundaries. The checker replays the random choices and checks the omitted sequences against Host sends, Controller reception and feedback. Reliable input packets are not artificially discarded.
+
+The Controller requests a key approximately every 80 ms before, during and after the impairments. The Host test application records key-down and key-up with its monotonic clock. Per-key one-way estimates use the midpoint of the clock interval bounded by reliable ping exchanges, with 200 ppm drift allowance. The Controller samples a complementary 11-bit counter painted by the application. Both request and visible response times use the Controller clock. A skipped counter value is a coalesced or unobserved update. Do not treat it as a missing application event.
+
+Inspect `profiles.weak` in `desktop-acceptance/acceptance.json`. Consecutive faults sharing one recovery count as one episode. The in-stall interval starts at the later of the first omission and the last preceding GUI draw and ends at the independent recovery draw. The final controlled lease expiry is a separate phase within the same session.
+
 ## R34 recovery and application input
 
 Select `recovery` on the candidate branch to run two independent hosted Windows jobs with the locked SDK. The Controller starts remote control once, focuses the Host test board and checks F23 before arming the Debug RTP fixture. The fixture alternates a swap of fragments 2 and 3 with discarding fragment 2, three times each, at the authenticated receive boundary. These controlled events do not measure random Internet loss.

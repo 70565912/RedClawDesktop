@@ -2,9 +2,11 @@
 
 #if defined(_WIN32) && defined(_DEBUG)
 #include "runtime/desktop_qa_latch.h"
+#include "redclaw/diag/peer_timeline.h"
 #include "redclaw/net/video_rtp.h"
 
 #include <iostream>
+#include <random>
 
 namespace redclaw::runtime {
 
@@ -16,8 +18,9 @@ public:
 
     RtpRecoveryFixture() {
         wchar_t mode[32]{};
-        enabled_ = GetEnvironmentVariableW(L"REDCLAW_QA_RTP_SCENE", mode, 32) == 6
-            && std::wstring_view(mode) == L"135145";
+        const auto length = GetEnvironmentVariableW(L"REDCLAW_QA_RTP_SCENE", mode, 32);
+        weak_ = length == 4 && std::wstring_view(mode) == L"weak";
+        enabled_ = weak_ || (length == 6 && std::wstring_view(mode) == L"135145");
     }
 
     void reset() {
@@ -33,6 +36,9 @@ public:
         const Inbox::Sink& sink) {
         if (!enabled_ || !latch.active() || packet.size() <= 12 || packet.size() > 1200) {
             return false;
+        }
+        if (weak_) {
+            return discard_weak_packet(packet, now_us);
         }
         if (!held_.empty()) {
             inbox.push(packet, now_us, sink);
@@ -67,6 +73,47 @@ public:
     }
 
 private:
+    // Count actual arrivals across frame boundaries. Keep the decision and the
+    // RTP sequence in the bounded numeric timeline, never log packet contents.
+    bool discard_weak_packet(std::span<const std::uint8_t> packet, std::uint64_t now_us) {
+        if (start_us_ == 0) {
+            start_us_ = now_us;
+        }
+        const auto elapsed_us = now_us > start_us_ ? now_us - start_us_ : 0;
+        const bool random_phase = elapsed_us < 40'000'000;
+        bool discard = false;
+        unsigned burst = 0;
+        if (random_phase) {
+            discard = random_() <= std::minstd_rand::max() / 100;
+        } else {
+            if (!remaining_ && count_ < 3 && elapsed_us >= 45'000'000ULL + count_ * 8'000'000ULL) {
+                ++count_;
+                remaining_ = 7;
+            }
+            if (remaining_) {
+                burst = count_;
+                discard = true;
+                --remaining_;
+            }
+        }
+        diag::record_peer_event(
+            diag::PeerEvent::kQaRtpDecision,
+            ++arrivals_,
+            now_us,
+            (packet[2] << 8) | packet[3],
+            packet.size(),
+            random_phase,
+            discard,
+            burst);
+        return discard;
+    }
+
+    bool weak_ = false;
+    std::minstd_rand random_{135145};
+    std::uint64_t start_us_ = 0;
+    std::uint64_t arrivals_ = 0;
+    unsigned remaining_ = 0;
+
     bool enabled_ = false;
     bool armed_ = false;
     unsigned count_ = 0;

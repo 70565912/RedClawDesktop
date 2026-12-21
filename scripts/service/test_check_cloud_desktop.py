@@ -2,7 +2,10 @@
 
 from datetime import datetime, timezone
 import unittest
+from collections import defaultdict
 from peer_observation.rtp_recovery import check_keys
+from peer_observation.timeline import Event, Kind
+from peer_observation.weak_link import pair_keys, replay_decisions
 
 from check_cloud_desktop import (
     CURVES, REFERENCES, SEC, compare_curves, continuity, motion, natural_motion, segment_metrics, trial_opening, verify_recovery,
@@ -18,6 +21,40 @@ def confirmation(seconds=30, delivered=120):
         "trial_confirmed": 1, "trial_landed": 0, "trial_observed_ms": 5000,
         "trial_delivered_frames": delivered, "trial_sent_frames": 120,
         "fps_before": 25, "fps_after": 25, "source_revision": 1, "rate_revision": 4}}
+
+
+class WeakLink(unittest.TestCase):
+    def test_seven_consecutive_and_random_replay(self):
+        h, c = defaultdict(dict), defaultdict(dict)
+        state = 135145
+        for i in range(1, 7002):
+            t = (i-1)*10000
+            group = next((j for j in range(1, 4) if 0 <= t-(37+8*j)*SEC < 70000), 0)
+            state = (48271*state) % 2147483647
+            drop = (t < 40*SEC and state <= 21474836) or bool(group)
+            c[Kind.RTP_DECISION][i] = Event(t+1, i, 123, t < 40*SEC, drop, group)
+            h[Kind.SEND][i] = Event(t+1, i, 123, 0, 0, 0)
+        _, seen, groups = replay_decisions(h, c)
+        self.assertEqual(seen, 4000)
+        self.assertEqual([len(g) for g in groups[1:]], [7, 7, 7])
+        self.assertTrue(groups[0])
+        decisions = c[Kind.RTP_DECISION]
+        decisions[4505] = decisions[4505]._replace(a=4504)
+        with self.assertRaises(ValueError):
+            replay_decisions(h, c)
+        decisions[4505] = decisions[4505]._replace(a=4505)
+        decisions[10] = decisions[10]._replace(d=not decisions[10].d)
+        with self.assertRaises(ValueError):
+            replay_decisions(h, c)
+
+    def test_missing_window_release_fails(self):
+        events = [dict(event=k+s, display=1) for k in ["F23", "F13", "F14", "F23", "F24"]
+                  for s in ("_down", "_up")]
+        requests = [dict(key=k) for k in ("F13", "F14")]
+        self.assertEqual(len(pair_keys(requests, events)), 10)
+        del events[3]
+        with self.assertRaises(ValueError):
+            pair_keys(requests, events)
 
 
 class WindowDelivery(unittest.TestCase):
