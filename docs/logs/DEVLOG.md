@@ -4,6 +4,8 @@
 
 The [release replay](../progress/2026-12-14--frame-rate-model.md#release-017-feedback) cross-checks feedback for packets rejected by the parser. Valid fragment gaps, display, recovery and control checks remain in force. The frozen reference missed its first connection.
 
+The Windows test Host now starts packet tracing on a worker so synchronous trace setup cannot stall status sampling. The six-second continuity limit still applies.
+
 ## 2026-12-21 — Windows x64 preview v0.1.17
 
 The [release notes](../releases/v0.1.17.md) cover SDK 0.3.1, bounded RTP reordering and feedback-based recovery. [R35](../progress/2026-12-14--frame-rate-model.md#r35-cloud) records observed recovery and input delivery, including longer interruptions when recovery frames were damaged.
