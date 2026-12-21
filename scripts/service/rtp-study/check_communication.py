@@ -169,7 +169,8 @@ def network(profile, hd, cd, host, client, result):
                   deadline_drops=counter(host, "pacer_deadline_drops"),
                   control_deferrals=counter(host, "control_deferrals"))
     result.update(verify_video(h, c, client["presentation_trace"]))
-    clock = Clock(list(constraints(h, c)))
+    result["feedback_without_valid_rx"] = len(c[K.MEMBER].keys() - c[K.RX].keys())
+    clock = Clock(list(constraints(h, c, parse_failures=result["parse_failures"])))
     release = stages[-1]["steady_us"]
     # Translate a Host fixture event onto the same Host clock as SEND.
     motion_end = release + gate.utc(host["static_requested_utc"]) - gate.utc(stages[-1])

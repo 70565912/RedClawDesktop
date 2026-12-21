@@ -1,6 +1,8 @@
 # Module Kanban
 
-Updated: 2026-12-21
+Updated: 2026-12-22
+
+[M06-T01 · Release verification](../progress/2026-12-14--frame-rate-model.md#release-017-feedback) passed the full Windows comparison on 2bfef04. All eight load sessions recovered, and input resumed after lease expiry in the separate scene.
 
 [M06-T01 · R35](../progress/2026-12-14--frame-rate-model.md#r35-cloud) passed cloud random loss, three seven-packet bursts and continuous application input. Retain the repeated loss of recovery frames as a follow-up.
 
@@ -244,6 +246,8 @@ Debug Host startup (2026-10-16, M10-T01 — done): synchronize main to `e74f792`
 - `M11-T01` Android-first portable client architecture — planned.
 
 ## X00 Cross-module delivery
+
+2026-12-21 — [v0.1.17 Windows x64](../releases/v0.1.17.md) packages SDK 0.3.1 and the M06-T01 transport changes as an unsigned portable Developer Preview.
 
 v0.1.12 release preparation (2026-11-06) — version metadata and [release notes](../releases/v0.1.12.md) target 0.1.12. The capability-5 shortcut-paste repair is on main as `c8ec2a2`. PR #5 CI `build-and-test`, `hint`, and `docs-guard` passed. Ryan confirmed bidirectional clipboard paste on live two-machine Debug builds of `ce0990fd`. The Windows Release package, tag, and GitHub Pre-release are the later publish step. See the development log.
 

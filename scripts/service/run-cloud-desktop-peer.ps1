@@ -285,8 +285,10 @@ $linkFixture = $null
 $traceJob = $null
 $inputJob = $null
 $timeline = $null
+$packetTraceJob = $null
 $packetTrace = $null
-. (Join-Path $PSScriptRoot 'cloud-peer-timeline.ps1')
+$timelineScript = Join-Path $PSScriptRoot 'cloud-peer-timeline.ps1'
+. $timelineScript
 try {
     $peerDirectory = Join-Path $root 'peer-key'
     # Each public key is available only after its Runner finishes staging the candidate.
@@ -396,7 +398,8 @@ try {
         $options += @('--stream-qa-drop-one-media-fragment','--stream-qa-incomplete-feedback-class','fresh')
     }
 
-    if ($Phase -eq 'RunNetwork' -and $Role -eq 'controller') {
+    $traceHost = $Role -eq 'host' -and $ProfileName -in @('cap','overview')
+    if ($Phase -eq 'RunNetwork' -and ($Role -eq 'controller' -or $traceHost)) {
         # Resolve and initialize the thread-job module before timing the session.
         $warmup = Start-ThreadJob -ScriptBlock { $true }
         if (-not (Receive-Job -Job $warmup -Wait -AutoRemoveJob)) { throw 'Trace worker unavailable.' }
@@ -518,14 +521,14 @@ try {
                     $linkFixture = [Diagnostics.Process]::Start($linkLaunch)
                     $null = $linkFixture.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
                     $null = $linkFixture.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
-                    if ($ProfileName -in @('cap','overview') -and $Role -eq 'host') {
+                    if ($traceHost) {
+                        # Endpoint enumeration and PktMon startup on a cold runner
+                        # can take longer than the status sampling deadline.
                         try {
-                            $packetTrace = Start-CapPacketTrace $root $status.runtime_pid
-                            $receipt.packet_trace_started = [bool]$packetTrace
-                            if ($packetTrace) {
-                                $receipt.qos_components = @(& pktmon list --all 2>$null | ForEach-Object {
-                                    if ($_ -match '^\s*(\d+)\s+.*(?:QoS Packet Scheduler|ms_pacer|psched)') { [int]$Matches[1] }
-                                })
+                            $workerId = $status.runtime_pid
+                            $packetTraceJob = Start-ThreadJob -ScriptBlock {
+                                . $using:timelineScript
+                                Start-CapPacketTrace $using:root $using:workerId
                             }
                         } catch { $receipt.packet_trace_started = $false }
                     }
@@ -695,6 +698,17 @@ try {
         $receipt.stage = 'loss_sampling_complete'
     }
 } finally {
+    if ($packetTraceJob) {
+        try {
+            $packetTrace = Receive-Job -Job $packetTraceJob -Wait -AutoRemoveJob -ErrorAction Stop
+            $receipt.packet_trace_started = [bool]$packetTrace
+            if ($packetTrace) {
+                $receipt.qos_components = @(& pktmon list --all 2>$null | ForEach-Object {
+                    if ($_ -match '^\s*(\d+)\s+.*(?:QoS Packet Scheduler|ms_pacer|psched)') { [int]$Matches[1] }
+                })
+            }
+        } catch { $receipt.packet_trace_started = [bool]$packetTrace }
+    }
     if ($traceJob) { Remove-Job -Job $traceJob -Force }
     if ($inputJob) { Remove-Job -Job $inputJob -Force }
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }

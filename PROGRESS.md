@@ -2,6 +2,14 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-22 — Windows release verification
+
+The [v0.1.17 Windows comparison](docs/progress/2026-12-14--frame-rate-model.md#release-017-feedback) passed all nine scenarios on 2bfef04, including same-session video and input recovery.
+
+## 2026-12-21 — Windows v0.1.17
+
+The [v0.1.17 Windows preview](docs/releases/v0.1.17.md) packages SDK 0.3.1 and the RTP recovery changes covered by the [two-machine loss tests](docs/progress/2026-12-14--frame-rate-model.md#r35-cloud).
+
 ## 2026-12-21 — Continuous input during RTP loss
 
 [M06-T01 · R35](docs/progress/2026-12-14--frame-rate-model.md#r35-cloud) verified all 962 continuous presses at the Host window, including 143 during video stalls, and resumed control after lease expiry with one Start.

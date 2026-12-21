@@ -7,7 +7,7 @@ from unittest.mock import patch
 from check_communication import (FULL_SUITE, K, nal_layout, packet_gaps, summarize,
                                  verify_control, verify_progress, verify_video)
 from check_paths import inspect_sender
-from timeline import Event
+from timeline import Event, constraints
 
 
 class CommunicationTest(unittest.TestCase):
@@ -37,6 +37,41 @@ class CommunicationTest(unittest.TestCase):
         del self.c[K.RX][2]
         with self.assertRaisesRegex(ValueError, "incomplete"):
             verify_video(self.h, self.c, self.trace)
+
+    def add_rejected_packet(self):
+        self.h[K.SEND][4] = Event(21, 2, 80, 20, 3, 1)
+        self.c[K.MEMBER][4] = Event(23, 5, 22, 0, 0, 0)
+        self.c[K.FEEDBACK][5] = Event(24, 1, 0, 0, 0, 0)
+        self.h[K.ACK][5] = Event(25, 1, 1, 0, 0, 0)
+
+    def test_rejected_packet_bounds_clocks_but_stays_missing(self):
+        self.add_rejected_packet()
+        bounds = list(constraints(self.h, self.c, parse_failures=1))
+        self.assertIn((22, 20, True), bounds)
+        self.assertIn((23, 25, False), bounds)
+        gap, = packet_gaps(self.h, self.c, 21)
+        self.assertEqual(gap["first_seq"], 4)
+        self.assertIsNone(gap["next_visible"])
+
+    def test_rejected_packet_requires_matching_evidence(self):
+        self.add_rejected_packet()
+        for count in (0, None, 2):
+            with self.assertRaisesRegex(ValueError, "unexplained feedback"):
+                list(constraints(self.h, self.c, parse_failures=count))
+        for records, key in ((self.h[K.SEND], 4), (self.c[K.FEEDBACK], 5), (self.h[K.ACK], 5)):
+            saved = records.pop(key)
+            with self.assertRaises(ValueError):
+                list(constraints(self.h, self.c, parse_failures=1))
+            records[key] = saved
+        for records, key, edit in ((self.c[K.MEMBER], 4, dict(b=26)),
+                                   (self.h[K.ACK], 5, dict(a=2)),
+                                   (self.h[K.ACK], 5, dict(t=19)),
+                                   (self.h[K.SEND], 4, dict(a=1))):
+            saved = records[key]
+            records[key] = saved._replace(**edit)
+            with self.assertRaises(ValueError):
+                list(constraints(self.h, self.c, parse_failures=1))
+            records[key] = saved
 
     def test_gap_and_visible_keyframe(self):
         self.h[K.SEND][4] = Event(200, 2, 100, 199, 3, 1)
