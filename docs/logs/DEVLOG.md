@@ -6,6 +6,8 @@ The [release replay](../progress/2026-12-14--frame-rate-model.md#release-017-fee
 
 The Windows test Host now starts packet tracing on a worker so synchronous trace setup cannot stall status sampling. The six-second continuity limit still applies.
 
+[Run 50867541177](https://github.com/70565912/RedClawDesktop/actions/runs/50867541177) passed all nine scenarios on 2bfef04. The eight network sessions returned 1,313 of 1,313 control requests, and the independent lease-expiry scene recorded a single Start.
+
 ## 2026-12-21 — Windows x64 preview v0.1.17
 
 The [release notes](../releases/v0.1.17.md) cover SDK 0.3.1, bounded RTP reordering and feedback-based recovery. [R35](../progress/2026-12-14--frame-rate-model.md#r35-cloud) records observed recovery and input delivery, including longer interruptions when recovery frames were damaged.

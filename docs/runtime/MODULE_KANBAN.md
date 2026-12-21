@@ -2,7 +2,7 @@
 
 Updated: 2026-12-22
 
-[M06-T01 · Release verification](../progress/2026-12-14--frame-rate-model.md#release-017-feedback) covers the first paired replay and the R32 connection failure. Require the complete matrix before publishing.
+[M06-T01 · Release verification](../progress/2026-12-14--frame-rate-model.md#release-017-feedback) passed the full Windows comparison on 2bfef04. All eight load sessions recovered, and input resumed after lease expiry in the separate scene.
 
 [M06-T01 · R35](../progress/2026-12-14--frame-rate-model.md#r35-cloud) passed cloud random loss, three seven-packet bursts and continuous application input. Retain the repeated loss of recovery frames as a follow-up.
 

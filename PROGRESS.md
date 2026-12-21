@@ -4,7 +4,7 @@ Dated index only. Each entry below is the date and a one-sentence summary. The r
 
 ## 2026-12-22 — Windows release verification
 
-The [paired trace replay](docs/progress/2026-12-14--frame-rate-model.md#release-017-feedback) distinguishes acknowledged RTP arrivals from valid decoder fragments and records the missing R32 comparison.
+The [v0.1.17 Windows comparison](docs/progress/2026-12-14--frame-rate-model.md#release-017-feedback) passed all nine scenarios on 2bfef04, including same-session video and input recovery.
 
 ## 2026-12-21 — Windows v0.1.17
 
