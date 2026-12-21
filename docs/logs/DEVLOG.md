@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-21 — Windows x64 preview v0.1.17
+
+The [release notes](../releases/v0.1.17.md) cover SDK 0.3.1, bounded RTP reordering and feedback-based recovery. [R35](../progress/2026-12-14--frame-rate-model.md#r35-cloud) records observed recovery and input delivery, including longer interruptions when recovery frames were damaged.
+
 ## 2026-12-21 — Continuous input under video loss (M06-T01)
 
 [R35](../progress/2026-12-14--frame-rate-model.md#r35-cloud) adds a manually selected hosted test using a Debug-only RTP decision trace, a timed key stream and an application counter read back from the Controller screen. The same SDK 0.3.1 session recovered all 43 stalls, delivered 962/962 presses and resumed after lease expiry. Four recovery frames lost a fragment themselves. The next independent frames were encoded 500–530 ms later. The fixture leaves the reliable control path, production recovery logic and existing test profiles intact.

@@ -245,6 +245,8 @@ Debug Host startup (2026-10-16, M10-T01 — done): synchronize main to `e74f792`
 
 ## X00 Cross-module delivery
 
+2026-12-21 — [v0.1.17 Windows x64](../releases/v0.1.17.md) packages SDK 0.3.1 and the M06-T01 transport changes as an unsigned portable Developer Preview.
+
 v0.1.12 release preparation (2026-11-06) — version metadata and [release notes](../releases/v0.1.12.md) target 0.1.12. The capability-5 shortcut-paste repair is on main as `c8ec2a2`. PR #5 CI `build-and-test`, `hint`, and `docs-guard` passed. Ryan confirmed bidirectional clipboard paste on live two-machine Debug builds of `ce0990fd`. The Windows Release package, tag, and GitHub Pre-release are the later publish step. See the development log.
 
 Independent Debug Host / source CI follow-up (2026-10-30) — done. No preexisting local RedClaw process is found. Current main Debug NoPublish build and independent 345-file runtime manifest/startup checks pass. With explicit operator approval, recreate the missing ignored private code configuration using a new code and retain the encrypted Host credential. The independent standard Host reaches `dht_waiting` with listener ready, reachable DHT, successful publication and no runtime error. Protected formal/Controller/candidate executable hashes stay unchanged; no other endpoint is stopped or replaced. Source CI `41036046112` completes successfully: configuration, Debug test-target build and all 86 automatic suites pass; no code/workflow fix or rerun is needed. Peer connection and presentation are not claimed. Evidence: `debug-host-ci-20261030`; see the development log.
