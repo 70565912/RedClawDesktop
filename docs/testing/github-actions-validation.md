@@ -12,6 +12,12 @@ Build Desktop with `.\build.ps1 -Configuration Debug -Target redclaw_desktop` an
 
 In the paired workflow the frozen reference keeps the original explicit flags. Both candidate launch environments omit `REDCLAW_RTP_VIDEO`, `REDCLAW_SRTP_CONTROL_PRIORITY` and `REDCLAW_PROTECTED_BACKPRESSURE`. The workflow sets `REQUIRE_MEDIA_DEFAULTS=1` for the scorer. Older explicit-mode receipts can still be replayed locally to evaluate delivery but cannot satisfy this launch check.
 
+## R34 recovery and application input
+
+Select `recovery` on the candidate branch to run two independent hosted Windows jobs with the locked SDK. The Controller starts remote control once, focuses the Host test board and checks F23 before arming the Debug RTP fixture. The fixture alternates a swap of fragments 2 and 3 with discarding fragment 2, three times each, at the authenticated receive boundary. These controlled events do not measure random Internet loss.
+
+Read `profiles.recovery` in `desktop-acceptance/acceptance.json`. Times are in Controller monotonic microseconds. Each fault must lead to the original reordered frame or a new independent frame after loss, then another distinct presentation. Match the encoded fragments, assembly, decode and GUI draw. A key request must follow each recovery before the next fault. Verify all eight down/up pairs in the Host application, including the initial F23 and the final F24 after a separate lease expiry and automatic resume. Inspect the per-role receipts and `scenes.json` for failures. This targeted run leaves the R33 comparison suite unchanged.
+
 ## Protected R32 and natural R33
 
 Choose `paired` in Cloud Windows desktop validation to compare the fixed R32 sender with the current build. The candidate downloads the locked archive. In the disposable R32 checkout the job refreshes only the dependency lock, reuses the candidate ZIP and verifies the staged Debug DLLs against the extracted library. The original `[rtp-study]` push trigger also selects this comparison. Each independent Windows job builds both versions against the same SDK. A role must keep one binary hash throughout each arm. The two arms must differ. The job SHA identifies the harness, and `source_commit` identifies the executable source. Both arms use reliable control priority. Each original network case runs in a fresh session on the same pair. Network rates and durations stay unchanged.

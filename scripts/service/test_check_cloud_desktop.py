@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import unittest
+from peer_observation.rtp_recovery import check_keys
 
 from check_cloud_desktop import (
     CURVES, REFERENCES, SEC, compare_curves, continuity, motion, natural_motion, segment_metrics, trial_opening, verify_recovery,
@@ -17,6 +18,31 @@ def confirmation(seconds=30, delivered=120):
         "trial_confirmed": 1, "trial_landed": 0, "trial_observed_ms": 5000,
         "trial_delivered_frames": delivered, "trial_sent_frames": 120,
         "fps_before": 25, "fps_after": 25, "source_revision": 1, "rate_revision": 4}}
+
+
+class WindowDelivery(unittest.TestCase):
+    def setUp(self):
+        keys = ["F24", "F23"] * 3
+        self.faults = [dict(key=k, submitted=True, same_session=True, fault_us=i*4000000,
+                            request_us=i*4000000 + 550000) for i, k in enumerate(keys)]
+        self.rows = [dict(key_after_draw_us=300000) for _ in keys]
+        self.events = [dict(event=k+suffix, display=1)
+                       for k in ["F23", *keys, "F24"] for suffix in ("_down", "_up")]
+
+    def test_controller_ack_cannot_replace_host_key_up(self):
+        self.assertEqual(len(check_keys(self.faults, self.rows, self.events)), 16)
+        del self.events[5]
+        with self.assertRaises(ValueError):
+            check_keys(self.faults, self.rows, self.events)
+
+    def test_reject_key_before_draw_or_after_next_fault(self):
+        self.rows[1]["key_after_draw_us"] = -1
+        with self.assertRaises(ValueError):
+            check_keys(self.faults, self.rows, self.events)
+        self.rows[1]["key_after_draw_us"] = 1
+        self.faults[1]["request_us"] = self.faults[2]["fault_us"]
+        with self.assertRaises(ValueError):
+            check_keys(self.faults, self.rows, self.events)
 
 
 class MotionGate(unittest.TestCase):

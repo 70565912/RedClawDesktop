@@ -450,7 +450,13 @@ def evaluate(root, commit, profiles, report):
             require(h["runner_public_key_sha256"] != c["runner_public_key_sha256"], "same peer key")
             require(h["loss"]["desktop"]["captured"] > 0 and c["loss"]["desktop"]["received"] > 0,
                     "missing real capture or received media")
-            if profile in ("scenes", "loss"):
+            if profile == "recovery":
+                from peer_observation.rtp_recovery import verify
+                report["criteria"] = "r34-rtp-recovery-and-window-input"
+                scenes = read(cd / "scenes.json")
+                require(scenes["generation"] == live(c)[0]["generation"], "different input session")
+                end = verify(h, c, hd, cd, scenes, result, utc)
+            elif profile in ("scenes", "loss"):
                 end = scene_case(h, c, cd, result, profile == "loss")
             else:
                 end = link_case(profile, h, c, hd, cd, result)

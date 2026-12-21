@@ -5,7 +5,7 @@ param(
     [string]$Role,
     [Parameter(Mandatory)]
     [ValidateSet('cap','ref1100','ref840','ref1000','curve','curve2','curve3','varying','network','loss','scenes',
-        'overview','onefps')]
+        'overview','onefps','recovery')]
     [string]$ProfileName,
     [switch]$Baseline,
     [switch]$Prepare
@@ -13,9 +13,11 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $peerRole = if ($Role -eq 'host') { 'controller' } else { 'host' }
+$rtpRecovery = $ProfileName -eq 'recovery'
 $Phase = switch ($ProfileName) {
     'loss' { 'RunLoss' }
     'scenes' { 'RunScenes' }
+    'recovery' { 'RunScenes' }
     default { 'RunNetwork' }
 }
 $caseName = if ($Baseline) { "base-$ProfileName" } else { $ProfileName }
@@ -279,6 +281,7 @@ $runtime = $null
 $scene = $null
 $linkFixture = $null
 $traceJob = $null
+$inputJob = $null
 $timeline = $null
 $packetTrace = $null
 . (Join-Path $PSScriptRoot 'cloud-peer-timeline.ps1')
@@ -386,7 +389,7 @@ try {
                 throw 'The Host did not create the visible test board.'
             }
         }
-    } elseif ($Phase -ne 'RunNetwork') {
+    } elseif ($Phase -ne 'RunNetwork' -and -not $rtpRecovery) {
         $options += @('--stream-qa-drop-one-media-fragment','--stream-qa-incomplete-feedback-class','fresh')
     }
 
@@ -401,13 +404,17 @@ try {
     $launch.RedirectStandardOutput = $true
     $launch.RedirectStandardError = $true
     $null = $launch.Environment.Remove('REDCLAW_QA_DESKTOP_LATCH')
+    $null = $launch.Environment.Remove('REDCLAW_QA_RTP_SCENE')
+    if ($rtpRecovery -and $Role -eq 'controller') {
+        $launch.Environment['REDCLAW_QA_RTP_SCENE'] = '135145'
+    }
     if (($Phase -eq 'RunScenes' -and $Role -eq 'controller') -or
         ($ProfileName -eq 'onefps' -and $Role -eq 'host')) {
         $latchName = 'Local\RedClaw.CloudFixture.' + [guid]::NewGuid().ToString('N')
         $latch = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $latchName)
         $launch.Environment['REDCLAW_QA_DESKTOP_LATCH'] = $latchName
     }
-    if ($Phase -eq 'RunNetwork') {
+    if ($Phase -eq 'RunNetwork' -or $rtpRecovery) {
         $timeline = New-PeerTimeline
         $launch.Environment['REDCLAW_QA_TIMELINE_V1'] = $timeline.Name
         if ($Role -eq 'controller' -and $ProfileName -eq 'overview') {
@@ -432,7 +439,16 @@ try {
         $board = $null
         if ($Phase -in @('RunScenes','RunNetwork') -and $Role -eq 'host') {
             $staticAfterSeconds = if ($Phase -eq 'RunNetwork') { 202 } else { 50 }
-            if ($activeAt -and -not $receipt.static_requested_utc -and $now -ge $activeAt.AddSeconds($staticAfterSeconds)) {
+            if ($rtpRecovery -and $activeAt) {
+                # Reassert the board's z-order and read the baseline key tile before motion.
+                # Freeze again for the separate lease-expiry check after the six faults.
+                $age = ($now - $activeAt).TotalSeconds
+                $mode = if ($age -ge 24 -and $age -lt 68) { 'motion' } else { 'static' }
+                if ($lastBoardMode -ne $mode) {
+                    Set-Content -LiteralPath $fixturePath -Value $mode -Encoding ascii
+                    $lastBoardMode = $mode
+                }
+            } elseif ($activeAt -and -not $receipt.static_requested_utc -and $now -ge $activeAt.AddSeconds($staticAfterSeconds)) {
                 Set-Content -LiteralPath $fixturePath -Value 'static' -Encoding ascii
                 $receipt.static_requested_utc = $now.ToString('o')
             }
@@ -468,6 +484,8 @@ try {
                 $receipt.stage = if ($Phase -eq 'RunLoss') { 'observe_loss' } else { 'observe_desktop' }
                 $observationSeconds = if ($Phase -eq 'RunLoss') {
                     if ($Role -eq 'host') { 78 } else { 55 }
+                } elseif ($rtpRecovery) {
+                    if ($Role -eq 'host') { 135 } else { 110 }
                 } elseif ($Phase -eq 'RunNetwork') {
                     # Leave enough common quiet time even if the Controller
                     # enters streaming before the next Host status publication.
@@ -510,7 +528,16 @@ try {
         }
         # Wait for pre-loss status and several Host telemetry intervals. Never
         # synthesize the initial zero or move the scorer's observation window.
-        if ($Phase -eq 'RunScenes' -and $Role -eq 'controller' -and $activeAt -and
+        if ($rtpRecovery -and $Role -eq 'controller' -and $activeAt -and -not $inputJob -and
+            $now -ge $activeAt.AddSeconds(7) -and $status.stream.gui_presented -gt 0) {
+            # Keep the status sampler independent of window capture and lease holds.
+            $scenario = Join-Path $PSScriptRoot 'test-cloud-desktop-scenes.ps1'
+            $inputJob = Start-ThreadJob -ScriptBlock {
+                & $using:scenario -Controller $using:runtime -RuntimeLogs $using:runtimeLogs `
+                    -EvidenceDirectory $using:evidence -RtpLatch $using:latch -StreamingAt $using:activeAt
+            }
+        }
+        if ($Phase -eq 'RunScenes' -and -not $rtpRecovery -and $Role -eq 'controller' -and $activeAt -and
             -not $receipt.loss_armed_utc -and $now -ge $activeAt.AddSeconds(14) -and
             $status.connected -and $status.channel_open -and $status.stream.gui_presented -gt 0) {
             $receipt.loss_armed_utc = [DateTimeOffset]::UtcNow.ToString('o')
@@ -579,7 +606,12 @@ try {
         $receipt.startup = Get-StartupEvidence (Get-PeerStatus)
         throw 'The cross-runner pair did not enter streaming.'
     }
-    if ($Phase -eq 'RunScenes') {
+    if ($rtpRecovery -and $Role -eq 'controller') {
+        $receipt.stage = 'verify_rtp_recovery'
+        if (-not $inputJob) { throw 'The input fixture never saw a presentation.' }
+        Receive-Job -Job $inputJob -Wait -ErrorAction Stop
+        $receipt.stage = 'recovery_recorded'
+    } elseif ($Phase -eq 'RunScenes') {
         if ($Role -eq 'controller') {
             $receipt.stage = 'desktop_scenarios'
             $sceneOptions = @{
@@ -658,8 +690,9 @@ try {
     }
 } finally {
     if ($traceJob) { Remove-Job -Job $traceJob -Force }
+    if ($inputJob) { Remove-Job -Job $inputJob -Force }
     if (-not $receipt.Contains('loss')) { $receipt.loss = Get-LossCounters }
-    if ($env:RTP_STUDY -eq '1' -and $runtime) {
+    if (($env:RTP_STUDY -eq '1' -or $rtpRecovery) -and $runtime) {
         $receipt.media_defaults = -not ($launch.Environment.ContainsKey('REDCLAW_RTP_VIDEO') -or
             $launch.Environment.ContainsKey('REDCLAW_SRTP_CONTROL_PRIORITY') -or
             $launch.Environment.ContainsKey('REDCLAW_PROTECTED_BACKPRESSURE'))

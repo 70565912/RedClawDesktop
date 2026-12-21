@@ -2,7 +2,9 @@
 param(
     [Parameter(Mandatory)][Diagnostics.Process]$Controller,
     [Parameter(Mandatory)][string]$RuntimeLogs,
-    [Parameter(Mandatory)][string]$EvidenceDirectory
+    [Parameter(Mandatory)][string]$EvidenceDirectory,
+    [Threading.EventWaitHandle]$RtpLatch,
+    [DateTimeOffset]$StreamingAt
 )
 
 $ErrorActionPreference = 'Stop'
@@ -74,14 +76,7 @@ $receipt = [ordered]@{
     input_lease = [ordered]@{ passed_on_controller = $false; start_requests = 0 }
     display_switch = [ordered]@{ tested = $false }
 }
-try {
-    $initial = Get-ClientStatus
-    if (-not $initial.status.stream.gui_presented -or $initial.status.stream.synthetic) {
-        throw 'No real Controller presentations at the start of the field tests.'
-    }
-    $receipt.setup = 'streaming'
-    $receipt.generation = $initial.status.ice_checks.peer_generation
-
+function Invoke-PlaybackScenarios {
     try {
         $receipt.static_scene.checkpoint = 'capture_board'
         $before = Get-ClientStatus
@@ -146,6 +141,69 @@ try {
         $receipt.pause_resume.error = $_.Exception.GetType().Name
     }
 
+}
+
+function Get-SteadyMicroseconds {
+    [long]([Diagnostics.Stopwatch]::GetTimestamp() * 1000000.0 / [Diagnostics.Stopwatch]::Frequency)
+}
+
+function Invoke-RtpKeyChecks {
+    $receipt.faults = @()
+    $receipt.input_lease.checkpoint = 'rtp_faults'
+    while ([DateTimeOffset]::UtcNow -lt $StreamingAt.AddSeconds(29)) { Start-Sleep -Milliseconds 200 }
+    if (-not $RtpLatch.Set()) { throw 'Unable to arm the native RTP fixture.' }
+    $pattern = 'Runtime QA RTP fault=(reorder|loss) frame_id=(\d+) steady_us=(\d+)'
+    $seen = 0L
+    while ($receipt.faults.Count -lt 6 -and [DateTimeOffset]::UtcNow -lt $StreamingAt.AddSeconds(66)) {
+        Start-Sleep -Milliseconds 200
+        $pending = @(Get-ChildItem -LiteralPath $RuntimeLogs -File -Filter '*.log*' |
+            Select-String -Pattern $pattern -ErrorAction SilentlyContinue |
+            ForEach-Object {
+                $groups = $_.Matches[0].Groups
+                if ([long]$groups[3].Value -gt $seen) {
+                    [ordered]@{ kind = $groups[1].Value; frame = [long]$groups[2].Value; fault_us = [long]$groups[3].Value }
+                }
+            } | Sort-Object { $_.fault_us })
+        if (-not $pending.Count) { continue }
+        $item = $pending[0]
+        $seen = $item.fault_us
+        $receipt.faults += $item
+        # Let playback advance first. The offline check compares the exact GUI
+        # draw and request clocks and rejects a key issued before recovery.
+        Start-Sleep -Milliseconds 550
+        $state = Get-ClientStatus
+        $item.same_session = Test-SamePlayback $initial $state
+        $item.key = if ($receipt.faults.Count % 2) { 'F24' } else { 'F23' }
+        $params = if ($item.key -eq 'F24') { @{ ScanCode = 118; VirtualKey = 135 } }
+            else { @{ ScanCode = 110; VirtualKey = 134 } }
+        $item.request_us = Get-SteadyMicroseconds
+        $item.request_utc = [DateTimeOffset]::UtcNow.ToString('o')
+        $reply = Get-Debug 'remote_input_key_press' $params
+        $item.submitted = [bool]$reply.ok
+        $remote = $reply.result.remote_input
+        if (-not $remote) { $remote = (Get-ClientStatus).result.remote_input }
+        $item.active = [bool]$remote.active
+        $item.forwarding = [bool]$remote.input_forwarding
+        $item.keyboard_target = [bool]$remote.keyboard_target_active
+        if ($remote.local_suspension_reason -match '^[a-z_]{1,48}$') {
+            $item.suspension = $remote.local_suspension_reason
+        }
+    }
+    $null = $RtpLatch.Reset()
+    if ($receipt.faults.Count -ne 6) { throw 'Incomplete RTP fault sequence.' }
+    while ([DateTimeOffset]::UtcNow -lt $StreamingAt.AddSeconds(75)) { Start-Sleep -Milliseconds 200 }
+    $receipt.post_fault_tile = Wait-BoardKey 'F23'
+}
+
+try {
+    $initial = Get-ClientStatus
+    if (-not $initial.status.stream.gui_presented -or $initial.status.stream.synthetic) {
+        throw 'No real Controller presentations at the start of the field tests.'
+    }
+    $receipt.setup = 'streaming'
+    $receipt.generation = $initial.status.ice_checks.peer_generation
+    if (-not $RtpLatch) { Invoke-PlaybackScenarios }
+
     try {
         $null = Invoke-TestWindow Activate
         $receipt.input_lease.start_requests++
@@ -167,6 +225,7 @@ try {
         $receipt.input_lease.checkpoint = 'visible_baseline_key'
         $blue = Wait-BoardKey 'F23'
         $receipt.input_lease.visible_F23_utc = $blue
+        if ($RtpLatch) { Invoke-RtpKeyChecks }
         $pauseStart = @(Get-LogMatches 'Remote input status state=paused reason=lease_expired ').Count
         $recoveredStart = @(Get-LogMatches 'Remote input recovered without a new user request').Count
         $receipt.input_lease.checkpoint = 'hold_renewals'
@@ -205,13 +264,14 @@ try {
         }
     } catch {
         $receipt.input_lease.error = $_.Exception.GetType().Name
+        $receipt.input_lease.error_line = $_.InvocationInfo.ScriptLineNumber
     }
 } finally {
     $receipt | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'scenes.json') -Encoding utf8
 }
 
-if (-not ($receipt.static_scene.measured -and $receipt.static_scene.board_pixels_captured -and
-          $receipt.static_scene.same_session -and $receipt.pause_resume.passed_on_controller -and
-          $receipt.input_lease.passed_on_controller)) {
+if (-not $receipt.input_lease.passed_on_controller -or
+    (-not $RtpLatch -and -not ($receipt.static_scene.measured -and $receipt.static_scene.board_pixels_captured -and
+          $receipt.static_scene.same_session -and $receipt.pause_resume.passed_on_controller))) {
     throw 'At least one Controller scenario condition did not pass. See scenes.json.'
 }

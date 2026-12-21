@@ -6,7 +6,7 @@ on:
       profile:
         description: Desktop verification profile
         type: choice
-        options: [regression, paired, scenes, loss, network, cap, curve, varying]
+        options: [regression, paired, recovery, scenes, loss, network, cap, curve, varying]
         default: regression
   push:
     branches:
