@@ -641,6 +641,9 @@ struct MediaPacerTelemetry {
     std::uint64_t recovery_generation = 1;
     std::uint64_t dependency_pending_drops = 0;
     std::uint64_t suppressed_keyframe_requests = 0;
+    std::uint64_t retransmit_requests = 0;
+    std::uint64_t retransmitted_packets = 0;
+    std::uint64_t retransmit_drops = 0;
     std::uint64_t budget_revision = 0;
     std::uint64_t next_admission_ms = 0;
     std::uint64_t rejected_wire_bytes = 0;
@@ -830,6 +833,15 @@ public:
     [[nodiscard]] EncodeReservation reserve_encode();
     void observe_ack_progress(std::uint64_t acknowledged_packets);
     void notify_writable();
+
+    // Keep recent native RTP packets for a peer that can request copies.
+    void set_retransmission_enabled(bool enabled);
+    // Queue copies of missing transport sequences; callable from any thread. The
+    // worker sends them ahead of new fragments while CONTROL is drained, within
+    // one eighth of the pacing rate. A copy repairs debt that the original still
+    // holds, so it does not wait for in-flight credit: that credit returns only
+    // after the hole closes.
+    void request_retransmission(std::span<const std::uint64_t> sequences);
 
     [[nodiscard]] MediaAdmissionResult admission() const;
     // Recovery may cancel an optional still between packets. The sole slot

@@ -35,9 +35,8 @@ bool desktop_video_track_enabled();
 
 inline constexpr std::size_t kProtectedMediaPacketBytes = 1024;
 
-// Soft control-path watermark pauses non-lease traffic. Lease-critical input
-// keeps a reserved budget up to the hard watermark so a busy feedback path
-// cannot starve the Host's 3000 ms input lease (audit M5).
+// Superseded pointer motion stops at the soft watermark. Keys, buttons and lease
+// renewals keep the budget between the two watermarks.
 [[nodiscard]] inline bool should_pause_remote_input_for_control_congestion(
     bool lease_critical,
     std::size_t buffered_amount,

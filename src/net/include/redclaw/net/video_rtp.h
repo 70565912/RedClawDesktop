@@ -2,10 +2,10 @@
 
 #include "redclaw/net/video_frame_transport.h"
 
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <map>
-#include <optional>
 #include <vector>
 
 namespace redclaw::net {
@@ -51,6 +51,10 @@ struct VideoRtpReceipt {
     std::uint64_t rate_revision = 0;
     std::uint64_t arrival_us = 0;
     std::uint64_t feedback_us = 0;
+    // The network lost the original and a requested copy filled the hole. Leave
+    // it out of transport feedback: the loss still counts once, and the repair
+    // delay is not reported as queueing on the path.
+    bool repaired = false;
 };
 
 // Compare 32-bit 90 kHz RTP timestamps with modular wrap safety.
@@ -60,18 +64,19 @@ struct VideoRtpReceipt {
     return wire_timestamp == static_cast<std::uint32_t>(timestamp_ms * 90ULL);
 }
 
-// Bounded sender cache for selective retransmission. Callers store every
-// accepted native RTP send and look up by 64-bit transport sequence.
+// Bounded sender cache for selective retransmission. Store packets in ascending
+// transport sequence order. Not synchronized; the pacer guards it.
 class VideoRtpRetransmitBuffer {
 public:
-    static constexpr std::size_t kMaxPackets = 128;
+    // About 200 ms of full packets at 24 Mbps, at most 600 KiB.
+    static constexpr std::size_t kMaxPackets = 512;
     static constexpr std::uint64_t kMaxAgeUs = 500000;
 
     struct Entry {
         std::uint64_t sequence = 0;
         std::uint64_t sent_us = 0;
-        bool parameter_set = false;
-        bool keyframe_fragment = false;
+        // Parameter sets and keyframe fragments are repaired first.
+        std::uint8_t priority = 0;
         std::vector<std::uint8_t> bytes;
     };
 
@@ -80,11 +85,9 @@ public:
         std::span<const std::uint8_t> packet,
         std::uint64_t sent_us,
         bool parameter_set,
-        bool keyframe_fragment);
-    [[nodiscard]] bool lookup(
-        std::uint64_t sequence,
-        std::vector<std::uint8_t>& out_packet) const;
-    void expire(std::uint64_t now_us);
+        bool keyframe);
+    // Borrowed until the next store() or reset(). Null when absent or too old.
+    [[nodiscard]] const Entry* find(std::uint64_t sequence, std::uint64_t now_us) const;
     void reset();
     [[nodiscard]] std::size_t size() const { return entries_.size(); }
 
@@ -118,29 +121,27 @@ class VideoRtpInbox {
 public:
     using Sink = std::function<void(std::span<const std::uint8_t>, VideoRtpReceipt)>;
 
-    // Adaptive reorder wait: clamp(max(default, 2·jitter, rtt/2), min, max).
+    // Reorder wait: clamp(max(2 * observed reorder delay, rtt / 2), min, max).
     static constexpr std::uint64_t kMinWaitUs = 50000;
     static constexpr std::uint64_t kMaxWaitUs = 200000;
-    static constexpr std::uint64_t kDefaultWaitUs = 50000;
-    // Kept as an alias so older call sites and docs keep a stable name.
-    static constexpr std::uint64_t kWaitUs = kDefaultWaitUs;
-    static constexpr std::size_t kMaxPending = 96;
+    static constexpr std::size_t kMaxPending = 128;
     static constexpr std::uint64_t kMaxSequenceJump = 256;
     static constexpr std::uint32_t kMalformedEscalateThreshold = 8;
     static constexpr std::size_t kMaxNackSequences = 8;
     static constexpr std::uint32_t kMaxNackRetries = 2;
+    // Let ordinary reordering settle before asking for a copy.
+    static constexpr std::uint64_t kNackDelayUs = 10000;
+
+    enum class Recovery { kNone, kMalformedStreak, kSequenceJump };
 
     struct Diagnostics {
-        std::uint64_t wait_us = kDefaultWaitUs;
-        std::uint64_t observed_jitter_us = 0;
-        std::uint64_t observed_rtt_us = 0;
+        std::uint64_t wait_us = kMinWaitUs;
+        std::uint64_t reorder_delay_us = 0;
         std::uint64_t malformed_total = 0;
-        std::uint64_t malformed_streak = 0;
-        std::uint64_t sequence_jump_resets = 0;
+        std::uint64_t sequence_jumps = 0;
         std::uint64_t pre_anchor_drops = 0;
         std::uint64_t nack_requests = 0;
-        bool require_keyframe = false;
-        bool frontier_reset = false;
+        std::uint64_t repaired_packets = 0;
     };
 
     void push(
@@ -150,17 +151,19 @@ public:
     void expire(std::uint64_t now_us, const Sink& sink);
     void reset();
 
-    // Feed path RTT / jitter samples so wait_us tracks WAN conditions.
     void observe_rtt_us(std::uint64_t rtt_us);
-    void observe_jitter_us(std::uint64_t jitter_us);
 
-    // Missing sequences eligible for a bounded NACK. Empty when NACK is not
-    // useful yet, the gap is too large, or the retry budget is exhausted.
+    // Missing sequences to request now, ascending. Empty when the holes are too
+    // large, the retry budget is spent, or a copy could not arrive before the
+    // maximum wait. A requested hole stays open until its response is due. After
+    // that expire() advances past it and the reader reports the broken chain.
     [[nodiscard]] std::vector<std::uint64_t> take_nack_candidates(std::uint64_t now_us);
 
+    // Returns and clears the pending reason to require a fresh keyframe.
+    [[nodiscard]] Recovery take_recovery();
+
     [[nodiscard]] Diagnostics diagnostics() const;
-    void clear_recovery_flags();
-    [[nodiscard]] std::uint64_t wait_us() const { return wait_us_; }
+    [[nodiscard]] std::uint64_t wait_us() const;
     [[nodiscard]] std::uint64_t next_sequence() const { return next_; }
     [[nodiscard]] bool has_reorder_gap() const { return next_ != 0 && !pending_.empty(); }
 
@@ -169,51 +172,62 @@ private:
         std::vector<std::uint8_t> bytes;
         VideoRtpReceipt receipt;
     };
+    struct Request {
+        std::uint32_t attempts = 0;
+        std::uint64_t response_due_us = 0;
+    };
+    struct SkippedHole {
+        std::uint64_t first = 0;
+        std::uint64_t end = 0;
+        std::uint64_t since_us = 0;
+    };
 
     void deliver(
         std::span<const std::uint8_t> packet,
         VideoRtpReceipt receipt,
         const Sink& sink);
     void drain(const Sink& sink);
+    void skip_hole(std::uint64_t to, const Sink& sink);
+    void restart_frontier(const Sink& sink);
+    void refresh_gap();
     void note_malformed();
-    void refresh_wait_us();
+    void note_reorder_delay(std::uint64_t delay_us);
+    [[nodiscard]] std::uint64_t hole_deadline_us() const;
     [[nodiscard]] bool jump_exceeds_limit(std::uint64_t sequence) const;
 
     std::map<std::uint64_t, Pending> pending_;
+    std::map<std::uint64_t, Request> requests_;
+    SkippedHole skipped_;
     std::uint64_t next_ = 0;
     std::uint64_t revision_ = 0;
     std::uint64_t feedback_us_ = 0;
     std::uint64_t gap_since_us_ = 0;
-    std::uint64_t wait_us_ = kDefaultWaitUs;
-    std::uint64_t observed_jitter_us_ = 0;
-    std::uint64_t observed_rtt_us_ = 0;
-    std::uint64_t last_arrival_us_ = 0;
+    std::uint64_t reorder_delay_us_ = 0;
+    std::uint64_t rtt_us_ = 0;
+    std::uint32_t malformed_streak_ = 0;
     std::uint64_t malformed_total_ = 0;
-    std::uint64_t malformed_streak_ = 0;
-    std::uint64_t sequence_jump_resets_ = 0;
+    std::uint64_t sequence_jumps_ = 0;
     std::uint64_t pre_anchor_drops_ = 0;
     std::uint64_t nack_requests_ = 0;
-    std::uint64_t nack_gap_since_us_ = 0;
-    std::uint32_t nack_retries_ = 0;
-    bool require_keyframe_ = false;
-    bool frontier_reset_ = false;
+    std::uint64_t repaired_packets_ = 0;
+    Recovery recovery_ = Recovery::kNone;
 };
 
-// Latches the negotiated media path for one authenticated session generation.
-// Mixing RCVF and native RTP inside the same generation is forbidden.
+// Latches the negotiated media path for one authenticated session, so RCVF and
+// native RTP never mix inside it. resolve() may race between the encode and
+// receive threads; the first ready caller wins. Call reset() only after the old
+// peer has drained its callbacks.
 class NativeRtpSessionLatch {
 public:
-    // Returns true when the caller must reset media ingress and force an IDR.
-    bool observe(bool track_active, std::uint64_t session_generation);
-    [[nodiscard]] bool latched() const { return latched_; }
-    [[nodiscard]] bool native_rtp() const { return native_rtp_; }
-    [[nodiscard]] std::uint64_t generation() const { return generation_; }
-    void reset();
+    // Before ready the track query is not stable. Return it without latching.
+    bool resolve(bool ready, bool track_active);
+    [[nodiscard]] bool latched() const { return path_.load() != Path::kUnknown; }
+    [[nodiscard]] bool native_rtp() const { return path_.load() == Path::kNativeRtp; }
+    void reset() { path_.store(Path::kUnknown); }
 
 private:
-    bool latched_ = false;
-    bool native_rtp_ = false;
-    std::uint64_t generation_ = 0;
+    enum class Path : std::uint8_t { kUnknown, kDataChannel, kNativeRtp };
+    std::atomic<Path> path_{Path::kUnknown};
 };
 
 // One reader per negotiated SSRC. Consume the result before packet/scratch
@@ -235,24 +249,6 @@ private:
     std::uint16_t index_ = 0;
     std::uint16_t open_fu_ = 0;
     VideoParameterSetCache parameter_sets_;
-};
-
-// Receiver-side NACK budget before falling back to a full IDR request.
-struct VideoRtpNackBudget {
-    static constexpr std::uint32_t kMaxRetries = VideoRtpInbox::kMaxNackRetries;
-    static constexpr std::uint64_t kMinGapUs = 10000;
-    static constexpr std::uint64_t kMaxWaitUs = VideoRtpInbox::kMaxWaitUs;
-
-    std::uint32_t retries = 0;
-    std::uint64_t first_gap_us = 0;
-    std::uint64_t last_nack_us = 0;
-    bool exhausted = false;
-
-    void reset();
-    // Returns true when an IDR fallback should fire for this unrecovered gap.
-    [[nodiscard]] bool should_fallback_to_idr(std::uint64_t now_us, std::uint64_t wait_us) const;
-    void on_nack_sent(std::uint64_t now_us);
-    void on_gap_cleared();
 };
 
 }  // namespace redclaw::net

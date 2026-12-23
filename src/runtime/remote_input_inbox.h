@@ -6,6 +6,15 @@
 
 namespace redclaw::runtime {
 
+// Absolute pointer positions: a later batch supersedes an earlier one.
+inline bool pointer_motion_only(const redclaw::protocol::StreamControlMessageV1& message) {
+    return message.type == redclaw::protocol::StreamControlMessageTypeV1::kInputBatch
+        && !message.input_events.empty()
+        && std::all_of(message.input_events.begin(), message.input_events.end(), [](const auto& event) {
+            return event.type == redclaw::protocol::RemoteInputEventTypeV1::kMouseMove;
+        });
+}
+
 // The runtime callback mutex owns access; this inbox adds no worker or lock.
 class RemoteInputInbox final {
 public:
@@ -58,13 +67,7 @@ private:
         if (next.type == Type::kInputStateSync)
             return next.pressed_scan_codes.empty() && previous.pressed_scan_codes.empty()
                 && next.pressed_mouse_buttons == 0 && previous.pressed_mouse_buttons == 0;
-        const auto motion_only = [](const Message& message) {
-            return !message.input_events.empty()
-                && std::all_of(message.input_events.begin(), message.input_events.end(), [](const auto& event) {
-                    return event.type == redclaw::protocol::RemoteInputEventTypeV1::kMouseMove;
-                });
-        };
-        return next.type == Type::kInputBatch && motion_only(next) && motion_only(previous);
+        return pointer_motion_only(next) && pointer_motion_only(previous);
     }
     std::deque<Message> messages_;
     Stats stats_;

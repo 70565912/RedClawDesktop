@@ -65,6 +65,87 @@ struct DesktopMediaSendPacer::Impl {
     MediaFrameTraceRecorder* trace_recorder = nullptr; // Outlives the stopped pacer.
     MediaPacerTelemetry telemetry;
     MediaAdmissionTrace admission_trace;
+
+    struct RetransmitRequest {
+        std::uint64_t sequence;
+        std::uint64_t requested_us;
+    };
+    static constexpr std::size_t kMaxRetransmitRequests = 32;
+    static constexpr std::uint64_t kRetransmitRequestAgeUs = 100000;
+    static constexpr double kRetransmitBurstBytes = 8 * 1200;
+    bool retransmit_enabled = false;
+    bool retransmit_sending = false;
+    VideoRtpRetransmitBuffer retransmit_buffer;
+    std::vector<RetransmitRequest> retransmit_requests;
+    std::vector<std::uint8_t> retransmit_packet;
+    double retransmit_credit = kRetransmitBurstBytes;
+    std::uint64_t retransmit_credit_us = 0;
+
+    // Worker only. Holds the lock on entry and exit, not during the SDK call.
+    // Unsent requests stay queued while the transport is not writable.
+    void service_retransmissions(std::unique_lock<std::mutex>& lock,
+                                 std::uint64_t expected_generation) {
+        while (running && generation == expected_generation && !retransmit_requests.empty()) {
+            const auto now_us = steady_now_us();
+            auto selected = retransmit_requests.end();
+            const VideoRtpRetransmitBuffer::Entry* entry = nullptr;
+            for (auto it = retransmit_requests.begin(); it != retransmit_requests.end();) {
+                const auto* found = now_us - it->requested_us > kRetransmitRequestAgeUs
+                    ? nullptr : retransmit_buffer.find(it->sequence, now_us);
+                if (!found) {
+                    ++telemetry.retransmit_drops;
+                    const auto index = selected - retransmit_requests.begin();
+                    it = retransmit_requests.erase(it);
+                    selected = entry ? retransmit_requests.begin() + index : retransmit_requests.end();
+                    continue;
+                }
+                if (!entry || found->priority > entry->priority) {
+                    selected = it;
+                    entry = found;
+                }
+                ++it;
+            }
+            if (!entry) return;
+
+            const auto bytes = static_cast<double>(entry->bytes.size());
+            if (retransmit_credit_us != 0) {
+                retransmit_credit = std::min(kRetransmitBurstBytes, retransmit_credit
+                    + static_cast<double>(now_us - retransmit_credit_us)
+                        * telemetry.pacing_bitrate_kbps / 8000.0 / 8.0);
+            }
+            retransmit_credit_us = now_us;
+            if (retransmit_credit < bytes) {
+                // The receiver falls back to a keyframe. Never build a backlog.
+                telemetry.retransmit_drops += retransmit_requests.size();
+                retransmit_requests.clear();
+                return;
+            }
+            const auto sequence = selected->sequence;
+            const auto buffered_limit = telemetry.buffered_limit_bytes;
+            retransmit_packet = entry->bytes;
+            retransmit_sending = true;
+            lock.unlock();
+            const auto state = transport_state_callback();
+            const bool writable = state.open
+                && state.buffered_amount + retransmit_packet.size() <= buffered_limit;
+            const bool sent = writable && send_callback(retransmit_packet).accepted;
+            lock.lock();
+            retransmit_sending = false;
+            cv.notify_all();
+            if (!writable || !running || generation != expected_generation) return;
+            std::erase_if(retransmit_requests, [&](const auto& request) {
+                return request.sequence == sequence;
+            });
+            if (sent) {
+                retransmit_credit -= bytes;
+                (void)budget.consume(retransmit_packet.size(), steady_now_us());
+                ++telemetry.retransmitted_packets;
+            } else {
+                ++telemetry.retransmit_drops;
+            }
+        }
+    }
+
     void refresh_admission_locked(std::size_t in_flight_bytes,
                                   const MediaTransportEstimate* estimate,
                                   std::uint64_t now_us) {
@@ -371,7 +452,9 @@ struct DesktopMediaSendPacer::Impl {
                 std::uint64_t state_revision = 0;
                 {
                     std::unique_lock lock(mutex);
+                    service_retransmissions(lock, frame_generation);
                     if (!running || generation != frame_generation) return;
+                    now_us = steady_now_us();
                     state_revision = writable_revision;
                     if (cancel_active_optional_quality) {
                         ++telemetry.dependency_pending_drops;
@@ -664,6 +747,10 @@ struct DesktopMediaSendPacer::Impl {
                 if (guard_egress && send_result.accepted) {
                     egress.submitted(transport_sequence, packet.size(), send_begin_us);
                 }
+                if (frame.native_rtp && retransmit_enabled && send_result.accepted) {
+                    retransmit_buffer.store(transport_sequence, packet, send_begin_us,
+                        rtp.parameter_set_fragment(fragment_index), frame.keyframe);
+                }
                 if (!running || generation != frame_generation) {
                     release_in_flight(packet.size());
                     return;
@@ -776,7 +863,18 @@ struct DesktopMediaSendPacer::Impl {
             std::uint64_t frame_generation = 0;
             {
                 std::unique_lock lock(mutex);
-                cv.wait(lock, [&]() { return !running || active.has_value(); });
+                cv.wait(lock, [&]() {
+                    return !running || active.has_value() || !retransmit_requests.empty();
+                });
+                if (running && !active) {
+                    service_retransmissions(lock, generation);
+                    if (!retransmit_requests.empty()) {
+                        // CONTROL is still draining. Requests expire after 100 ms.
+                        cv.wait_for(lock, std::chrono::milliseconds(2),
+                            [&]() { return !running || active.has_value(); });
+                    }
+                    continue;
+                }
                 if (!running) {
                     return;
                 }
@@ -847,6 +945,7 @@ void DesktopMediaSendPacer::stop() {
         if (impl_->active) {
             impl_->release_active();
         }
+        impl_->retransmit_requests.clear();
         impl_->free_payload = {};
         worker = std::move(impl_->worker);
     }
@@ -862,12 +961,16 @@ void DesktopMediaSendPacer::reset(bool reset_transport_sequence) {
     if (impl_->active) {
         impl_->release_active();
     }
+    impl_->retransmit_requests.clear();
     ++impl_->writable_revision;
     impl_->notify_waiters();
     if (impl_->worker.get_id() != std::this_thread::get_id()) {
-        impl_->cv.wait(lock, [&]() { return impl_->telemetry.active_depth == 0; });
+        impl_->cv.wait(lock, [&]() {
+            return impl_->telemetry.active_depth == 0 && !impl_->retransmit_sending;
+        });
     }
     if (reset_transport_sequence) {
+        impl_->retransmit_buffer.reset();
         impl_->next_transport_sequence = 0;
         impl_->egress = {};
         impl_->budget.reset();
@@ -983,6 +1086,33 @@ void DesktopMediaSendPacer::observe_ack_progress(std::uint64_t acknowledged_pack
 void DesktopMediaSendPacer::notify_writable() {
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        ++impl_->writable_revision;
+    }
+    impl_->notify_waiters();
+}
+
+void DesktopMediaSendPacer::set_retransmission_enabled(bool enabled) {
+    std::lock_guard lock(impl_->mutex);
+    if (impl_->retransmit_enabled == enabled) return;
+    impl_->retransmit_enabled = enabled;
+    impl_->retransmit_requests.clear();
+    impl_->retransmit_buffer.reset();
+}
+
+void DesktopMediaSendPacer::request_retransmission(std::span<const std::uint64_t> sequences) {
+    {
+        std::lock_guard lock(impl_->mutex);
+        if (!impl_->running || !impl_->retransmit_enabled) return;
+        ++impl_->telemetry.retransmit_requests;
+        const auto now_us = steady_now_us();
+        for (const auto sequence : sequences) {
+            auto& queued = impl_->retransmit_requests;
+            if (queued.size() >= Impl::kMaxRetransmitRequests) break;
+            if (std::none_of(queued.begin(), queued.end(),
+                    [&](const auto& request) { return request.sequence == sequence; })) {
+                queued.push_back({sequence, now_us});
+            }
+        }
         ++impl_->writable_revision;
     }
     impl_->notify_waiters();

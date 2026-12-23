@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace redclaw::net {
 namespace {
@@ -211,51 +212,34 @@ void VideoRtpRetransmitBuffer::store(
     Bytes packet,
     std::uint64_t sent_us,
     bool parameter_set,
-    bool keyframe_fragment) {
-    if (!sequence || packet.empty() || packet.size() > kMaxPacket || !sent_us) {
+    bool keyframe) {
+    if (!sequence || packet.empty() || packet.size() > kMaxPacket
+        || (!entries_.empty() && sequence <= entries_.back().sequence)) {
         return;
     }
-    expire(sent_us);
-    for (auto& entry : entries_) {
-        if (entry.sequence == sequence) {
-            entry.sent_us = sent_us;
-            entry.parameter_set = parameter_set;
-            entry.keyframe_fragment = keyframe_fragment;
-            entry.bytes.assign(packet.begin(), packet.end());
-            return;
-        }
-    }
-    while (entries_.size() >= kMaxPackets) {
+    Entry entry;
+    if (entries_.size() >= kMaxPackets) {
+        // Reuse the oldest allocation on the send path.
+        entry = std::move(entries_.front());
         entries_.pop_front();
     }
-    entries_.push_back({
-        .sequence = sequence,
-        .sent_us = sent_us,
-        .parameter_set = parameter_set,
-        .keyframe_fragment = keyframe_fragment,
-        .bytes = {packet.begin(), packet.end()},
-    });
+    entry.sequence = sequence;
+    entry.sent_us = sent_us;
+    entry.priority = parameter_set ? 2 : keyframe ? 1 : 0;
+    entry.bytes.assign(packet.begin(), packet.end());
+    entries_.push_back(std::move(entry));
 }
 
-bool VideoRtpRetransmitBuffer::lookup(
+const VideoRtpRetransmitBuffer::Entry* VideoRtpRetransmitBuffer::find(
     std::uint64_t sequence,
-    std::vector<std::uint8_t>& out_packet) const {
-    for (const auto& entry : entries_) {
-        if (entry.sequence != sequence) continue;
-        out_packet = entry.bytes;
-        return true;
+    std::uint64_t now_us) const {
+    const auto it = std::lower_bound(entries_.begin(), entries_.end(), sequence,
+        [](const Entry& entry, std::uint64_t value) { return entry.sequence < value; });
+    if (it == entries_.end() || it->sequence != sequence
+        || (now_us > it->sent_us && now_us - it->sent_us > kMaxAgeUs)) {
+        return nullptr;
     }
-    return false;
-}
-
-void VideoRtpRetransmitBuffer::expire(std::uint64_t now_us) {
-    while (!entries_.empty()) {
-        const auto& front = entries_.front();
-        if (now_us >= front.sent_us && now_us - front.sent_us <= kMaxAgeUs) {
-            break;
-        }
-        entries_.pop_front();
-    }
+    return &*it;
 }
 
 void VideoRtpRetransmitBuffer::reset() {
@@ -300,70 +284,69 @@ bool VideoParameterSetCache::has_sets(std::uint8_t codec) const {
     return codec == 1 ? !h264_.empty() : codec == 2 && !hevc_.empty();
 }
 
+namespace {
+
+constexpr std::uint64_t kUnknownRttUs = 30000;
+
+std::uint64_t nack_response_us(std::uint64_t rtt_us) {
+    const auto rtt = rtt_us ? rtt_us : kUnknownRttUs;
+    return rtt + rtt / 4 + 10000;
+}
+
+}  // namespace
+
 void VideoRtpInbox::reset() {
+    // Path observations and cumulative counters describe the link, not one peer.
     pending_.clear();
+    requests_.clear();
+    skipped_ = {};
     next_ = 0;
     revision_ = 0;
     feedback_us_ = 0;
     gap_since_us_ = 0;
-    last_arrival_us_ = 0;
     malformed_streak_ = 0;
-    nack_gap_since_us_ = 0;
-    nack_retries_ = 0;
-    // Keep adaptive observations and cumulative counters across a soft reset
-    // of the frontier; a full peer change clears them through Diagnostics use.
+    recovery_ = Recovery::kNone;
 }
 
-void VideoRtpInbox::clear_recovery_flags() {
-    require_keyframe_ = false;
-    frontier_reset_ = false;
+VideoRtpInbox::Recovery VideoRtpInbox::take_recovery() {
+    return std::exchange(recovery_, Recovery::kNone);
 }
 
 VideoRtpInbox::Diagnostics VideoRtpInbox::diagnostics() const {
     return {
-        .wait_us = wait_us_,
-        .observed_jitter_us = observed_jitter_us_,
-        .observed_rtt_us = observed_rtt_us_,
+        .wait_us = wait_us(),
+        .reorder_delay_us = reorder_delay_us_,
         .malformed_total = malformed_total_,
-        .malformed_streak = malformed_streak_,
-        .sequence_jump_resets = sequence_jump_resets_,
+        .sequence_jumps = sequence_jumps_,
         .pre_anchor_drops = pre_anchor_drops_,
         .nack_requests = nack_requests_,
-        .require_keyframe = require_keyframe_,
-        .frontier_reset = frontier_reset_,
+        .repaired_packets = repaired_packets_,
     };
 }
 
-void VideoRtpInbox::refresh_wait_us() {
-    const auto from_jitter = observed_jitter_us_ * 2;
-    const auto from_rtt = observed_rtt_us_ / 2;
-    auto wait = std::max({kDefaultWaitUs, from_jitter, from_rtt});
-    wait = std::clamp(wait, kMinWaitUs, kMaxWaitUs);
-    wait_us_ = wait;
+std::uint64_t VideoRtpInbox::wait_us() const {
+    return std::clamp(std::max(reorder_delay_us_ * 2, rtt_us_ / 2), kMinWaitUs, kMaxWaitUs);
 }
 
 void VideoRtpInbox::observe_rtt_us(std::uint64_t rtt_us) {
-    if (!rtt_us) return;
-    observed_rtt_us_ = rtt_us;
-    refresh_wait_us();
+    if (rtt_us) rtt_us_ = rtt_us;
 }
 
-void VideoRtpInbox::observe_jitter_us(std::uint64_t jitter_us) {
-    observed_jitter_us_ = jitter_us;
-    refresh_wait_us();
+void VideoRtpInbox::note_reorder_delay(std::uint64_t delay_us) {
+    // Rise at once to an observed delay and fall slowly on in-order frames.
+    reorder_delay_us_ = std::max(reorder_delay_us_, std::min(delay_us, kMaxWaitUs));
 }
 
 void VideoRtpInbox::note_malformed() {
     ++malformed_total_;
-    ++malformed_streak_;
-    if (malformed_streak_ >= kMalformedEscalateThreshold) {
-        require_keyframe_ = true;
+    if (++malformed_streak_ >= kMalformedEscalateThreshold) {
+        malformed_streak_ = 0;
+        recovery_ = Recovery::kMalformedStreak;
     }
 }
 
 bool VideoRtpInbox::jump_exceeds_limit(std::uint64_t sequence) const {
-    if (!next_ || sequence <= next_) return false;
-    return sequence - next_ > kMaxSequenceJump;
+    return next_ && sequence > next_ && sequence - next_ > kMaxSequenceJump;
 }
 
 void VideoRtpInbox::deliver(
@@ -377,12 +360,23 @@ void VideoRtpInbox::deliver(
     // Continuations carry only a 16-bit sequence. A lost first fragment
     // cannot establish a *new* revision. Keep the last observed one instead.
     receipt.rate_revision = revision_;
-    feedback_us_ = std::max(feedback_us_, receipt.arrival_us);
+    receipt.repaired = requests_.erase(receipt.sequence) != 0;
+    if (receipt.repaired) {
+        ++repaired_packets_;
+    } else {
+        feedback_us_ = std::max(feedback_us_, receipt.arrival_us);
+    }
     receipt.feedback_us = feedback_us_;
     sink(packet, receipt);
-    if (pending_.empty()) {
-        nack_gap_since_us_ = 0;
-        nack_retries_ = 0;
+}
+
+void VideoRtpInbox::refresh_gap() {
+    gap_since_us_ = 0;
+    for (const auto& entry : pending_) {
+        const auto arrival = entry.second.receipt.arrival_us;
+        if (!gap_since_us_ || arrival < gap_since_us_) {
+            gap_since_us_ = arrival;
+        }
     }
 }
 
@@ -391,80 +385,85 @@ void VideoRtpInbox::drain(const Sink& sink) {
         auto node = pending_.extract(pending_.begin());
         deliver(node.mapped().bytes, node.mapped().receipt, sink);
     }
-    gap_since_us_ = 0;
-    for (const auto& entry : pending_) {
-        const auto arrival = entry.second.receipt.arrival_us;
-        if (!gap_since_us_ || arrival < gap_since_us_) {
-            gap_since_us_ = arrival;
+    refresh_gap();
+}
+
+void VideoRtpInbox::skip_hole(std::uint64_t to, const Sink& sink) {
+    const auto requested = requests_.lower_bound(next_);
+    if (requested == requests_.end() || requested->first >= to) {
+        // A late original can still show how far this path reorders.
+        skipped_ = {.first = next_, .end = to, .since_us = gap_since_us_};
+    }
+    next_ = to;
+    requests_.erase(requests_.begin(), requests_.lower_bound(next_));
+    drain(sink);
+}
+
+void VideoRtpInbox::restart_frontier(const Sink& sink) {
+    ++sequence_jumps_;
+    recovery_ = Recovery::kSequenceJump;
+    // Buffered packets did arrive. Account for them before leaving the range.
+    while (!pending_.empty()) {
+        skip_hole(pending_.begin()->first, sink);
+    }
+    requests_.clear();
+    skipped_ = {};
+    next_ = 0;
+}
+
+std::uint64_t VideoRtpInbox::hole_deadline_us() const {
+    auto deadline = gap_since_us_ + wait_us();
+    if (next_) {
+        const auto end = pending_.begin()->first;
+        for (auto it = requests_.lower_bound(next_); it != requests_.end() && it->first < end; ++it) {
+            deadline = std::max(deadline, it->second.response_due_us);
         }
     }
-    if (pending_.empty()) {
-        nack_gap_since_us_ = 0;
-        nack_retries_ = 0;
-    }
+    return deadline;
 }
 
 void VideoRtpInbox::expire(std::uint64_t now_us, const Sink& sink) {
-    if (!next_ && gap_since_us_ && now_us >= gap_since_us_ && now_us - gap_since_us_ >= wait_us_) {
-        // Pre-anchor: drop only stale unattributable continuations. Keep any
-        // packet that arrived inside the current wait window so a late first
-        // fragment can still rematerialize the access unit.
-        for (auto it = pending_.begin(); it != pending_.end();) {
-            const auto arrival = it->second.receipt.arrival_us;
-            if (now_us >= arrival && now_us - arrival >= wait_us_) {
-                it = pending_.erase(it);
-                ++pre_anchor_drops_;
-            } else {
-                ++it;
-            }
-        }
-        gap_since_us_ = 0;
-        for (const auto& entry : pending_) {
-            const auto arrival = entry.second.receipt.arrival_us;
-            if (!gap_since_us_ || arrival < gap_since_us_) {
-                gap_since_us_ = arrival;
-            }
-        }
+    if (!next_) {
+        // No first fragment has attributed these yet. Drop only the ones that
+        // waited a full interval; a late first fragment may still claim the rest.
+        if (!gap_since_us_ || now_us < gap_since_us_ + wait_us()) return;
+        pre_anchor_drops_ += std::erase_if(pending_, [&](const auto& entry) {
+            return now_us >= entry.second.receipt.arrival_us + wait_us();
+        });
+        refresh_gap();
         return;
     }
-    while (gap_since_us_ && now_us >= gap_since_us_ && now_us - gap_since_us_ >= wait_us_) {
-        // Retry budget exhausted or wait elapsed: declare the hole lost and
-        // advance. Isolated holes must not vote congestion; that stays with
-        // matched feedback on the control path.
-        next_ = pending_.begin()->first;
-        nack_retries_ = kMaxNackRetries;
-        drain(sink);
+    while (gap_since_us_ && now_us >= hole_deadline_us()) {
+        skip_hole(pending_.begin()->first, sink);
     }
 }
 
 std::vector<std::uint64_t> VideoRtpInbox::take_nack_candidates(std::uint64_t now_us) {
     std::vector<std::uint64_t> missing;
-    if (!next_ || pending_.empty() || nack_retries_ >= kMaxNackRetries) {
-        return missing;
+    if (!next_) return missing;
+    const auto response_us = nack_response_us(rtt_us_);
+    auto expected = next_;
+    for (const auto& [sequence, pending] : pending_) {
+        // A long run is a burst loss. Leave it to keyframe recovery.
+        if (sequence - expected > kMaxNackSequences) break;
+        const auto since_us = pending.receipt.arrival_us;
+        for (; expected < sequence && missing.size() < kMaxNackSequences; ++expected) {
+            const auto known = requests_.find(expected);
+            const bool first = known == requests_.end();
+            const auto due_us = first ? since_us + kNackDelayUs : known->second.response_due_us;
+            if (now_us < due_us || now_us + response_us > since_us + kMaxWaitUs
+                || (!first && known->second.attempts >= kMaxNackRetries)) {
+                continue;
+            }
+            auto& request = requests_[expected];
+            ++request.attempts;
+            request.response_due_us = now_us + response_us;
+            missing.push_back(expected);
+        }
+        if (missing.size() == kMaxNackSequences) break;
+        expected = sequence + 1;
     }
-    const auto first = pending_.begin()->first;
-    if (first <= next_) {
-        return missing;
-    }
-    const auto gap = first - next_;
-    if (gap > kMaxNackSequences) {
-        // Too large for selective recovery; leave the hole for IDR fallback.
-        return missing;
-    }
-    if (!nack_gap_since_us_) {
-        nack_gap_since_us_ = gap_since_us_ ? gap_since_us_ : now_us;
-    }
-    const auto nack_delay = std::min<std::uint64_t>(wait_us_ / 4, 15000);
-    if (now_us < nack_gap_since_us_ || now_us - nack_gap_since_us_ < nack_delay) {
-        return missing;
-    }
-    missing.reserve(static_cast<std::size_t>(gap));
-    for (std::uint64_t sequence = next_; sequence < first; ++sequence) {
-        missing.push_back(sequence);
-    }
-    ++nack_retries_;
-    ++nack_requests_;
-    nack_gap_since_us_ = now_us;
+    if (!missing.empty()) ++nack_requests_;
     return missing;
 }
 
@@ -478,111 +477,86 @@ void VideoRtpInbox::push(
         note_malformed();
         return;
     }
-    // Inline expire under the receive lock so gap timeouts never depend on a
-    // contended try_lock tick (M1).
-    expire(arrival_us, sink);
-    if (last_arrival_us_ && arrival_us > last_arrival_us_) {
-        const auto delta = arrival_us - last_arrival_us_;
-        // Light EWMA of inter-arrival variation as a jitter proxy.
-        const auto sample = delta > observed_jitter_us_
-            ? delta - observed_jitter_us_
-            : observed_jitter_us_ - delta;
-        observed_jitter_us_ = observed_jitter_us_
-            ? (observed_jitter_us_ * 7 + sample) / 8
-            : sample;
-        refresh_wait_us();
-    }
-    last_arrival_us_ = arrival_us;
     const auto low = get<std::uint16_t>(packet, 2, 2);
+    const bool first = packet[0] == 0x90;
     VideoRtpReceipt receipt;
     receipt.arrival_us = arrival_us;
-    if (packet[0] == 0x90) {
+    if (first) {
         if (packet.size() <= kFirstHeader || get(packet, 12, 4) != 0x5243000f || packet[16] != 1) {
             note_malformed();
             return;
         }
         receipt.sequence = get<std::uint64_t>(packet, 24, 8);
         receipt.rate_revision = get<std::uint64_t>(packet, 40, 8);
-        if (!receipt.sequence || !receipt.rate_revision || (receipt.sequence & 0xffff) != low) {
+        if (!receipt.sequence || !receipt.rate_revision || receipt.sequence == UINT64_MAX
+            || (receipt.sequence & 0xffff) != low) {
             note_malformed();
             return;
         }
-        if (jump_exceeds_limit(receipt.sequence)) {
-            ++sequence_jump_resets_;
-            frontier_reset_ = true;
-            require_keyframe_ = true;
-            pending_.clear();
-            next_ = 0;
-            revision_ = 0;
-            feedback_us_ = 0;
-            gap_since_us_ = 0;
-            nack_gap_since_us_ = 0;
-            nack_retries_ = 0;
-            return;
-        }
-        if (!next_ && !pending_.empty()) {
-            // Before the first anchor only a low sequence is known. Reuse
-            // those nodes only for continuations of this exact access unit.
-            auto unanchored = std::move(pending_);
-            pending_.clear();
-            gap_since_us_ = 0;
-            while (!unanchored.empty()) {
-                auto node = unanchored.extract(unanchored.begin());
-                const auto offset = static_cast<std::uint16_t>(node.key() - low);
-                const auto& bytes = node.mapped().bytes;
-                if (!offset || offset >= get(packet, 18, 2) || receipt.sequence >= UINT64_MAX - offset
-                    || get(bytes, 4, 4) != get(packet, 4, 4) || (bytes[1] & 127) != (packet[1] & 127)) {
-                    ++pre_anchor_drops_;
-                    continue;
-                }
-                node.key() = receipt.sequence + offset;
-                node.mapped().receipt.sequence = node.key();
-                pending_.insert(std::move(node));
-            }
-        }
-    } else if (!next_) {
-        if (pending_.size() < kMaxPending && !pending_.contains(low)) {
-            pending_.emplace(low, Pending{{packet.begin(), packet.end()}, receipt});
-            if (!gap_since_us_) {
-                gap_since_us_ = arrival_us;
-            }
-        }
-        malformed_streak_ = 0;
-        return;
-    } else {
-        // Ignore duplicates from behind the frontier, including at wrap.
-        const auto distance = static_cast<std::uint16_t>(low - static_cast<std::uint16_t>(next_));
-        if (distance >= 0x8000) {
-            malformed_streak_ = 0;
-            return;
-        }
-        receipt.sequence = next_ + distance;
-        if (jump_exceeds_limit(receipt.sequence)) {
-            ++sequence_jump_resets_;
-            frontier_reset_ = true;
-            require_keyframe_ = true;
-            pending_.clear();
-            next_ = 0;
-            revision_ = 0;
-            feedback_us_ = 0;
-            gap_since_us_ = 0;
-            nack_gap_since_us_ = 0;
-            nack_retries_ = 0;
-            return;
-        }
-    }
-    if (receipt.sequence < next_ || receipt.sequence == UINT64_MAX) {
-        malformed_streak_ = 0;
-        return;
     }
     malformed_streak_ = 0;
-    if (next_ && receipt.sequence != next_) {
+    // Every arrival settles overdue holes, even when the runtime tick keeps
+    // losing the race for the ingress lock.
+    expire(arrival_us, sink);
+    if (!first && next_) {
+        const auto distance = static_cast<std::uint16_t>(low - static_cast<std::uint16_t>(next_));
+        if (distance < 0x8000) {
+            receipt.sequence = next_ + distance;
+        } else {
+            const std::uint64_t behind = 0x10000U - distance;
+            if (behind >= next_) return;
+            receipt.sequence = next_ - behind;
+        }
+    }
+    if (jump_exceeds_limit(receipt.sequence)) {
+        restart_frontier(sink);
+        receipt.sequence = first ? receipt.sequence : 0;
+    }
+    if (!next_) {
+        if (!first) {
+            if (pending_.size() < kMaxPending && !pending_.contains(low)) {
+                pending_.emplace(low, Pending{{packet.begin(), packet.end()}, receipt});
+                if (!gap_since_us_) {
+                    gap_since_us_ = arrival_us;
+                }
+            }
+            return;
+        }
+        // Before the first anchor only a low sequence is known. Reuse
+        // those nodes only for continuations of this exact access unit.
+        auto unanchored = std::move(pending_);
+        pending_.clear();
+        gap_since_us_ = 0;
+        while (!unanchored.empty()) {
+            auto node = unanchored.extract(unanchored.begin());
+            const auto offset = static_cast<std::uint16_t>(node.key() - low);
+            const auto& bytes = node.mapped().bytes;
+            if (!offset || offset >= get(packet, 18, 2) || receipt.sequence >= UINT64_MAX - offset
+                || get(bytes, 4, 4) != get(packet, 4, 4) || (bytes[1] & 127) != (packet[1] & 127)) {
+                ++pre_anchor_drops_;
+                continue;
+            }
+            node.key() = receipt.sequence + offset;
+            node.mapped().receipt.sequence = node.key();
+            pending_.insert(std::move(node));
+        }
+        deliver(packet, receipt, sink);
+        drain(sink);
+        return;
+    }
+    if (receipt.sequence < next_) {
+        if (receipt.sequence >= skipped_.first && receipt.sequence < skipped_.end
+            && arrival_us > skipped_.since_us) {
+            note_reorder_delay(arrival_us - skipped_.since_us);
+        }
+        return;
+    }
+    if (receipt.sequence != next_) {
         if (pending_.contains(receipt.sequence)) {
             return;
         }
         if (pending_.size() >= kMaxPending) {
-            next_ = std::min(receipt.sequence, pending_.begin()->first);
-            drain(sink);
+            skip_hole(std::min(receipt.sequence, pending_.begin()->first), sink);
         }
         if (receipt.sequence != next_) {
             pending_.emplace(receipt.sequence, Pending{{packet.begin(), packet.end()}, receipt});
@@ -591,6 +565,10 @@ void VideoRtpInbox::push(
             }
             return;
         }
+    } else if (gap_since_us_ && arrival_us > gap_since_us_ && !requests_.contains(receipt.sequence)) {
+        note_reorder_delay(arrival_us - gap_since_us_);
+    } else if (first && !gap_since_us_) {
+        reorder_delay_us_ -= std::min(reorder_delay_us_, reorder_delay_us_ / 64 + 1);
     }
     deliver(packet, receipt, sink);
     if (!pending_.empty()) {
@@ -598,46 +576,14 @@ void VideoRtpInbox::push(
     }
 }
 
-bool NativeRtpSessionLatch::observe(bool track_active, std::uint64_t session_generation) {
-    if (!latched_ || generation_ != session_generation) {
-        const bool path_changed = latched_ && native_rtp_ != track_active;
-        latched_ = true;
-        native_rtp_ = track_active;
-        generation_ = session_generation;
-        return path_changed;
+bool NativeRtpSessionLatch::resolve(bool ready, bool track_active) {
+    auto path = path_.load();
+    if (path == Path::kUnknown) {
+        if (!ready) return track_active;
+        const auto selected = track_active ? Path::kNativeRtp : Path::kDataChannel;
+        if (path_.compare_exchange_strong(path, selected)) path = selected;
     }
-    return false;
-}
-
-void NativeRtpSessionLatch::reset() {
-    latched_ = false;
-    native_rtp_ = false;
-    generation_ = 0;
-}
-
-void VideoRtpNackBudget::reset() {
-    retries = 0;
-    first_gap_us = 0;
-    last_nack_us = 0;
-    exhausted = false;
-}
-
-bool VideoRtpNackBudget::should_fallback_to_idr(std::uint64_t now_us, std::uint64_t wait_us) const {
-    if (exhausted || retries >= kMaxRetries) return true;
-    if (!first_gap_us || now_us < first_gap_us) return false;
-    const auto deadline = std::min(kMaxWaitUs, std::max(wait_us, kMinGapUs));
-    return now_us - first_gap_us >= deadline;
-}
-
-void VideoRtpNackBudget::on_nack_sent(std::uint64_t now_us) {
-    if (!first_gap_us) first_gap_us = now_us;
-    last_nack_us = now_us;
-    ++retries;
-    if (retries >= kMaxRetries) exhausted = true;
-}
-
-void VideoRtpNackBudget::on_gap_cleared() {
-    reset();
+    return path == Path::kNativeRtp;
 }
 
 void VideoRtpReader::reset() {

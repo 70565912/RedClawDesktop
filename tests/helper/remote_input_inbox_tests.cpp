@@ -149,3 +149,19 @@ TEST(RemoteInputCaptureBoundary, ANewStartWithoutVideoIsStillRejected) {
     EXPECT_EQ(session.pause_reason(), redclaw::input::RemoteInputPauseReason::kNoVideo);
     EXPECT_TRUE(pending.empty()); EXPECT_TRUE(backend.injected_events().empty());
 }
+
+TEST(RemoteInputCongestion, OnlyPureMotionMayBeShed) {
+    auto message = move(1);
+    EXPECT_TRUE(redclaw::runtime::pointer_motion_only(message));
+    auto key = message.input_events.front();
+    key.type = redclaw::protocol::RemoteInputEventTypeV1::kKeyDown;
+    message.input_events.push_back(key);
+    EXPECT_FALSE(redclaw::runtime::pointer_motion_only(message));
+    message.input_events.clear();
+    EXPECT_FALSE(redclaw::runtime::pointer_motion_only(message));
+    for (const auto type : {Type::kInputStateSync, Type::kInputControlRequest, Type::kInputReleaseAll}) {
+        auto control = move(2);
+        control.type = type;
+        EXPECT_FALSE(redclaw::runtime::pointer_motion_only(control));
+    }
+}
