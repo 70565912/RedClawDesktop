@@ -10,7 +10,7 @@ on:
         default: regression
   push:
     branches:
-      - cursor/cloud-agent-1796806557052-06f09
+      - cursor/rtp-transport-audit-fixes-40a3
     paths:
       - .github/workflows/cloud-windows-desktop.yml
       - cmake/RedClawP2P.lock.cmake
