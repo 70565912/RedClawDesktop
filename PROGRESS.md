@@ -2,6 +2,10 @@
 
 Dated index only. Each entry below is the date and a one-sentence summary. The record itself is linked and lives in [docs/progress](docs/progress/).
 
+## 2026-12-23 — RTP transport audit fixes
+
+[H1–H3, M1–M6, L3](docs/progress/2026-12-23--rtp-transport-audit-fixes.md) harden native RTP reorder, NACK/RTX, session path latching, and control-path lease budget without changing the SDK lock.
+
 ## 2026-12-22 — Windows release verification
 
 The [v0.1.17 Windows comparison](docs/progress/2026-12-14--frame-rate-model.md#release-017-feedback) passed all nine scenarios on 2bfef04, including same-session video and input recovery.

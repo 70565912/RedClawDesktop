@@ -123,7 +123,11 @@ constexpr std::uint32_t kDhtStaleRemoteFetchBackoffMs = 5000;
 // relay/srflx/host candidate before attempting the complete snapshot.
 constexpr std::size_t kDhtDirectCandidatePublishLimit = 1;
 constexpr std::size_t kDesktopStreamVideoFragmentPacketBytes = 16 * 1024;
+// Soft watermark: pause non-lease control traffic under congestion.
 constexpr std::size_t kRemoteInputControlBufferedAmountHighWatermarkBytes = 64 * 1024;
+// Hard watermark: reserved budget so input/lease keepalives can still renew the
+// 3000 ms Host lease while media feedback shares the reliable control path.
+constexpr std::size_t kRemoteInputLeaseReservedBufferedAmountBytes = 256 * 1024;
 constexpr std::size_t kAgentDataChannelBufferedAmountHighWatermarkBytes = 256 * 1024;
 constexpr std::uint64_t kAgentDataChannelRebuildOpenTimeoutMs = 3000;
 constexpr std::uint64_t kAgentDataChannelRebuildStableMs = 3000;
@@ -3181,6 +3185,14 @@ int run_runtime_mode(
     redclaw::net::VideoRtpReader stream_rtp_reader;
     std::mutex rtp_ingress_mutex;
     redclaw::net::VideoRtpInbox rtp_inbox;
+    redclaw::net::NativeRtpSessionLatch native_rtp_latch;
+    redclaw::net::VideoRtpRetransmitBuffer rtp_rtx_buffer;
+    redclaw::net::VideoRtpNackBudget rtp_nack_budget;
+    std::vector<std::uint8_t> pending_rtx_store_packet;
+    std::uint32_t peer_media_nack_version = 0;
+    std::uint64_t stream_media_nack_sent_total = 0;
+    std::uint64_t stream_media_nack_received_total = 0;
+    std::uint64_t stream_media_rtx_sent_total = 0;
 #if defined(_WIN32) && defined(_DEBUG)
     redclaw::runtime::RtpRecoveryFixture rtp_fixture;
 #endif
@@ -3551,6 +3563,9 @@ int run_runtime_mode(
         message.terminal_version = redclaw::workspace::kTerminalCapabilityVersion;
         message.file_transfer_version = redclaw::workspace::kFileTransferCapabilityVersion;
         message.clipboard_version = transfer_bridge.local_clipboard_version();
+        if (desktop_video && redclaw::net::desktop_video_track_enabled()) {
+            message.media_nack_version = redclaw::protocol::kMediaNackVersionV1;
+        }
         advertise_audio(&message);
         return message;
     };
@@ -3762,6 +3777,11 @@ int run_runtime_mode(
                 packet,
                 &send_error,
                 &outcome);
+            if (accepted && native_rtp_latch.latched() && native_rtp_latch.native_rtp()) {
+                pending_rtx_store_packet.assign(packet.begin(), packet.end());
+            } else {
+                pending_rtx_store_packet.clear();
+            }
             return redclaw::net::MediaPacerSendResult{
                 .accepted = accepted,
                 .queued = accepted
@@ -3796,6 +3816,24 @@ int run_runtime_mode(
             record_peer_event(PeerEvent::kFragmentSent, packet.transport_sequence, packet.steady_send_us,
                 packet.frame_id, packet.wire_bytes, packet.send_begin_us, packet.rate_revision, packet.first_packet);
             (void)stream_transport_estimator.record_sent(packet);
+            if (!pending_rtx_store_packet.empty()) {
+                const bool parameter_set = [&] {
+                    const auto& bytes = pending_rtx_store_packet;
+                    if (bytes.size() <= 12) return false;
+                    const auto header = bytes[0] == 0x90 ? 76U : 12U;
+                    if (bytes.size() <= header) return false;
+                    const bool hevc = (bytes[1] & 127) == 98;
+                    const auto type = hevc ? (bytes[header] >> 1) & 63 : bytes[header] & 31;
+                    return hevc ? (type == 32 || type == 33 || type == 34) : (type == 7 || type == 8);
+                }();
+                rtp_rtx_buffer.store(
+                    packet.transport_sequence,
+                    pending_rtx_store_packet,
+                    packet.steady_send_us ? packet.steady_send_us : redclaw::net::media_trace_now_us(),
+                    parameter_set,
+                    packet.keyframe);
+                pending_rtx_store_packet.clear();
+            }
             std::lock_guard lock(callback_mutex);
             ++stream_media_fragments_sent;
             if (packet.first_packet) {
@@ -4546,6 +4584,9 @@ int run_runtime_mode(
     const auto reset_media_ingress = [&]() {
         std::lock_guard ingress_lock(rtp_ingress_mutex);
         rtp_inbox.reset();
+        rtp_nack_budget.reset();
+        rtp_rtx_buffer.reset();
+        pending_rtx_store_packet.clear();
 #if defined(_WIN32) && defined(_DEBUG)
         rtp_fixture.reset();
 #endif
@@ -4559,6 +4600,30 @@ int run_runtime_mode(
         }
         std::lock_guard feedback_lock(stream_transport_feedback_mutex);
         stream_transport_feedback_recorder.reset();
+    };
+    const auto latch_native_rtp_for_session = [&]() {
+        const bool track_active = ice_wrapper.videoTrackActive();
+        const bool path_changed = native_rtp_latch.observe(
+            track_active, stream_control_epoch_generation);
+        if (path_changed) {
+            reset_media_ingress();
+            if (options.role == RuntimeRole::kHost) {
+                (void)publish_refresh(redclaw::capture::EncoderRefreshReason::kRecovery);
+                stream_work_coordinator.post(redclaw::session::HostStreamWorkReason::kKeyframe);
+            } else if (options.role == RuntimeRole::kController) {
+                const auto playback = controller_playback.synchronize();
+                (void)send_remote_keyframe_request("native_rtp_path_changed", playback);
+            }
+            std::lock_guard<std::mutex> lock(callback_mutex);
+            append_timeline(
+                redclaw::render::RuntimeStatusSeverity::kWarning,
+                "stream",
+                std::string("native RTP path latched generation=")
+                    + std::to_string(stream_control_epoch_generation)
+                    + " native_rtp=" + (native_rtp_latch.native_rtp() ? "1" : "0")
+                    + " path_changed=1");
+        }
+        return native_rtp_latch.native_rtp();
     };
     ice_wrapper.onDataChannelClosed([&](redclaw::net::DataChannelKind kind) {
         if (kind == redclaw::net::DataChannelKind::kTransfer) {
@@ -5066,6 +5131,10 @@ int run_runtime_mode(
                         ? NavigationDemand::kSuppressed : NavigationDemand::kLegacy);
                 }
                 peer_capture_status_version.store(control.capture_status_version >= 1 ? 1U : 0U);
+                if (control.media_nack_version == redclaw::protocol::kMediaNackVersionV1
+                    || control.type == redclaw::protocol::StreamControlMessageTypeV1::kHello) {
+                    peer_media_nack_version = control.media_nack_version;
+                }
                 terminal_bridge.peer_capability(control.terminal_version, control.session_epoch);
                 transfer_bridge.peer_capability(control.file_transfer_version, control.session_epoch, control.clipboard_version);
                 audio_runtime.observe_peer(
@@ -5423,6 +5492,42 @@ int run_runtime_mode(
                         + " target_fps="
                         + std::to_string(resolve_stream_target_fps(
                             stream_adaptive_control_snapshot)));
+                return;
+            }
+            if (control.type == redclaw::protocol::StreamControlMessageTypeV1::kMediaNack
+                && options.role == RuntimeRole::kHost) {
+                if (peer_media_nack_version != redclaw::protocol::kMediaNackVersionV1
+                    || !native_rtp_latch.latched() || !native_rtp_latch.native_rtp()) {
+                    return;
+                }
+                std::size_t retransmitted = 0;
+                for (const auto sequence : control.media_nack_sequences) {
+                    std::vector<std::uint8_t> packet;
+                    if (!rtp_rtx_buffer.lookup(sequence, packet)) {
+                        continue;
+                    }
+                    redclaw::net::DataChannelSendOutcome outcome;
+                    std::string send_error;
+                    if (!ice_wrapper.sendDataChannelBinaryMessage(
+                            redclaw::net::DataChannelKind::kMedia,
+                            packet,
+                            &send_error,
+                            &outcome)) {
+                        break;
+                    }
+                    ++retransmitted;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(callback_mutex);
+                    ++stream_media_nack_received_total;
+                    stream_media_rtx_sent_total += retransmitted;
+                    append_timeline(
+                        redclaw::render::RuntimeStatusSeverity::kInfo,
+                        "stream-control",
+                        "media nack received sequences="
+                            + std::to_string(control.media_nack_sequences.size())
+                            + " retransmitted=" + std::to_string(retransmitted));
+                }
                 return;
             }
             if (control.type == redclaw::protocol::StreamControlMessageTypeV1::kKeyframeRequest
@@ -5790,6 +5895,15 @@ int run_runtime_mode(
         encoded_frame.content_rect_height = reassembly_result.frame.content_rect_height;
         encoded_frame.payload = std::move(reassembly_result.frame.payload);
         {
+            std::lock_guard receive_lock(stream_receive_mutex);
+            stream_rtp_reader.parameter_sets().observe_annex_b(
+                reassembly_result.frame.codec, encoded_frame.payload);
+            (void)stream_rtp_reader.parameter_sets().prepend_if_missing(
+                reassembly_result.frame.codec,
+                encoded_frame.keyframe,
+                encoded_frame.payload);
+        }
+        {
             std::lock_guard<std::mutex> lock(callback_mutex);
             ++stream_encoded_frames_reassembled;
             stream_latest_complete_frame_id = reassembly_result.frame.frame_id;
@@ -5854,7 +5968,10 @@ int run_runtime_mode(
             if (stream_media_submission_paused.load()) {
                 return;
             }
-            if (!ice_wrapper.videoTrackActive()) {
+            if (!native_rtp_latch.latched()) {
+                (void)latch_native_rtp_for_session();
+            }
+            if (!native_rtp_latch.native_rtp()) {
                 handle_binary_message(kind, message, {.arrival_us = arrival_us});
                 return;
             }
@@ -5864,6 +5981,11 @@ int run_runtime_mode(
             }
 #endif
             rtp_inbox.push(message, arrival_us, deliver_rtp);
+            const auto inbox_diag = rtp_inbox.diagnostics();
+            if (inbox_diag.require_keyframe || inbox_diag.frontier_reset) {
+                rtp_inbox.clear_recovery_flags();
+                rtp_nack_budget.exhausted = true;
+            }
         });
 
     const std::filesystem::path local_candidates_file =
@@ -7662,7 +7784,10 @@ int run_runtime_mode(
         encoded_frame.frame_id = frame_id;
         redclaw::net::PacedEncodedVideoFrame paced_frame;
         paced_frame.trace = frame_trace;
-        paced_frame.native_rtp = ice_wrapper.videoTrackActive();
+        if (!native_rtp_latch.latched()) {
+            (void)latch_native_rtp_for_session();
+        }
+        paced_frame.native_rtp = native_rtp_latch.native_rtp();
         paced_frame.frame_id = frame_id;
         paced_frame.rate_revision = output.rate_revision;
         paced_frame.capture_region_revision = output.source_region.revision;
@@ -8087,14 +8212,60 @@ int run_runtime_mode(
             (void)send_incomplete_media_feedback(*due_incomplete_feedback);
         }
         if (options.role == RuntimeRole::kController) {
+            const auto now_us = redclaw::net::media_trace_now_us();
+            std::vector<std::uint64_t> nack_sequences;
+            bool inbox_needs_keyframe = false;
+            bool gap_cleared = false;
+            std::uint64_t inbox_wait_us = redclaw::net::VideoRtpInbox::kDefaultWaitUs;
             {
                 std::unique_lock ingress_lock(rtp_ingress_mutex, std::try_to_lock);
                 if (ingress_lock && desktop_video && !stream_media_submission_paused.load()) {
-                    // Serialize batch extraction through send with the packet callback.
-                    const auto now_us = redclaw::net::media_trace_now_us();
+                    // Expire under the same lock as push. push() already expires
+                    // inline; this tick covers idle gaps without a fresh packet.
+                    std::uint32_t srtt_ms = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(callback_mutex);
+                        srtt_ms = stream_rtt_telemetry_snapshot.smoothed_rtt_ms;
+                    }
+                    if (srtt_ms != 0) {
+                        rtp_inbox.observe_rtt_us(static_cast<std::uint64_t>(srtt_ms) * 1000ULL);
+                    }
                     rtp_inbox.expire(now_us, deliver_rtp);
-                    (void)flush_media_transport_feedback(now_us);
+                    inbox_wait_us = rtp_inbox.wait_us();
+                    if (peer_media_nack_version == redclaw::protocol::kMediaNackVersionV1
+                        && native_rtp_latch.latched() && native_rtp_latch.native_rtp()) {
+                        nack_sequences = rtp_inbox.take_nack_candidates(now_us);
+                    }
+                    const auto inbox_diag = rtp_inbox.diagnostics();
+                    inbox_needs_keyframe = inbox_diag.require_keyframe || inbox_diag.frontier_reset;
+                    if (inbox_needs_keyframe) {
+                        rtp_inbox.clear_recovery_flags();
+                        rtp_nack_budget.exhausted = true;
+                    }
+                    if (!rtp_inbox.has_reorder_gap() && rtp_nack_budget.first_gap_us != 0) {
+                        gap_cleared = true;
+                    }
                 }
+            }
+            // Feedback flush only needs its own recorder mutex. Decouple it from
+            // rtp_ingress_mutex so a busy receive path cannot starve ACKs (M1).
+            if (desktop_video && !stream_media_submission_paused.load()) {
+                (void)flush_media_transport_feedback(now_us);
+            }
+            if (!nack_sequences.empty()) {
+                auto nack = make_control_message(
+                    redclaw::protocol::StreamControlMessageTypeV1::kMediaNack);
+                nack.media_nack_version = redclaw::protocol::kMediaNackVersionV1;
+                nack.media_nack_sequences = std::move(nack_sequences);
+                nack.payload = "selective_rtx";
+                std::string nack_error;
+                if (send_control_message(nack, &nack_error)) {
+                    rtp_nack_budget.on_nack_sent(now_us);
+                    std::lock_guard<std::mutex> lock(callback_mutex);
+                    ++stream_media_nack_sent_total;
+                }
+            } else if (gap_cleared) {
+                rtp_nack_budget.on_gap_cleared();
             }
             std::uint32_t recovery_srtt_ms = 0;
             {
@@ -8108,7 +8279,13 @@ int run_runtime_mode(
                     runtime_loop_now_ms, recovery_srtt_ms);
             }
             const auto playback = controller_playback.synchronize();
-            if (!progressing_idr && playback.valid && !playback.paused) {
+            const bool nack_fallback = inbox_needs_keyframe
+                || (rtp_nack_budget.first_gap_us != 0
+                    && rtp_nack_budget.should_fallback_to_idr(now_us, inbox_wait_us));
+            if (nack_fallback && !progressing_idr && playback.valid && !playback.paused) {
+                rtp_nack_budget.reset();
+                (void)send_remote_keyframe_request("nack_budget_exhausted", playback);
+            } else if (!progressing_idr && playback.valid && !playback.paused) {
                 apply_decoder_recovery_update(
                     stream_decoder_recovery_coordinator.tick(
                         runtime_loop_now_ms, recovery_srtt_ms, PlaybackRuntime::identity(playback)),
@@ -8328,13 +8505,27 @@ int run_runtime_mode(
             }
             redclaw::net::DataChannelTransportStats control_stats;
             std::string stats_error;
-            const bool control_congested = activates_input
+            const bool have_control_stats = activates_input
                 && ice_wrapper.getDataChannelTransportStats(
-                    redclaw::net::DataChannelKind::kControl, &control_stats, &stats_error)
+                    redclaw::net::DataChannelKind::kControl, &control_stats, &stats_error);
+            // Soft watermark pauses opportunistic input only. Lease keepalives
+            // (batch/state-sync/start) keep a reserved budget up to the hard
+            // watermark so a busy feedback path cannot starve the 3000 ms lease.
+            const bool lease_critical_input =
+                command.type == redclaw::protocol::StreamControlMessageTypeV1::kInputBatch
+                || command.type == redclaw::protocol::StreamControlMessageTypeV1::kInputStateSync
+                || starts_input;
+            const bool control_congested = have_control_stats
+                && redclaw::net::should_pause_remote_input_for_control_congestion(
+                    lease_critical_input,
+                    control_stats.buffered_amount,
+                    kRemoteInputControlBufferedAmountHighWatermarkBytes,
+                    kRemoteInputLeaseReservedBufferedAmountBytes);
+            const bool control_hard_congested = have_control_stats
                 && control_stats.buffered_amount
-                    >= kRemoteInputControlBufferedAmountHighWatermarkBytes;
+                    >= kRemoteInputLeaseReservedBufferedAmountBytes;
             if (control_congested) {
-                if (!controller_input_congestion_paused) {
+                if (!controller_input_congestion_paused && control_hard_congested) {
                     auto local_status = make_control_message(
                         redclaw::protocol::StreamControlMessageTypeV1::kInputControlStatus);
                     local_status.input_supported = input_supported;
@@ -9170,6 +9361,9 @@ int run_runtime_mode(
                     stream_control_message_id.store(0);
                     terminal_bridge.reset_transport(stream_control_epoch);
                 }
+                native_rtp_latch.reset();
+                peer_media_nack_version = 0;
+                rtp_nack_budget.reset();
                 transfer_bridge.reset_transport(stream_control_epoch);
                 required_channel_closed_at_ms = 0;
                 connected_failure_observed_at_ms = 0;

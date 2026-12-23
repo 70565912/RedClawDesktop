@@ -48,6 +48,54 @@ bool valid_rect(std::uint32_t size, std::uint32_t pos, std::uint32_t span) {
     return size && size <= 65535 && pos < size && span && span <= size - pos;
 }
 
+bool is_parameter_set(unsigned type, bool hevc) {
+    if (hevc) {
+        return type == 32 || type == 33 || type == 34;
+    }
+    return type == 7 || type == 8;
+}
+
+void append_start_code(std::vector<std::uint8_t>& out) {
+    out.push_back(0);
+    out.push_back(0);
+    out.push_back(0);
+    out.push_back(1);
+}
+
+bool access_unit_has_parameter_set(std::uint8_t codec, Bytes data) {
+    const bool hevc = codec == 2;
+    auto pos = prefix(data, 0);
+    while (pos < data.size()) {
+        const auto nal = pos + 3;
+        pos = prefix(data, nal);
+        if (nal >= data.size()) break;
+        if (is_parameter_set(nal_type(data[nal], hevc), hevc)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void extract_parameter_sets(
+    std::uint8_t codec,
+    Bytes data,
+    std::vector<std::uint8_t>& out) {
+    out.clear();
+    const bool hevc = codec == 2;
+    auto pos = prefix(data, 0);
+    while (pos < data.size()) {
+        const auto nal = pos + 3;
+        pos = prefix(data, nal);
+        auto end = pos;
+        while (end > nal && !data[end - 1]) --end;
+        if (end <= nal) continue;
+        if (!is_parameter_set(nal_type(data[nal], hevc), hevc)) continue;
+        append_start_code(out);
+        out.insert(out.end(), data.begin() + static_cast<std::ptrdiff_t>(nal),
+            data.begin() + static_cast<std::ptrdiff_t>(end));
+    }
+}
+
 }  // namespace
 
 bool VideoRtpPlan::build(
@@ -81,6 +129,7 @@ bool VideoRtpPlan::build(
         while (end > nal && !data[end - 1]) --end;
         if (end <= nal + codec_ || (data[nal] & 128) || !valid_nal(nal_type(data[nal], hevc), hevc)
             || (hevc && !(data[nal + 1] & 7))) return false;
+        const bool parameter_set = is_parameter_set(nal_type(data[nal], hevc), hevc);
         normalized_bytes_ += static_cast<std::uint32_t>(4 + end - nal);
         if (normalized_bytes_ > kMaxAccessUnit) return false;
         const bool split = end - nal > limit - (parts_.empty() ? kFirstHeader : 12);
@@ -90,7 +139,7 @@ bool VideoRtpPlan::build(
             const auto header = (parts_.empty() ? kFirstHeader : 12) + (split ? codec_ + 1 : 0);
             const auto length = std::min(limit - header, end - offset);
             const auto flags = (offset == nal + codec_ ? 128 : 0) | (offset + length == end ? 64 : 0);
-            parts_.push_back({offset, length, nal, static_cast<std::uint8_t>(flags), split});
+            parts_.push_back({offset, length, nal, static_cast<std::uint8_t>(flags), split, parameter_set});
             plan.wire_bytes += header + length;
             offset += length;
         }
@@ -103,6 +152,10 @@ std::size_t VideoRtpPlan::wire_bytes(std::size_t index) const {
     if (index >= parts_.size()) return 0;
     const auto& part = parts_[index];
     return (index ? 12 : kFirstHeader) + part.length + (part.fragmented ? codec_ + 1 : 0);
+}
+
+bool VideoRtpPlan::parameter_set_fragment(std::size_t index) const {
+    return index < parts_.size() && parts_[index].parameter_set;
 }
 
 bool VideoRtpPlan::serialize(
@@ -153,12 +206,164 @@ bool VideoRtpPlan::serialize(
     return true;
 }
 
+void VideoRtpRetransmitBuffer::store(
+    std::uint64_t sequence,
+    Bytes packet,
+    std::uint64_t sent_us,
+    bool parameter_set,
+    bool keyframe_fragment) {
+    if (!sequence || packet.empty() || packet.size() > kMaxPacket || !sent_us) {
+        return;
+    }
+    expire(sent_us);
+    for (auto& entry : entries_) {
+        if (entry.sequence == sequence) {
+            entry.sent_us = sent_us;
+            entry.parameter_set = parameter_set;
+            entry.keyframe_fragment = keyframe_fragment;
+            entry.bytes.assign(packet.begin(), packet.end());
+            return;
+        }
+    }
+    while (entries_.size() >= kMaxPackets) {
+        entries_.pop_front();
+    }
+    entries_.push_back({
+        .sequence = sequence,
+        .sent_us = sent_us,
+        .parameter_set = parameter_set,
+        .keyframe_fragment = keyframe_fragment,
+        .bytes = {packet.begin(), packet.end()},
+    });
+}
+
+bool VideoRtpRetransmitBuffer::lookup(
+    std::uint64_t sequence,
+    std::vector<std::uint8_t>& out_packet) const {
+    for (const auto& entry : entries_) {
+        if (entry.sequence != sequence) continue;
+        out_packet = entry.bytes;
+        return true;
+    }
+    return false;
+}
+
+void VideoRtpRetransmitBuffer::expire(std::uint64_t now_us) {
+    while (!entries_.empty()) {
+        const auto& front = entries_.front();
+        if (now_us >= front.sent_us && now_us - front.sent_us <= kMaxAgeUs) {
+            break;
+        }
+        entries_.pop_front();
+    }
+}
+
+void VideoRtpRetransmitBuffer::reset() {
+    entries_.clear();
+}
+
+void VideoParameterSetCache::observe_annex_b(std::uint8_t codec, Bytes access_unit) {
+    if (codec != 1 && codec != 2) return;
+    std::vector<std::uint8_t> sets;
+    extract_parameter_sets(codec, access_unit, sets);
+    if (sets.empty()) return;
+    if (codec == 1) {
+        h264_ = std::move(sets);
+    } else {
+        hevc_ = std::move(sets);
+    }
+}
+
+bool VideoParameterSetCache::prepend_if_missing(
+    std::uint8_t codec,
+    bool keyframe,
+    std::vector<std::uint8_t>& access_unit) const {
+    if (!keyframe || (codec != 1 && codec != 2)) return false;
+    const auto& cached = codec == 1 ? h264_ : hevc_;
+    if (cached.empty() || access_unit_has_parameter_set(codec, access_unit)) {
+        return false;
+    }
+    std::vector<std::uint8_t> merged;
+    merged.reserve(cached.size() + access_unit.size());
+    merged.insert(merged.end(), cached.begin(), cached.end());
+    merged.insert(merged.end(), access_unit.begin(), access_unit.end());
+    access_unit = std::move(merged);
+    return true;
+}
+
+void VideoParameterSetCache::reset() {
+    h264_.clear();
+    hevc_.clear();
+}
+
+bool VideoParameterSetCache::has_sets(std::uint8_t codec) const {
+    return codec == 1 ? !h264_.empty() : codec == 2 && !hevc_.empty();
+}
+
 void VideoRtpInbox::reset() {
     pending_.clear();
     next_ = 0;
     revision_ = 0;
     feedback_us_ = 0;
     gap_since_us_ = 0;
+    last_arrival_us_ = 0;
+    malformed_streak_ = 0;
+    nack_gap_since_us_ = 0;
+    nack_retries_ = 0;
+    // Keep adaptive observations and cumulative counters across a soft reset
+    // of the frontier; a full peer change clears them through Diagnostics use.
+}
+
+void VideoRtpInbox::clear_recovery_flags() {
+    require_keyframe_ = false;
+    frontier_reset_ = false;
+}
+
+VideoRtpInbox::Diagnostics VideoRtpInbox::diagnostics() const {
+    return {
+        .wait_us = wait_us_,
+        .observed_jitter_us = observed_jitter_us_,
+        .observed_rtt_us = observed_rtt_us_,
+        .malformed_total = malformed_total_,
+        .malformed_streak = malformed_streak_,
+        .sequence_jump_resets = sequence_jump_resets_,
+        .pre_anchor_drops = pre_anchor_drops_,
+        .nack_requests = nack_requests_,
+        .require_keyframe = require_keyframe_,
+        .frontier_reset = frontier_reset_,
+    };
+}
+
+void VideoRtpInbox::refresh_wait_us() {
+    const auto from_jitter = observed_jitter_us_ * 2;
+    const auto from_rtt = observed_rtt_us_ / 2;
+    auto wait = std::max({kDefaultWaitUs, from_jitter, from_rtt});
+    wait = std::clamp(wait, kMinWaitUs, kMaxWaitUs);
+    wait_us_ = wait;
+}
+
+void VideoRtpInbox::observe_rtt_us(std::uint64_t rtt_us) {
+    if (!rtt_us) return;
+    observed_rtt_us_ = rtt_us;
+    refresh_wait_us();
+}
+
+void VideoRtpInbox::observe_jitter_us(std::uint64_t jitter_us) {
+    observed_jitter_us_ = jitter_us;
+    refresh_wait_us();
+}
+
+void VideoRtpInbox::note_malformed() {
+    ++malformed_total_;
+    ++malformed_streak_;
+    if (malformed_streak_ >= kMalformedEscalateThreshold) {
+        require_keyframe_ = true;
+    }
+}
+
+bool VideoRtpInbox::jump_exceeds_limit(std::uint64_t sequence) const {
+    if (!next_ || sequence <= next_) return false;
+    return sequence - next_ > kMaxSequenceJump;
 }
 
 void VideoRtpInbox::deliver(
@@ -175,6 +380,10 @@ void VideoRtpInbox::deliver(
     feedback_us_ = std::max(feedback_us_, receipt.arrival_us);
     receipt.feedback_us = feedback_us_;
     sink(packet, receipt);
+    if (pending_.empty()) {
+        nack_gap_since_us_ = 0;
+        nack_retries_ = 0;
+    }
 }
 
 void VideoRtpInbox::drain(const Sink& sink) {
@@ -189,17 +398,74 @@ void VideoRtpInbox::drain(const Sink& sink) {
             gap_since_us_ = arrival;
         }
     }
+    if (pending_.empty()) {
+        nack_gap_since_us_ = 0;
+        nack_retries_ = 0;
+    }
 }
 
 void VideoRtpInbox::expire(std::uint64_t now_us, const Sink& sink) {
-    if (!next_ && gap_since_us_ && now_us >= gap_since_us_ && now_us - gap_since_us_ >= kWaitUs) {
-        reset();
+    if (!next_ && gap_since_us_ && now_us >= gap_since_us_ && now_us - gap_since_us_ >= wait_us_) {
+        // Pre-anchor: drop only stale unattributable continuations. Keep any
+        // packet that arrived inside the current wait window so a late first
+        // fragment can still rematerialize the access unit.
+        for (auto it = pending_.begin(); it != pending_.end();) {
+            const auto arrival = it->second.receipt.arrival_us;
+            if (now_us >= arrival && now_us - arrival >= wait_us_) {
+                it = pending_.erase(it);
+                ++pre_anchor_drops_;
+            } else {
+                ++it;
+            }
+        }
+        gap_since_us_ = 0;
+        for (const auto& entry : pending_) {
+            const auto arrival = entry.second.receipt.arrival_us;
+            if (!gap_since_us_ || arrival < gap_since_us_) {
+                gap_since_us_ = arrival;
+            }
+        }
         return;
     }
-    while (gap_since_us_ && now_us >= gap_since_us_ && now_us - gap_since_us_ >= kWaitUs) {
+    while (gap_since_us_ && now_us >= gap_since_us_ && now_us - gap_since_us_ >= wait_us_) {
+        // Retry budget exhausted or wait elapsed: declare the hole lost and
+        // advance. Isolated holes must not vote congestion; that stays with
+        // matched feedback on the control path.
         next_ = pending_.begin()->first;
+        nack_retries_ = kMaxNackRetries;
         drain(sink);
     }
+}
+
+std::vector<std::uint64_t> VideoRtpInbox::take_nack_candidates(std::uint64_t now_us) {
+    std::vector<std::uint64_t> missing;
+    if (!next_ || pending_.empty() || nack_retries_ >= kMaxNackRetries) {
+        return missing;
+    }
+    const auto first = pending_.begin()->first;
+    if (first <= next_) {
+        return missing;
+    }
+    const auto gap = first - next_;
+    if (gap > kMaxNackSequences) {
+        // Too large for selective recovery; leave the hole for IDR fallback.
+        return missing;
+    }
+    if (!nack_gap_since_us_) {
+        nack_gap_since_us_ = gap_since_us_ ? gap_since_us_ : now_us;
+    }
+    const auto nack_delay = std::min<std::uint64_t>(wait_us_ / 4, 15000);
+    if (now_us < nack_gap_since_us_ || now_us - nack_gap_since_us_ < nack_delay) {
+        return missing;
+    }
+    missing.reserve(static_cast<std::size_t>(gap));
+    for (std::uint64_t sequence = next_; sequence < first; ++sequence) {
+        missing.push_back(sequence);
+    }
+    ++nack_retries_;
+    ++nack_requests_;
+    nack_gap_since_us_ = now_us;
+    return missing;
 }
 
 void VideoRtpInbox::push(
@@ -209,19 +475,49 @@ void VideoRtpInbox::push(
     if (!arrival_us || packet.size() <= 12 || packet.size() > kMaxPacket
         || get(packet, 8, 4) != kSsrc || (packet[0] != 0x90 && packet[0] != 0x80)
         || ((packet[1] & 127) != 96 && (packet[1] & 127) != 98)) {
+        note_malformed();
         return;
     }
+    // Inline expire under the receive lock so gap timeouts never depend on a
+    // contended try_lock tick (M1).
     expire(arrival_us, sink);
+    if (last_arrival_us_ && arrival_us > last_arrival_us_) {
+        const auto delta = arrival_us - last_arrival_us_;
+        // Light EWMA of inter-arrival variation as a jitter proxy.
+        const auto sample = delta > observed_jitter_us_
+            ? delta - observed_jitter_us_
+            : observed_jitter_us_ - delta;
+        observed_jitter_us_ = observed_jitter_us_
+            ? (observed_jitter_us_ * 7 + sample) / 8
+            : sample;
+        refresh_wait_us();
+    }
+    last_arrival_us_ = arrival_us;
     const auto low = get<std::uint16_t>(packet, 2, 2);
     VideoRtpReceipt receipt;
     receipt.arrival_us = arrival_us;
     if (packet[0] == 0x90) {
         if (packet.size() <= kFirstHeader || get(packet, 12, 4) != 0x5243000f || packet[16] != 1) {
+            note_malformed();
             return;
         }
         receipt.sequence = get<std::uint64_t>(packet, 24, 8);
         receipt.rate_revision = get<std::uint64_t>(packet, 40, 8);
         if (!receipt.sequence || !receipt.rate_revision || (receipt.sequence & 0xffff) != low) {
+            note_malformed();
+            return;
+        }
+        if (jump_exceeds_limit(receipt.sequence)) {
+            ++sequence_jump_resets_;
+            frontier_reset_ = true;
+            require_keyframe_ = true;
+            pending_.clear();
+            next_ = 0;
+            revision_ = 0;
+            feedback_us_ = 0;
+            gap_since_us_ = 0;
+            nack_gap_since_us_ = 0;
+            nack_retries_ = 0;
             return;
         }
         if (!next_ && !pending_.empty()) {
@@ -236,6 +532,7 @@ void VideoRtpInbox::push(
                 const auto& bytes = node.mapped().bytes;
                 if (!offset || offset >= get(packet, 18, 2) || receipt.sequence >= UINT64_MAX - offset
                     || get(bytes, 4, 4) != get(packet, 4, 4) || (bytes[1] & 127) != (packet[1] & 127)) {
+                    ++pre_anchor_drops_;
                     continue;
                 }
                 node.key() = receipt.sequence + offset;
@@ -250,18 +547,35 @@ void VideoRtpInbox::push(
                 gap_since_us_ = arrival_us;
             }
         }
+        malformed_streak_ = 0;
         return;
     } else {
         // Ignore duplicates from behind the frontier, including at wrap.
         const auto distance = static_cast<std::uint16_t>(low - static_cast<std::uint16_t>(next_));
         if (distance >= 0x8000) {
+            malformed_streak_ = 0;
             return;
         }
         receipt.sequence = next_ + distance;
+        if (jump_exceeds_limit(receipt.sequence)) {
+            ++sequence_jump_resets_;
+            frontier_reset_ = true;
+            require_keyframe_ = true;
+            pending_.clear();
+            next_ = 0;
+            revision_ = 0;
+            feedback_us_ = 0;
+            gap_since_us_ = 0;
+            nack_gap_since_us_ = 0;
+            nack_retries_ = 0;
+            return;
+        }
     }
     if (receipt.sequence < next_ || receipt.sequence == UINT64_MAX) {
+        malformed_streak_ = 0;
         return;
     }
+    malformed_streak_ = 0;
     if (next_ && receipt.sequence != next_) {
         if (pending_.contains(receipt.sequence)) {
             return;
@@ -282,6 +596,56 @@ void VideoRtpInbox::push(
     if (!pending_.empty()) {
         drain(sink);
     }
+}
+
+bool NativeRtpSessionLatch::observe(bool track_active, std::uint64_t session_generation) {
+    if (!latched_ || generation_ != session_generation) {
+        const bool path_changed = latched_ && native_rtp_ != track_active;
+        latched_ = true;
+        native_rtp_ = track_active;
+        generation_ = session_generation;
+        return path_changed;
+    }
+    return false;
+}
+
+void NativeRtpSessionLatch::reset() {
+    latched_ = false;
+    native_rtp_ = false;
+    generation_ = 0;
+}
+
+void VideoRtpNackBudget::reset() {
+    retries = 0;
+    first_gap_us = 0;
+    last_nack_us = 0;
+    exhausted = false;
+}
+
+bool VideoRtpNackBudget::should_fallback_to_idr(std::uint64_t now_us, std::uint64_t wait_us) const {
+    if (exhausted || retries >= kMaxRetries) return true;
+    if (!first_gap_us || now_us < first_gap_us) return false;
+    const auto deadline = std::min(kMaxWaitUs, std::max(wait_us, kMinGapUs));
+    return now_us - first_gap_us >= deadline;
+}
+
+void VideoRtpNackBudget::on_nack_sent(std::uint64_t now_us) {
+    if (!first_gap_us) first_gap_us = now_us;
+    last_nack_us = now_us;
+    ++retries;
+    if (retries >= kMaxRetries) exhausted = true;
+}
+
+void VideoRtpNackBudget::on_gap_cleared() {
+    reset();
+}
+
+void VideoRtpReader::reset() {
+    metadata_ = {};
+    expected_ = 0;
+    index_ = 0;
+    open_fu_ = 0;
+    parameter_sets_.reset();
 }
 
 bool VideoRtpReader::parse(
@@ -327,7 +691,7 @@ bool VideoRtpReader::parse(
     }
     if (index_ >= metadata_.fragment_count || metadata_.codec != (hevc ? 2 : 1)
         || get(packet, 2, 2) != (expected_ & 0xffff)
-        || get(packet, 4, 4) != static_cast<std::uint32_t>(metadata_.timestamp_ms * 90)
+        || !rtp_timestamp32_equal(get(packet, 4, 4), metadata_.timestamp_ms)
         || marker != (index_ + 1 == metadata_.fragment_count)) return false;
 
     auto body = packet.subspan(first ? kFirstHeader : 12);

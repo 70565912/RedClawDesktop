@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-23 — RTP transport audit fixes
+
+Native RTP now uses an adaptive reorder window, bounded NACK/RTX with IDR fallback, per-generation `native_rtp` latching, non-starving expire/feedback, malformed and sequence-jump escalation, parameter-set caching, modular timestamp compare, and a reserved control-path budget for input/lease keepalives. See [the progress note](../progress/2026-12-23--rtp-transport-audit-fixes.md). The SDK lockfile is unchanged pending the RedClawP2P follow-up.
+
 ## 2026-12-22 — Paired RTP trace verification
 
 The [release replay](../progress/2026-12-14--frame-rate-model.md#release-017-feedback) cross-checks feedback for packets rejected by the parser. Valid fragment gaps, display, recovery and control checks remain in force. The frozen reference missed its first connection.

@@ -135,10 +135,12 @@ TEST(VideoRtp, ReorderBufferIsBoundedAndDiscardsUntrustedAndRetiredSequences) {
     sequences.clear();
     ASSERT_TRUE(plan.serialize(frame, 1, 2, packet));
     inbox.push(packet, 120000, sink);
+    // Pre-anchor expire must not wipe a continuation that is still within the
+    // adaptive wait window; only stale unattributable fragments are dropped.
     inbox.expire(170000, sink);
     ASSERT_TRUE(plan.serialize(frame, 0, 1, packet));
     inbox.push(packet, 171000, sink);
-    EXPECT_EQ(sequences, (std::vector<std::uint64_t>{1}));
+    EXPECT_EQ(sequences, (std::vector<std::uint64_t>{1, 2}));
 }
 
 TEST(VideoRtp, Incident135145ContinuationDoesNotEstablishNewRateRevision) {

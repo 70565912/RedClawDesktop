@@ -251,6 +251,10 @@ wire::StreamControlMessageV1 to_wire(const StreamControlMessageV1& message) {
     encoded.set_latest_presented_frame_id(message.latest_presented_frame_id);
     encoded.set_presented_keyframe_id(message.presented_keyframe_id);
     encoded.set_navigation_preview_version(message.navigation_preview_version);
+    encoded.set_media_nack_version(message.media_nack_version);
+    for (const auto sequence : message.media_nack_sequences) {
+        encoded.add_media_nack_sequences(sequence);
+    }
     encoded.set_rtt_ms(message.rtt_ms);
     encoded.set_transport_feedback_id(message.transport_feedback_id);
     for (const auto& item : message.media_transport_arrivals) {
@@ -395,6 +399,12 @@ bool from_wire(const wire::StreamControlMessageV1& encoded, StreamControlMessage
     message.latest_presented_frame_id = encoded.latest_presented_frame_id();
     message.presented_keyframe_id = encoded.presented_keyframe_id();
     message.navigation_preview_version = encoded.navigation_preview_version();
+    message.media_nack_version = encoded.media_nack_version();
+    if (encoded.media_nack_sequences_size() > static_cast<int>(kMaxMediaNackSequences)) return false;
+    message.media_nack_sequences.reserve(static_cast<std::size_t>(encoded.media_nack_sequences_size()));
+    for (const auto sequence : encoded.media_nack_sequences()) {
+        message.media_nack_sequences.push_back(sequence);
+    }
     message.rtt_ms = encoded.rtt_ms();
     message.transport_feedback_id = encoded.transport_feedback_id();
     if (encoded.media_transport_arrivals_size() > static_cast<int>(kMaxMediaTransportArrivalsPerFeedback)) return false;

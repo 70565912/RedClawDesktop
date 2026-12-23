@@ -1,6 +1,8 @@
 # Module Kanban
 
-Updated: 2026-12-22
+Updated: 2026-12-23
+
+[M06-T01 · RTP audit fixes](../progress/2026-12-23--rtp-transport-audit-fixes.md) land adaptive reorder, bounded NACK/RTX, session path latching and control-path lease budget on top of the v0.1.17 transport baseline. Paired cloud re-validation waits on the SDK lock update.
 
 [M06-T01 · Release verification](../progress/2026-12-14--frame-rate-model.md#release-017-feedback) passed the full Windows comparison on 2bfef04. All eight load sessions recovered, and input resumed after lease expiry in the separate scene.
 

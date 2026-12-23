@@ -109,6 +109,7 @@ std::string_view to_string(StreamControlMessageTypeV1 type) {
     case StreamControlMessageTypeV1::kCaptureRegionRejected: return "capture_region_rejected";
     case StreamControlMessageTypeV1::kWorkspace: return "workspace";
     case StreamControlMessageTypeV1::kConnectionAuth: return "connection_auth";
+    case StreamControlMessageTypeV1::kMediaNack: return "media_nack";
     }
     return "unknown";
 }
@@ -299,6 +300,23 @@ bool validate_stream_control_message_v1(const StreamControlMessageV1& message, s
             }
             previous_sequence = arrival.transport_sequence;
             previous_time = arrival.receiver_steady_us;
+        }
+    }
+    if (message.type == StreamControlMessageTypeV1::kMediaNack) {
+        if (message.media_nack_version != kMediaNackVersionV1
+            || message.media_nack_sequences.empty()
+            || message.media_nack_sequences.size() > kMaxMediaNackSequences
+            || message.payload.size() > 128) {
+            assign_error("media nack is out of range", error);
+            return false;
+        }
+        std::uint64_t previous = 0;
+        for (const auto sequence : message.media_nack_sequences) {
+            if (sequence == 0 || sequence <= previous) {
+                assign_error("media nack sequences are not monotonic", error);
+                return false;
+            }
+            previous = sequence;
         }
     }
     if (message.type == StreamControlMessageTypeV1::kPlaybackStarvation
