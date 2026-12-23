@@ -178,7 +178,9 @@ TEST(VideoRtpAudit, SequenceJumpResetsFrontierAndRequestsKeyframe) {
     std::vector<std::uint8_t> packet;
     ASSERT_TRUE(plan.serialize(frame, 0, 1, packet));
     inbox.push(packet, 1000, sink);
-    const auto jump = 1 + VideoRtpInbox::kMaxSequenceJump + 1;
+    ASSERT_EQ(inbox.next_sequence(), 2U);
+    // Distance must be strictly greater than kMaxSequenceJump relative to next_.
+    const auto jump = inbox.next_sequence() + VideoRtpInbox::kMaxSequenceJump + 1;
     ASSERT_TRUE(plan.serialize(frame, 0, jump, packet));
     inbox.push(packet, 2000, sink);
     const auto diag = inbox.diagnostics();
@@ -204,10 +206,12 @@ TEST(VideoRtpAudit, ParameterSetCachePrependsMissingSetsOnKeyframe) {
 }
 
 TEST(VideoRtpAudit, TimestampWrapComparisonIsModular) {
-    const std::uint64_t near_wrap_ms = (1ULL << 32) / 90ULL;
-    const std::uint32_t wire = static_cast<std::uint32_t>(near_wrap_ms * 90ULL);
-    EXPECT_TRUE(rtp_timestamp32_equal(wire, near_wrap_ms));
-    EXPECT_TRUE(rtp_timestamp32_equal(0, (1ULL << 32) / 90ULL));
+    // timestamp_ms * 90 truncated to 32 bits; 2^32 ms wraps the wire clock to 0.
+    const std::uint64_t wrap_ms = 1ULL << 32;
+    const std::uint64_t near_wrap_ms = wrap_ms - 1;
+    const std::uint32_t near_wire = static_cast<std::uint32_t>(near_wrap_ms * 90ULL);
+    EXPECT_TRUE(rtp_timestamp32_equal(near_wire, near_wrap_ms));
+    EXPECT_TRUE(rtp_timestamp32_equal(0, wrap_ms));
     EXPECT_FALSE(rtp_timestamp32_equal(1, near_wrap_ms));
 
     std::vector<std::uint8_t> data(800, 40);
