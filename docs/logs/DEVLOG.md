@@ -2,7 +2,7 @@
 
 ## 2026-12-23 — RTP transport audit fixes
 
-Native RTP now uses an adaptive reorder window, bounded NACK/RTX with IDR fallback, per-generation `native_rtp` latching, non-starving expire/feedback, malformed and sequence-jump escalation, parameter-set caching, modular timestamp compare, and a reserved control-path budget for input/lease keepalives. See [the progress note](../progress/2026-12-23--rtp-transport-audit-fixes.md). The SDK lockfile is unchanged pending the RedClawP2P follow-up.
+Native RTP adapts its reorder wait, repairs small holes through the Host pacer and falls back to a keyframe. The media path is latched for each session, and lease renewals keep CONTROL budget under congestion. Interface change: optional `media_nack_version` and the `kMediaNack` control message. See [the progress note](../progress/2026-12-23--rtp-transport-audit-fixes.md). The SDK lockfile is unchanged.
 
 ## 2026-12-22 — Paired RTP trace verification
 
