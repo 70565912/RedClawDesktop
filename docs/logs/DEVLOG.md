@@ -1,5 +1,9 @@
 # Development Log
 
+## 2026-12-23 — RTP transport audit fixes
+
+Native RTP adapts its reorder wait, repairs small holes through the Host pacer and falls back to a keyframe. The media path is latched for each session, and lease renewals keep CONTROL budget under congestion. Interface change: optional `media_nack_version` and the `kMediaNack` control message. See [the progress note](../progress/2026-12-23--rtp-transport-audit-fixes.md). The SDK lockfile is unchanged.
+
 ## 2026-12-22 — Paired RTP trace verification
 
 The [release replay](../progress/2026-12-14--frame-rate-model.md#release-017-feedback) cross-checks feedback for packets rejected by the parser. Valid fragment gaps, display, recovery and control checks remain in force. The frozen reference missed its first connection.

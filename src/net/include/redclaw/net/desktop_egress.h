@@ -6,8 +6,10 @@
 
 namespace redclaw::net {
 
-// Selected once at process startup. A Host and its pacer must use the same
-// mode throughout reconnects. No peer capability or wire change is required.
+// Process-start flags only. The live media path (native RTP vs RCVF) is latched
+// per authenticated session generation in the runtime; do not re-sample it on
+// every frame or packet. No peer capability or wire change is required for these
+// process flags.
 inline bool desktop_flag_enabled(const char* key, bool default_value = false) {
 #if defined(_WIN32) && defined(_MSC_VER)
     char value[2]{};
@@ -32,5 +34,18 @@ inline bool protected_backpressure_enabled() {
 bool desktop_video_track_enabled();
 
 inline constexpr std::size_t kProtectedMediaPacketBytes = 1024;
+
+// Superseded pointer motion stops at the soft watermark. Keys, buttons and lease
+// renewals keep the budget between the two watermarks.
+[[nodiscard]] inline bool should_pause_remote_input_for_control_congestion(
+    bool lease_critical,
+    std::size_t buffered_amount,
+    std::size_t soft_watermark,
+    std::size_t hard_watermark) noexcept {
+    if (buffered_amount >= hard_watermark) {
+        return true;
+    }
+    return buffered_amount >= soft_watermark && !lease_critical;
+}
 
 }  // namespace redclaw::net

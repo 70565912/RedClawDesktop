@@ -159,6 +159,30 @@ TEST(StreamControlProtocolTests, KeyframeRequestRoundTripsWithBoundedReason) {
     EXPECT_FALSE(redclaw::protocol::validate_stream_control_message_v1(message, &error));
 }
 
+TEST(StreamControlProtocolTests, MediaNackRoundTripsAndRejectsUnorderedSequences) {
+    auto message = make_message(redclaw::protocol::StreamControlMessageTypeV1::kMediaNack);
+    message.media_nack_version = redclaw::protocol::kMediaNackVersionV1;
+    message.media_nack_sequences = {10, 11, 14};
+    message.payload = "selective_rtx";
+    const auto parsed = redclaw::protocol::parse_stream_control_message_v1(
+        redclaw::protocol::serialize_stream_control_message_v1(message));
+    ASSERT_TRUE(parsed.ok) << parsed.error;
+    EXPECT_EQ(parsed.value.type, redclaw::protocol::StreamControlMessageTypeV1::kMediaNack);
+    EXPECT_EQ(parsed.value.media_nack_version, redclaw::protocol::kMediaNackVersionV1);
+    EXPECT_EQ(parsed.value.media_nack_sequences, message.media_nack_sequences);
+
+    auto capabilities = make_message(redclaw::protocol::StreamControlMessageTypeV1::kCapabilities);
+    capabilities.media_nack_version = redclaw::protocol::kMediaNackVersionV1;
+    const auto capability_parsed = redclaw::protocol::parse_stream_control_message_v1(
+        redclaw::protocol::serialize_stream_control_message_v1(capabilities));
+    ASSERT_TRUE(capability_parsed.ok) << capability_parsed.error;
+    EXPECT_EQ(capability_parsed.value.media_nack_version, redclaw::protocol::kMediaNackVersionV1);
+
+    message.media_nack_sequences = {11, 10};
+    std::string error;
+    EXPECT_FALSE(redclaw::protocol::validate_stream_control_message_v1(message, &error));
+}
+
 TEST(StreamControlProtocolTests, RemoteLogChunkPreservesEscapedText) {
     auto message = make_message(redclaw::protocol::StreamControlMessageTypeV1::kRemoteLogChunk);
     message.request_id = "request-2";

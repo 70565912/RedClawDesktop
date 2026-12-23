@@ -19,6 +19,8 @@ inline constexpr std::size_t kMaxRemoteInputBatchBytes = 4U * 1024U;
 inline constexpr std::size_t kMaxRemoteInputEventsPerBatch = 64U;
 inline constexpr std::size_t kMaxRemoteInputPressedKeys = 64U;
 inline constexpr std::size_t kMaxMediaTransportArrivalsPerFeedback = 64U;
+inline constexpr std::size_t kMaxMediaNackSequences = 8U;
+inline constexpr std::uint32_t kMediaNackVersionV1 = 1U;
 inline constexpr std::size_t kMaxDesktopDisplaysPerCatalog = 32U;
 inline constexpr std::size_t kMaxDesktopDisplayIdBytes = 128U;
 inline constexpr std::size_t kMaxDesktopDisplayNameBytes = 256U;
@@ -51,6 +53,7 @@ enum class StreamControlMessageTypeV1 {
     kCaptureRegionRejected,
     kWorkspace,
     kConnectionAuth,
+    kMediaNack,
 };
 
 enum class RemoteLogModeV1 {
@@ -214,6 +217,9 @@ struct StreamControlMessageV1 {
     std::uint32_t rtt_ms = 0;
     std::uint64_t transport_feedback_id = 0;
     std::vector<MediaTransportArrivalV1> media_transport_arrivals;
+    // Optional NACK/RTX capability. Zero means an older peer.
+    std::uint32_t media_nack_version = 0;
+    std::vector<std::uint64_t> media_nack_sequences;
 
     std::string request_id;
     RemoteLogModeV1 log_mode = RemoteLogModeV1::kSnapshot;

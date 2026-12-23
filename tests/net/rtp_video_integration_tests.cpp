@@ -65,21 +65,24 @@ TEST(VideoRtp, Incident135145ReordersWithin43MsAndOnlyReportsActualHoles) {
     // Drop one real packet. All subsequent received P fragments must
     // retire service debt even while the parser waits for an IDR.
     send(5, 2051000);
-    inbox.expire(2100999, receive);
+    // The 43 ms reorder above widened the wait for this path.
+    EXPECT_GT(inbox.wait_us(), 80000U);
+    const auto overdue = 2051000 + inbox.wait_us();
+    inbox.expire(overdue - 1, receive);
     EXPECT_EQ(rejected, 0U);
-    inbox.expire(2101000, receive);
+    inbox.expire(overdue, receive);
     EXPECT_EQ(rejected, 1U);
-    send(4, 2102000);
+    send(4, overdue + 1000);
     ++frame.frame_id;
-    send(6, 2103000);
-    send(7, 2104000);
-    send(8, 2105000);
+    send(6, overdue + 2000);
+    send(7, overdue + 3000);
+    send(8, overdue + 4000);
     EXPECT_EQ(rejected, 4U);
     frame.keyframe = true;
     ++frame.frame_id;
-    send(9, 2106000);
+    send(9, overdue + 5000);
     EXPECT_EQ(decoded_fragments, 5U);
-    const auto batch = feedback.take_feedback(2200000);
+    const auto batch = feedback.take_feedback(2300000);
     ASSERT_TRUE(batch);
     ASSERT_EQ(batch->arrivals.size(), 9U);
     ASSERT_TRUE(estimator.apply_feedback(*batch, 1130000, 5));
@@ -89,7 +92,8 @@ TEST(VideoRtp, Incident135145ReordersWithin43MsAndOnlyReportsActualHoles) {
 }
 
 TEST(VideoRtp, ReorderBufferIsBoundedAndDiscardsUntrustedAndRetiredSequences) {
-    std::vector<std::uint8_t> data(48000, 40);
+    constexpr auto kLast = static_cast<unsigned>(VideoRtpInbox::kMaxPending) + 2;
+    std::vector<std::uint8_t> data((kLast + 3) * 1024, 40);
     data[0] = data[1] = 0;
     data[2] = 1;
     data[3] = 0x65;
@@ -102,6 +106,7 @@ TEST(VideoRtp, ReorderBufferIsBoundedAndDiscardsUntrustedAndRetiredSequences) {
     VideoRtpPlan plan;
     EncodedVideoFragmentPlan layout;
     ASSERT_TRUE(plan.build(frame, 1024, layout));
+    ASSERT_GT(layout.fragment_count, kLast + 2);
     VideoRtpInbox inbox;
     std::vector<std::uint8_t> packet;
     std::vector<std::uint64_t> sequences;
@@ -114,31 +119,41 @@ TEST(VideoRtp, ReorderBufferIsBoundedAndDiscardsUntrustedAndRetiredSequences) {
     EXPECT_TRUE(sequences.empty());
     packet[3] ^= 1;
     inbox.push(packet, 2, sink);
-    for (unsigned i = 2; i <= VideoRtpInbox::kMaxPending + 2; ++i) {
+    for (unsigned i = 2; i <= kLast; ++i) {
         ASSERT_TRUE(plan.serialize(frame, i, i + 1, packet));
         inbox.push(packet, 3 + i, sink);
     }
-    ASSERT_EQ(sequences.size(), VideoRtpInbox::kMaxPending + 2);
+    // Packet 1, then everything after the hole once the buffer fills.
+    ASSERT_EQ(sequences.size(), kLast);
     EXPECT_EQ(sequences[1], 3U);
-    ASSERT_TRUE(plan.serialize(frame, 39, 40, packet));
+    EXPECT_EQ(sequences.back(), kLast + 1);
+    // A buffered packet beyond a new hole must not survive a reset.
+    ASSERT_TRUE(plan.serialize(frame, kLast + 2, kLast + 3, packet));
     inbox.push(packet, 2000, sink);
+    ASSERT_TRUE(inbox.has_reorder_gap());
     inbox.reset();
-    inbox.expire(100000, sink);
-    EXPECT_NE(sequences.back(), 40U);
+    inbox.expire(400000, sink);
+    EXPECT_EQ(sequences.back(), kLast + 1);
     sequences.clear();
     for (auto index : {1U, 0U, 2U}) {
         ASSERT_TRUE(plan.serialize(frame, index, index + 1, packet));
-        inbox.push(packet, 110000 + sequences.size(), sink);
+        inbox.push(packet, 410000 + sequences.size(), sink);
     }
     EXPECT_EQ(sequences, (std::vector<std::uint64_t>{1, 2, 3}));
     inbox.reset();
     sequences.clear();
     ASSERT_TRUE(plan.serialize(frame, 1, 2, packet));
-    inbox.push(packet, 120000, sink);
-    inbox.expire(170000, sink);
+    inbox.push(packet, 500000, sink);
+    ASSERT_TRUE(plan.serialize(frame, 2, 3, packet));
+    inbox.push(packet, 530000, sink);
+    // Only the continuation that waited a full interval is dropped.
+    inbox.expire(500000 + inbox.wait_us(), sink);
     ASSERT_TRUE(plan.serialize(frame, 0, 1, packet));
-    inbox.push(packet, 171000, sink);
+    inbox.push(packet, 500001 + inbox.wait_us(), sink);
     EXPECT_EQ(sequences, (std::vector<std::uint64_t>{1}));
+    ASSERT_TRUE(plan.serialize(frame, 1, 2, packet));
+    inbox.push(packet, 500002 + inbox.wait_us(), sink);
+    EXPECT_EQ(sequences, (std::vector<std::uint64_t>{1, 2, 3}));
 }
 
 TEST(VideoRtp, Incident135145ContinuationDoesNotEstablishNewRateRevision) {
@@ -361,6 +376,81 @@ void round_trip(bool hevc) {
         EXPECT_EQ(pixels.width, capture.width);
         EXPECT_EQ(pixels.height, capture.height);
     }
+}
+
+TEST(VideoRtp, SelectiveRetransmissionCrossesAuthenticatedSrtp) {
+    AuthPair pair(true, true);
+    std::mutex mutex;
+    VideoRtpInbox inbox;
+    std::vector<VideoRtpReceipt> receipts;
+    std::vector<std::uint64_t> requested;
+    unsigned arrivals = 0;
+    const VideoRtpInbox::Sink sink = [&](auto, VideoRtpReceipt receipt) { receipts.push_back(receipt); };
+    pair.client.onDataChannelBinaryMessage([&](auto kind, auto data) {
+        if (kind != Kind::kMedia) return;
+        std::lock_guard lock(mutex);
+        ++arrivals;
+        inbox.push(data, media_trace_now_us(), sink);
+    });
+    pair.start(true, true);
+    ASSERT_TRUE(pair.wait([&] { return pair.host_open == kinds.size() && pair.client_open == kinds.size(); }));
+    ASSERT_TRUE(pair.host.videoTrackActive());
+
+    std::vector<std::uint8_t> data(3300, 42);
+    data[0] = data[1] = 0;
+    data[2] = 1;
+    data[3] = 0x65;
+    EncodedVideoFrameView frame;
+    frame.frame_id = frame.rate_revision = frame.timestamp_ms = 1;
+    frame.width = frame.height = 128;
+    frame.keyframe = true;
+    frame.codec = 1;
+    frame.payload = data;
+    VideoRtpPlan plan;
+    EncodedVideoFragmentPlan layout;
+    ASSERT_TRUE(plan.build(frame, 1024, layout));
+    ASSERT_EQ(layout.fragment_count, 4);
+    VideoRtpRetransmitBuffer sent;
+    std::vector<std::uint8_t> packet;
+    for (unsigned i = 0; i < layout.fragment_count; ++i) {
+        ASSERT_TRUE(plan.serialize(frame, i, i + 1, packet));
+        sent.store(i + 1, packet, media_trace_now_us(), false, true);
+        // Sequence 2 never reaches the wire. A drop after SRTP accepted it would
+        // instead make the replay guard reject the copy.
+        if (i != 1) {
+            ASSERT_TRUE(pair.host.sendDataChannelBinaryMessage(Kind::kMedia, packet));
+        }
+    }
+    const auto send_copy = [&] {
+        const auto* copy = sent.find(2, media_trace_now_us());
+        return copy && pair.host.sendDataChannelBinaryMessage(Kind::kMedia, copy->bytes);
+    };
+    // Answer inside the same poll, before the hole can expire.
+    bool copied = false;
+    ASSERT_TRUE(pair.wait([&] {
+        std::lock_guard lock(mutex);
+        requested = inbox.take_nack_candidates(media_trace_now_us());
+        if (!requested.empty()) copied = send_copy();
+        return !requested.empty();
+    }));
+    EXPECT_EQ(requested, (std::vector<std::uint64_t>{2}));
+    ASSERT_TRUE(copied);
+    ASSERT_TRUE(pair.wait([&] { std::lock_guard lock(mutex); return receipts.size() == 4; }));
+    {
+        std::lock_guard lock(mutex);
+        for (unsigned i = 0; i < 4; ++i) {
+            EXPECT_EQ(receipts[i].sequence, i + 1);
+            EXPECT_EQ(receipts[i].repaired, i == 1);
+        }
+        EXPECT_EQ(arrivals, 4U);
+    }
+    // The sender may protect one sequence twice. The receiver must drop it.
+    ASSERT_TRUE(send_copy());
+    ASSERT_TRUE(plan.serialize(frame, 0, 5, packet));
+    ASSERT_TRUE(pair.host.sendDataChannelBinaryMessage(Kind::kMedia, packet));
+    ASSERT_TRUE(pair.wait([&] { std::lock_guard lock(mutex); return receipts.size() == 5; }));
+    std::lock_guard lock(mutex);
+    EXPECT_EQ(arrivals, 5U);
 }
 
 TEST(VideoRtp, AuthenticatedH264WithReliableControl) {

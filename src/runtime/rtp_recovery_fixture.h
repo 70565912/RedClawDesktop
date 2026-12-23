@@ -21,7 +21,10 @@ public:
         const auto length = GetEnvironmentVariableW(L"REDCLAW_QA_RTP_SCENE", mode, 32);
         weak_ = length == 4 && std::wstring_view(mode) == L"weak";
         enabled_ = weak_ || (length == 6 && std::wstring_view(mode) == L"135145");
+        configured_ = enabled_;
     }
+
+    [[nodiscard]] bool configured() const { return configured_; }
 
     void reset() {
         held_.clear();
@@ -115,6 +118,7 @@ private:
     unsigned remaining_ = 0;
 
     bool enabled_ = false;
+    bool configured_ = false;
     bool armed_ = false;
     unsigned count_ = 0;
     std::uint64_t next_us_ = 0;

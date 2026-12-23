@@ -87,6 +87,9 @@ enum StreamControlMessageTypeV1 {
   StreamControlMessageTypeV1_kCaptureRegionRejected = 24;
   StreamControlMessageTypeV1_kWorkspace = 25;
   StreamControlMessageTypeV1_kConnectionAuth = 26;
+  // Optional bounded selective retransmission request. Older peers omit the
+  // media_nack_version capability and never emit this type.
+  StreamControlMessageTypeV1_kMediaNack = 27;
 }
 
 enum RemoteLogModeV1 {
@@ -323,6 +326,11 @@ message StreamControlMessageV1 {
   // The preview experiment used field 103 for visibility. This is now local.
   reserved 103;
   reserved "navigation_preview_visible";
+  // Optional v1. Both peers advertise support for bounded NACK/RTX recovery.
+  // Zero means an older peer that only recovers with keyframe requests.
+  uint32 media_nack_version = 104;
+  // Missing transport sequences requested by kMediaNack. Bounded and sorted.
+  repeated uint64 media_nack_sequences = 105;
 }
 
 message WorkspaceControlV1 {
